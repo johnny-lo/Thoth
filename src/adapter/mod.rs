@@ -1,6 +1,7 @@
 pub mod antigravity;
 pub mod claude_code;
 pub mod codex;
+pub mod demo;
 pub mod effort;
 
 use crate::config::Paths;
@@ -41,10 +42,11 @@ pub struct LaunchRequest<'a> {
     /// to leave the harness default alone.
     pub effort: Option<String>,
     /// A worker or source-check reviewer of a research task (`spec::is_research_task` on the
-    /// run's spec copy); always `false` for a spec reviewer. Only
-    /// codex reads it, to enable web search (and the worker sandbox's network): Claude Code and agy get
-    /// their web tools through `runs.allowed_tools` instead.
+    /// run's spec copy); always `false` for a spec reviewer. Codex reads it,
+    /// to enable web search (and the worker sandbox's network), and Claude Code for a reviewer's
+    /// `--tools`; otherwise Claude Code and agy get their web tools through `runs.allowed_tools`.
     pub research: bool,
+    pub reviewer: bool,
 }
 
 /// The comma-separated tool `list` with `extra` appended, skipping any already
@@ -74,15 +76,18 @@ pub fn source_check_prompt(
     let (open, output) = match harness {
         "codex" => (
             "Use web_search to open each URL. For file:// URLs, use cat to read the local path.",
-            "Your final message is the source-check document, constrained by --output-schema.",
+            "Your final message is the source-check document, constrained by --output-schema.".to_string(),
         ),
         "antigravity" => (
             "Use read_url_content to open each URL. For file:// URLs, use read_file to read the local path.",
-            "Answer with the source-check document in structured_output, constrained by --json-schema.",
+            "Answer with the source-check document in structured_output, constrained by --json-schema.".to_string(),
         ),
         _ => (
-            "Use WebFetch to open each URL. For file:// URLs, use Read or Bash to read the local path.",
-            "Use a shell redirect to write the source-check document to .agent/review.json.",
+            "Use WebFetch to open each URL. For file:// URLs, use Read to read the local path.",
+            format!(
+                "Write the source-check document to .agent/review.json with the Write tool. {} You need no shell command.",
+                claude_code::reviewer_tools_paragraph(".agent/review.json")
+            ),
         ),
     };
     format!(
@@ -290,6 +295,12 @@ pub trait HarnessAdapter {
     /// in to this harness in their own terminal, for `config_dir`.
     fn login_command(&self, config_dir: &str, cwd: &Path) -> CommandPlan;
     fn parse_auth_status(&self, stdout: &str) -> Result<AuthStatus>;
+    /// DEMO-1: the login check's answer when the harness needs no program to
+    /// give one (the demo harness: always logged in); `None` runs
+    /// `auth_command`.
+    fn auth_without_program(&self) -> Option<AuthStatus> {
+        None
+    }
     /// The whole answer of the auth command. Claude Code reports JSON on
     /// stdout; codex reports through its exit code and a line of text.
     fn parse_auth_output(&self, _success: bool, stdout: &str, _stderr: &str) -> Result<AuthStatus> {
@@ -312,7 +323,7 @@ pub trait HarnessAdapter {
     fn implementer_allowed_tools(&self, given: &str, research: bool) -> String;
     /// What `runs.allowed_tools` holds for a reviewer run, given the
     /// Claude Code reviewer's list.
-    fn reviewer_allowed_tools(&self, default: &str, _research: bool) -> String {
+    fn reviewer_allowed_tools(&self, default: &str, _research: bool, _thoth_exe: &str) -> String {
         default.to_string()
     }
     /// Whether a worker run's commands arrive through `thoth hook` and
@@ -359,8 +370,7 @@ pub trait HarnessAdapter {
         )
     }
     /// A spec reviewer's prompt (SR-2; SR-3: in the run's `mode`). The
-    /// default is Claude Code's, which writes `.agent/spec-review.json` with
-    /// a shell redirect.
+    /// default is Claude Code's, which writes `.agent/spec-review.json` itself.
     fn build_spec_review_prompt(
         &self,
         task_id: &str,
@@ -384,8 +394,12 @@ pub trait HarnessAdapter {
     /// A reviewer run that settled cleanly: write its verdict to `path`
     /// (`.agent/review.json`) from the result line, for an adapter whose
     /// harness cannot write the file itself. Best-effort; a missing file
-    /// becomes `review_invalid` in the unchanged ingest.
-    fn write_review_output(&self, _path: &Path, _result: Option<&ResultEvent>, _run_dir: &Path) {}
+    /// becomes `review_invalid` in the unchanged ingest. AGYOUT-1: `Some`
+    /// is the reason that ingest gives when it finds no file, in place of
+    /// its read error (the result held no document at all).
+    fn write_review_output(&self, _path: &Path, _result: Option<&ResultEvent>, _run_dir: &Path) -> Option<String> {
+        None
+    }
     /// The per-launch state the runner feeds while the stream is read.
     /// `resume_session` is the session a resumed run continues.
     fn launch_hooks(&self, _run: &state::Run, _resume_session: Option<&str>) -> Box<dyn LaunchHooks> {
@@ -493,8 +507,13 @@ pub const HARNESSES: &[Harness] = &[
     antigravity::HARNESS,
 ];
 
+/// DEMO-1: harnesses the runner can launch that `profile add` accepts only
+/// where they belong (the demo harness: a state directory `thoth demo`
+/// made), so they are not named among the supported ones.
+pub const BUILT_IN_HARNESSES: &[Harness] = &[demo::HARNESS];
+
 fn find_harness(harness: &str) -> Option<&'static Harness> {
-    HARNESSES.iter().find(|h| h.name == harness)
+    HARNESSES.iter().chain(BUILT_IN_HARNESSES).find(|h| h.name == harness)
 }
 
 /// The adapter for a profile's harness. Anything unlisted is Claude Code:
@@ -658,13 +677,21 @@ mod tests {
         let claude = claude_code::ClaudeCodeAdapter { bin: "claude".into() };
         let codex = codex::CodexAdapter { bin: "codex".into() };
         let agy = antigravity::AntigravityAdapter { bin: "agy".into() };
-        assert_eq!(claude.reviewer_allowed_tools(default, false), default);
-        assert_eq!(claude.reviewer_allowed_tools(default, true), format!("{default},WebFetch,WebSearch"));
-        assert_eq!(codex.reviewer_allowed_tools(default, true), default);
-        assert_eq!(codex.reviewer_allowed_tools(default, false), default);
+        let exe = r"C:\tools\thoth.exe";
+        let claude_plain = r#"Read,Glob,Grep,Bash("C:\tools\thoth.exe" evidence show *),Write(./.agent/**),Edit(./.agent/**)"#;
+        assert_eq!(claude.reviewer_allowed_tools(default, false, exe), claude_plain);
+        assert_eq!(claude.reviewer_allowed_tools(default, true, exe), format!("{claude_plain},WebFetch,WebSearch"));
+        for research in [false, true] {
+            let list = claude.reviewer_allowed_tools(default, research, exe);
+            for bare in ["Bash", "Write", "Edit"] {
+                assert!(!list.split(',').any(|t| t == bare), "{list}");
+            }
+        }
+        assert_eq!(codex.reviewer_allowed_tools(default, true, exe), default);
+        assert_eq!(codex.reviewer_allowed_tools(default, false, exe), default);
         let agy_default = antigravity::AGY_REVIEWER_TOOLS.join(",");
-        assert_eq!(agy.reviewer_allowed_tools(default, false), agy_default);
-        assert_eq!(agy.reviewer_allowed_tools(default, true), format!("{agy_default},search_web,read_url_content"));
+        assert_eq!(agy.reviewer_allowed_tools(default, false, exe), agy_default);
+        assert_eq!(agy.reviewer_allowed_tools(default, true, exe), format!("{agy_default},search_web,read_url_content"));
     }
 
     #[test]
@@ -672,7 +699,7 @@ mod tests {
         let sources = crate::review_json::sources_to_check(&serde_json::json!({"claims":[
             {"kind":"research", "text":"claim\nwith newline", "sources":[{"url":" file:///page ", "quote":"quote\nwith newline"}]}]}));
         for (harness, open, local, output) in [
-            ("claude-code", "WebFetch", "Read or Bash", "shell redirect"),
+            ("claude-code", "WebFetch", "use Read to read the local path", "with the Write tool"),
             ("codex", "web_search", "cat", "final message"),
             ("antigravity", "read_url_content", "read_file", "structured_output"),
         ] {

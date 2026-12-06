@@ -1844,6 +1844,15 @@ impl McpServer {
     fn call(&mut self, id: u64, name: &str, arguments: Value) -> Value {
         self.request(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}}))
     }
+
+    fn request_line(&mut self, line: &str) -> Value {
+        use std::io::{BufRead, Write};
+        writeln!(self.input, "{line}").unwrap();
+        self.input.flush().unwrap();
+        let mut answer = String::new();
+        self.output.read_line(&mut answer).unwrap();
+        serde_json::from_str(&answer).unwrap()
+    }
 }
 
 impl Drop for McpServer {
@@ -1900,8 +1909,26 @@ fn the_three_pipeline_tools_start_show_and_stop_through_mcp() {
     let r = server.call(5, "thoth_pipeline_show", json!({"task": task, "wait_seconds": 1}));
     assert_eq!(r["result"]["isError"], false, "exit 3 is a poll, not an error: {r}");
     assert_eq!(r["result"]["structuredContent"]["status"], "running");
-    let r = server.call(6, "thoth_pipeline_show", json!({"task": task, "wait_seconds": 99}));
-    assert_eq!(r["result"]["isError"], true, "bounded by the server maximum: {r}");
+    let polled = r["result"]["structuredContent"].clone();
+    let too_large = format!("1{}", "0".repeat(309));
+    for (id, wait) in [(6, "99"), (9, "9223372036854775808"), (10, too_large.as_str())] {
+        let before = std::time::Instant::now();
+        let r = server.request_line(&format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"thoth_pipeline_show","arguments":{{"task":"{task}","wait_seconds":{wait}}}}}}}"#
+        ));
+        let took = before.elapsed();
+        assert_eq!(r["id"], id, "{r}");
+        assert_eq!(r["result"]["isError"], false, "bounded by the server maximum: {r}");
+        assert!(took >= std::time::Duration::from_secs(5), "{wait}: returned after {took:?}");
+        let content = r["result"]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2, "{r}");
+        let note = content[0]["text"].as_str().unwrap();
+        assert!(note.contains(&format!("wait_seconds asked for {wait} seconds")) && note.contains("maximum of 5 seconds"), "{note}");
+        let doc = &r["result"]["structuredContent"];
+        assert_eq!(&serde_json::from_str::<Value>(content[1]["text"].as_str().unwrap()).unwrap(), doc);
+        assert_eq!(doc["status"], "running", "{wait}: {r}");
+        assert_eq!(doc["pipeline_id"], polled["pipeline_id"], "{r}");
+    }
     let r = server.call(7, "thoth_pipeline_stop", json!({"task": task}));
     assert_eq!(r["result"]["isError"], false, "{r}");
     assert_eq!(r["result"]["structuredContent"]["pipeline_id"], started["pipeline_id"]);
@@ -1939,4 +1966,38 @@ fn a_secret_in_the_reason_never_reaches_show_events_or_the_pipeline_files() {
         let body = std::fs::read_to_string(e.path()).unwrap_or_default();
         assert!(!body.contains(&secret), "{:?}", e.path());
     }
+}
+
+/// SMALL-20 T4 (a): a stop request ends a verify step only while the process
+/// at its pid has the start recorded when the step began. With
+/// THOTH_TEST_WRONG_START the recorded start is one tick off, so the stop
+/// leaves the check running; once its gate opens it finishes, and the
+/// pipeline stops through its stop check after the step.
+#[test]
+fn stop_during_verify_leaves_a_check_whose_recorded_start_does_not_match_and_lets_it_finish() {
+    let f = setup();
+    add_check_in(&f, &f.repo_path(), "gated", "gate F");
+    approve_in(&f, &f.repo_path());
+    let task = create(&f);
+    let mut env = worker_env(&task, "hooks", "review_pass");
+    env.push(("THOTH_TEST_WRONG_START", "pipeline"));
+    start(&f, &task, &[], &env);
+    wait_show(&f, &task, "F in verify", |v| v["step"] == "verify" && !gate_log(&f, "F").0.is_empty());
+    let check_pid = gate_log(&f, "F").0[0].1;
+    // the pipeline is not stale (its heartbeat is fresh), so stop asks it
+    let stopped = ok(&f, &["pipeline", "stop", &task, "--json"], &[]);
+    assert_eq!(stopped["status"], "running", "{stopped}");
+
+    let until = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < until {
+        assert!(common::pid_alive(check_pid, FAKE_CHECK), "the check {check_pid} was ended");
+        assert!(gate_log(&f, "F").1.is_empty(), "the check finished before its gate opened");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    open_gate(&f, "F");
+    let doc = wait_stopped(&f, &task);
+    assert_eq!(gate_log(&f, "F").1.len(), 1, "the check did not finish: {doc:#}");
+    assert_eq!(stop_reason(&doc), "stopped", "{doc:#}\n{}", log_of(&doc));
+    assert!(steps(&doc, "review_start").is_empty(), "{doc:#}");
 }

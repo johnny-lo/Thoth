@@ -44,14 +44,40 @@ fn image_stem(s: &str) -> String {
         .to_string()
 }
 
-/// Confirms `pid` is still the process this run actually started - matched
-/// by executable stem (see `image_stem`), not raw pid - before killing it.
-/// Both the worker and the runner go through this same policy so the two are
-/// provably identical (fix round 2, I1: they used to be two separately
-/// hand-written copies).
+/// What `cancel`'s escalation found and did, pid by pid.
+#[derive(Default)]
+struct Escalation {
+    killed: Vec<u32>,
+    kill_errors: Vec<String>,
+    /// CANCEL-1: pids that now belong to another process; left alone.
+    reused: Vec<u32>,
+    notes: Vec<String>,
+}
+
+/// Confirms `pid` is still the process this run actually started before
+/// killing it. Both the worker and the runner go through this same policy so
+/// the two are provably identical (fix round 2, I1: they used to be two
+/// separately hand-written copies).
 ///
-/// Three distinct outcomes, not just kill-or-don't, because they mean
-/// different things to an operator reading `notes`/`kill_errors`:
+/// CANCEL-1: first by the start recorded beside the pid (`recorded_start`,
+/// see `process::start`), which names one process for good:
+/// - no process holds the pid: `pid gone`, as below;
+/// - the process holding it has another start: it is not the run's, so it is
+///   not killed, not even partly (no job, worker group, unit, descendant or
+///   process-group kill); the pid goes to `reused` with a `pid gone` note -
+///   benign like a gone pid;
+/// - the same start: the run's own process, killed with its tree whatever
+///   image it shows now (a worker that exec'd into another program, a shell
+///   whose THOTH_CLAUDE_BIN differs). On Windows it is held open from the
+///   comparison until the kill is confirmed, so its pid cannot pass on in
+///   between; on Linux the start is compared right before the kill.
+///
+/// A pid recorded without a start (a run an older thoth recorded, a start
+/// naming another pid or not parsing), and one whose holder's start cannot
+/// be read, are judged by the image rule from before, matched by executable
+/// stem (see `image_stem`), not raw pid. Three distinct outcomes, not just
+/// kill-or-don't, because they mean different things to an operator reading
+/// `notes`/`kill_errors`:
 /// - `Ok(None)`: `pid` is simply gone - benign, and often *expected* here:
 ///   the fix round 1 controller ruling is that a dead runner takes its
 ///   worker down with it via the job, so the counterpart of whichever pid
@@ -75,12 +101,35 @@ fn image_stem(s: &str) -> String {
 fn confirm_then_kill(
     ctrl: &dyn process::ProcessController,
     pid: u32,
+    recorded_start: Option<&str>,
     expected_stem: &str,
     label: &str,
-    killed: &mut Vec<u32>,
-    kill_errors: &mut Vec<String>,
-    notes: &mut Vec<String>,
+    out: &mut Escalation,
 ) {
+    match process::start::judge(pid, recorded_start) {
+        process::start::Verdict::Gone => {
+            out.notes.push(format!("{label} pid {pid}: pid gone"));
+            return;
+        }
+        process::start::Verdict::Other => {
+            out.reused.push(pid);
+            out.notes.push(format!(
+                "{label} pid {pid}: pid gone (the pid now belongs to another process; not killed)"
+            ));
+            return;
+        }
+        // Windows: `_held` keeps the process open until the end of this arm,
+        // after its kill is confirmed.
+        process::start::Verdict::Same(_held) => {
+            match ctrl.kill_tree(pid) {
+                Ok(()) => out.killed.push(pid),
+                Err(e) => out.kill_errors.push(format!("pid {pid}: {e}")),
+            }
+            return;
+        }
+        process::start::Verdict::NoRecord | process::start::Verdict::Unreadable => {}
+    }
+    let (killed, kill_errors, notes) = (&mut out.killed, &mut out.kill_errors, &mut out.notes);
     match process::image_name(pid) {
         Ok(None) => {
             notes.push(format!("{label} pid {pid}: pid gone"));
@@ -253,40 +302,54 @@ pub fn run(paths: &Paths, cwd: &Path, needle: &str, json: bool) -> Result<i32> {
         .map(|p| image_stem(&p.to_string_lossy()))
         .unwrap_or_else(|_| "thoth".to_string());
 
-    let mut killed: Vec<u32> = Vec::new();
-    let mut kill_errors: Vec<String> = Vec::new();
-    let mut notes: Vec<String> = Vec::new();
+    // CANCEL-1: each pid with the start recorded beside it, read together so
+    // a pid is never judged against another process's start.
+    let recorded = crate::db::starts::run_processes(&conn, &run_id)?.unwrap_or_else(|| {
+        crate::db::starts::RunProcesses {
+            runner_pid: latest.runner_pid,
+            worker_pid: latest.worker_pid,
+            ..Default::default()
+        }
+    });
+    let mut esc = Escalation::default();
 
-    if let Some(worker_pid) = latest.worker_pid {
+    if let Some(worker_pid) = recorded.worker_pid {
         confirm_then_kill(
             ctrl.as_ref(),
             worker_pid as u32,
+            recorded.worker_start.as_deref(),
             &harness_stem,
             "worker",
-            &mut killed,
-            &mut kill_errors,
-            &mut notes,
+            &mut esc,
         );
     }
 
-    if let Some(runner_pid) = latest.runner_pid {
+    if let Some(runner_pid) = recorded.runner_pid {
         confirm_then_kill(
             ctrl.as_ref(),
             runner_pid as u32,
+            recorded.runner_start.as_deref(),
             &thoth_stem,
             "runner",
-            &mut killed,
-            &mut kill_errors,
-            &mut notes,
+            &mut esc,
         );
     }
+    let Escalation { killed, kill_errors, reused, notes } = esc;
+    // Human output: today's line, then the pids left alone.
+    let left_alone = if reused.is_empty() {
+        String::new()
+    } else {
+        format!("; left alone, the pid now belongs to another process: {reused:?}")
+    };
 
     // A pid we could not confirm dead means we cannot honestly call this
     // `cancelled`: something may still be writing in the worktree. Record it
     // as `failed` with the kill error, so `status` and `events` show the
     // truth instead of a clean cancellation that did not happen. Only a pid
-    // that is confirmed simply gone (`notes` above) is benign; a pid whose
-    // image did not match what we expected is now also a kill error
+    // that is confirmed simply gone (`notes` above) is benign - and, since
+    // CANCEL-1, a pid whose holder has another start than the recorded one,
+    // which is not the run's process at all; a pid recorded without a start
+    // whose image did not match what we expected is still a kill error
     // (Important 3), because that mismatch may just mean this shell's
     // `THOTH_CLAUDE_BIN` differs from the one active at dispatch time,
     // not that the process is actually dead or unrelated.
@@ -326,6 +389,7 @@ pub fn run(paths: &Paths, cwd: &Path, needle: &str, json: bool) -> Result<i32> {
         "escalated": true,
         "killed_pids": killed,
         "kill_errors": kill_errors,
+        "reused_pids": reused,
         "notes": notes,
     });
     // Reuse the runner's own atomic settle (Task 8/11 controller ruling)
@@ -380,6 +444,8 @@ pub fn run(paths: &Paths, cwd: &Path, needle: &str, json: bool) -> Result<i32> {
             "escalated": true,
             "killed_pids": killed,
             "kill_errors": kill_errors,
+            "reused_pids": reused,
+            "notes": notes,
             "note": "the run settled on its own just before this escalation's write landed; \
                      nothing was overwritten to the row",
         });
@@ -388,7 +454,7 @@ pub fn run(paths: &Paths, cwd: &Path, needle: &str, json: bool) -> Result<i32> {
             &v,
             &format!(
                 "run {run_id} already reached {now_status} before cancel's escalation applied; \
-                 left as is"
+                 left as is{left_alone}"
             ),
         );
         if !confirmed {
@@ -409,14 +475,16 @@ pub fn run(paths: &Paths, cwd: &Path, needle: &str, json: bool) -> Result<i32> {
         "escalated": true,
         "killed_pids": killed,
         "kill_errors": kill_errors,
+        "reused_pids": reused,
+        "notes": notes,
     });
     output::emit(
         json,
         &v,
         &if all_dead {
-            format!("run {run_id} cancelled; killed pids {killed:?}")
+            format!("run {run_id} cancelled; killed pids {killed:?}{left_alone}")
         } else {
-            format!("run {run_id} marked failed: {error_text}")
+            format!("run {run_id} marked failed: {error_text}{left_alone}")
         },
     );
     // Non-zero when a process survived: the operator has to go look.

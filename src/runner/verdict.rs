@@ -54,9 +54,9 @@ pub(super) fn ingest_result(
         match state::get_task(conn, &run.task_id) {
             Ok(Some(task)) => {
                 let path = Path::new(&run.worktree).join(crate::spec_review_prompt::OUTPUT_FILE);
-                stream.adapter.write_review_output(&path, tally.result.as_ref(), &run_dir);
+                let missing = stream.adapter.write_review_output(&path, tally.result.as_ref(), &run_dir);
                 let ingested =
-                    crate::commands::spec_review::ingest_run_path(conn, repo_root, run, &task, &path);
+                    crate::commands::spec_review::ingest_run_path(conn, repo_root, run, &task, &path, missing);
                 spec_verdict = ingested.verdict;
                 ingested.outcome
             }
@@ -112,7 +112,8 @@ pub(super) fn ingest_result(
                 let review_path = Path::new(&run.worktree).join(".agent").join("review.json");
                 // A reviewer whose harness cannot write files has its verdict
                 // written here from the result line, for the unchanged ingest.
-                stream.adapter.write_review_output(&review_path, tally.result.as_ref(), &run_dir);
+                // AGYOUT-1: `missing` is the read reason when it wrote nothing.
+                let missing = stream.adapter.write_review_output(&review_path, tally.result.as_ref(), &run_dir);
                 // EVOPEN-1: a Codex or agy reviewer's reads of its evidence
                 // files, found in its own stream, before the review is judged
                 // (a refused review gets them too). Not for a source check.
@@ -140,9 +141,9 @@ pub(super) fn ingest_result(
                     (crate::spec_edits::ReviewMode::Confirm, Err(e)) => crate::commands::review_fix::confirm_read_failed(
                         conn,
                         run,
-                        format!("could not read review.json at {}: {e}", review_path.display()),
+                        missing.unwrap_or_else(|| format!("could not read review.json at {}: {e}", review_path.display())),
                     ),
-                    _ => crate::commands::review::ingest_review_path(conn, run, &task, &target, &review_path),
+                    _ => crate::commands::review::ingest_review_path(conn, run, &task, &target, &review_path, missing),
                 };
                 if ingested.candidate_commit.is_some() {
                     ingest_candidate = ingested.candidate_commit.clone();

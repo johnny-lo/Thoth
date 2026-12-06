@@ -49,6 +49,13 @@ pub fn try_eprintln_masked(text: &str) {
     let _ = writeln!(std::io::stderr(), "{}", render_err(text, &Masker::current()));
 }
 
+/// DEMO-1: `text` to stderr masked with `masker`, for a command that masks
+/// with its own state directory rather than the user's (`thoth demo`).
+pub fn eprintln_with(masker: &Masker, text: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{}", render_err(text, masker));
+}
+
 /// Print an error to stderr in the requested shape.
 pub fn emit_err(json_mode: bool, message: &str) {
     let message = Masker::current().mask_text(message).0;

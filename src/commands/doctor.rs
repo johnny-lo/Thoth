@@ -17,7 +17,7 @@ use crate::config::{self, Paths, StateDirProbe};
 use crate::db::global::{self, Profile};
 use crate::lang::{self, Lang};
 use crate::plan_label;
-use crate::user_shell::UserShell;
+use crate::user_shell::{self, UserShell};
 use anyhow::{anyhow, Result};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
@@ -119,10 +119,7 @@ pub fn run(cwd: &Path, shell_flag: Option<&str>, json: bool) -> Result<i32> {
 
     let mut items = vec![state_dir_item(&c, &probe)];
     let profiles = read_profiles(&paths);
-    let used = |harness: &str| match &profiles {
-        Profiles::Listed(list) => list.iter().any(|p| p.harness == harness),
-        _ => false,
-    };
+    let used = |harness: &str| profile_use(&profiles, harness);
     let rerun = "doctor.fix.rerun";
     items.push(cli_item(&c, Cli::Claude, used(HARNESS_CLAUDE_CODE), rerun));
     items.push(cli_item(&c, Cli::Codex, used(HARNESS_CODEX), rerun));
@@ -306,8 +303,28 @@ pub(crate) fn first_line(bytes: &[u8]) -> String {
         .to_string()
 }
 
+/// Whether a profile uses a CLI, as far as the profile list tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProfileUse {
+    Used,
+    /// No profile uses it, or there is no global database at all.
+    Unused,
+    /// The global database is there but its profile list could not be read.
+    Unknown,
+}
+
+/// What `profiles` says about `harness`: `Unknown` only when the list could
+/// not be read (`Profiles::Failed`); no database is `Unused`.
+pub(crate) fn profile_use(profiles: &Profiles, harness: &str) -> ProfileUse {
+    match profiles {
+        Profiles::Listed(list) if list.iter().any(|p| p.harness == harness) => ProfileUse::Used,
+        Profiles::Failed(_) => ProfileUse::Unknown,
+        _ => ProfileUse::Unused,
+    }
+}
+
 /// `rerun_key` is the last fix line's message (doctor's or setup's).
-pub(crate) fn cli_item(c: &Ctx, cli: Cli, used: bool, rerun_key: &str) -> Item {
+pub(crate) fn cli_item(c: &Ctx, cli: Cli, used: ProfileUse, rerun_key: &str) -> Item {
     let raw = cli.raw();
     let source = if std::env::var_os(cli.var()).is_some() {
         "env"
@@ -318,10 +335,16 @@ pub(crate) fn cli_item(c: &Ctx, cli: Cli, used: bool, rerun_key: &str) -> Item {
             _ => "path",
         }
     };
+    cli_item_for(c, cli, &raw, source, used, rerun_key)
+}
+
+/// `cli_item` for a program `raw` already read and its `source`: runs
+/// `raw --version` and judges the result.
+pub(crate) fn cli_item_for(c: &Ctx, cli: Cli, raw: &str, source: &str, used: ProfileUse, rerun_key: &str) -> Item {
     let label = c.t(&format!("doctor.label.{}", cli.id()), &[]);
     let mut data = json!({"raw": raw, "source": source, "program": null, "args": null, "version": null});
-    let problem = match run_cli(&raw, &["--version"]) {
-        Err(e) => Some(c.t("doctor.cli.not_run", &[&raw, &e])),
+    let problem = match run_cli(raw, &["--version"]) {
+        Err(e) => Some(c.t("doctor.cli.not_run", &[raw, &e])),
         Ok(ran) => {
             let mut version = first_line(&ran.out.stdout);
             if version.is_empty() {
@@ -334,11 +357,11 @@ pub(crate) fn cli_item(c: &Ctx, cli: Cli, used: bool, rerun_key: &str) -> Item {
                 return c.item(cli.id(), label, Status::Ok, c.t("doctor.cli.ok", &[&version]), None, data);
             }
             let code = ran.out.status.code().map_or("none".to_string(), |n| n.to_string());
-            Some(c.t("doctor.cli.exit", &[&raw, &code, &first_line(&ran.out.stderr)]))
+            Some(c.t("doctor.cli.exit", &[raw, &code, &first_line(&ran.out.stderr)]))
         }
     };
     let mut detail = problem.unwrap_or_default();
-    if !used {
+    if used == ProfileUse::Unused {
         detail = Txt::join(&[detail, c.t("doctor.cli.unused", &[])], " ");
     }
     let mut fix = match cli {
@@ -353,7 +376,9 @@ pub(crate) fn cli_item(c: &Ctx, cli: Cli, used: bool, rerun_key: &str) -> Item {
         ));
     }
     fix.push(c.t(rerun_key, &[]));
-    let status = if used { Status::Fail } else { Status::Warn };
+    // SMALL-19: a list that could not be read may well name this CLI, so a
+    // CLI that does not run fails then, as when a profile uses it.
+    let status = if used == ProfileUse::Unused { Status::Warn } else { Status::Fail };
     c.item(cli.id(), label, status, detail, c.lines(fix), data)
 }
 
@@ -667,6 +692,25 @@ pub(crate) fn marketplace_add_command(source: &str) -> String {
     }
 }
 
+/// `marketplace_add_command` as written for `shell` (SMALL-21): the source
+/// is one word that bash and sh (`user_shell::posix_word`) or PowerShell
+/// (`user_shell::powershell_word`) take literally; under cmd it is written
+/// as `marketplace_add_command` writes it.
+pub(crate) fn marketplace_add_command_for(shell: UserShell, source: &str) -> String {
+    match shell {
+        UserShell::Cmd => marketplace_add_command(source),
+        UserShell::PowerShell => format!("claude plugin marketplace add {}", user_shell::powershell_word(source)),
+        UserShell::Bash | UserShell::Sh => format!("claude plugin marketplace add {}", user_shell::posix_word(source)),
+    }
+}
+
+/// The path of the `chmod 600` fix (a POSIX command whatever the shell) as
+/// bash and sh take it literally (SMALL-21: `user_shell::posix_word`).
+/// `config list`'s warning writes its `chmod 600` by the same rule (SMALL-20).
+pub(crate) fn chmod_path(path: &str) -> String {
+    user_shell::posix_word(path)
+}
+
 /// The first of `<home>/.cargo/bin` and `<home>/.local/bin` that holds
 /// `program` (or `program.exe`); `None` for a program word with a path in it.
 pub(crate) fn well_known_dir(program: &str, home: Option<&Path>, is_file: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
@@ -815,7 +859,7 @@ fn add_secrets(c: &Ctx, home: &Path, item: &mut Item) {
         warn(item, "doctor.config.secrets_unknown", &[&en, &path, &keys], &[&local, &path, &keys], fix);
     }
     if report.private == Some(false) {
-        let fix = c.t("doctor.fix.secrets_private", &[&format!("chmod 600 {path}")]);
+        let fix = c.t("doctor.fix.secrets_private", &[&format!("chmod 600 {}", chmod_path(&path))]);
         let (en, local) = (item.detail.en.clone(), item.detail.local.clone());
         warn(item, "doctor.config.secrets_exposed", &[&en, &path], &[&local, &path], fix);
     }
@@ -880,7 +924,7 @@ pub(crate) fn plugin_item(c: &Ctx, repo_root: Option<&Path>) -> Item {
         let fix = c.lines(vec![
             c.t(
                 "doctor.fix.plugin_install",
-                &[&marketplace_add_command(&plugin_marketplace_source(repo_root))],
+                &[&marketplace_add_command_for(c.shell, &plugin_marketplace_source(repo_root))],
             ),
             Txt::raw("claude plugin install thoth@thoth"),
         ]);
@@ -926,6 +970,37 @@ mod tests {
         );
         assert_eq!(marketplace_add_command("/home/u/my thoth"), "claude plugin marketplace add \"/home/u/my thoth\"");
         assert_eq!(marketplace_add_command("/home/u/thoth"), "claude plugin marketplace add /home/u/thoth");
+    }
+
+    /// SMALL-19 AC3: a program that does not exist, judged with the profile
+    /// list unreadable, read and used, read and unused. No process
+    /// environment is read or set: the program and its source are arguments.
+    #[test]
+    fn doctor_a_cli_that_does_not_run_fails_when_the_profiles_cannot_be_read() {
+        let c = Ctx { lang: Lang::En, shell: UserShell::Bash };
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("no-such-dir").join("claude-missing");
+        let raw = gone.to_str().unwrap();
+        let unused = "(no profile uses it)";
+
+        let unknown = cli_item_for(&c, Cli::Claude, raw, "env", ProfileUse::Unknown, "doctor.fix.rerun");
+        assert_eq!(unknown.status, Status::Fail, "{}", unknown.detail.en);
+        assert!(unknown.detail.en.contains(raw), "{}", unknown.detail.en);
+        assert!(!unknown.detail.en.contains(unused), "{}", unknown.detail.en);
+
+        let used = cli_item_for(&c, Cli::Claude, raw, "env", ProfileUse::Used, "doctor.fix.rerun");
+        assert_eq!(used.status, Status::Fail, "{}", used.detail.en);
+        assert!(!used.detail.en.contains(unused), "{}", used.detail.en);
+
+        let idle = cli_item_for(&c, Cli::Claude, raw, "env", ProfileUse::Unused, "doctor.fix.rerun");
+        assert_eq!(idle.status, Status::Warn, "{}", idle.detail.en);
+        assert!(idle.detail.en.ends_with(unused), "{}", idle.detail.en);
+
+        // which list state each case is
+        let failed = Profiles::Failed("file is not a database".into());
+        assert_eq!(profile_use(&failed, HARNESS_CLAUDE_CODE), ProfileUse::Unknown);
+        assert_eq!(profile_use(&Profiles::NoDb, HARNESS_CLAUDE_CODE), ProfileUse::Unused);
+        assert_eq!(profile_use(&Profiles::Listed(Vec::new()), HARNESS_CLAUDE_CODE), ProfileUse::Unused);
     }
 
     #[test]

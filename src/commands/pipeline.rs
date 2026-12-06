@@ -39,8 +39,8 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Set on every child command a pipeline runs: the pipeline it belongs to.
@@ -210,12 +210,58 @@ fn live_thoth(pid: i64) -> bool {
     }
 }
 
-/// Running, a heartbeat older than 15 s (as `status` judges runs) and no
-/// matching live thoth process at its pid.
-fn is_stale(row: &Row, now: &str) -> bool {
-    row.status == "running"
-        && crate::commands::status::heartbeat_is_stale(now, row.heartbeat_at.as_deref(), "running")
-        && !row.pid.is_some_and(live_thoth)
+/// Whether a recorded pid (a pipeline's, a slot owner's) still names the
+/// process recorded for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Holder {
+    Alive,
+    /// No process at the pid, or (no start recorded) another program there.
+    Gone,
+    /// CANCEL-1: the process at the pid has another start than the recorded one.
+    Reused,
+}
+
+/// CANCEL-1: `pid` recorded with `start` (`process::start`) names its
+/// process only while the process holding `pid` has that start. A pid
+/// recorded without a start (an older thoth's record, a start naming another
+/// pid or not parsing), or one whose holder's start cannot be read, keeps
+/// the rule from before: alive while it runs this thoth's image or cannot be
+/// asked about (`live_thoth`).
+fn holder(pid: i64, start: Option<&str>) -> Holder {
+    use crate::process::start::Verdict;
+    match crate::process::start::judge_stored(pid, start) {
+        Verdict::Same(_) => Holder::Alive,
+        Verdict::Gone => Holder::Gone,
+        Verdict::Other => Holder::Reused,
+        Verdict::NoRecord | Verdict::Unreadable => {
+            if live_thoth(pid) {
+                Holder::Alive
+            } else {
+                Holder::Gone
+            }
+        }
+    }
+}
+
+/// `Some` when the pipeline is stale - running, a heartbeat older than 15 s
+/// (as `status` judges runs) and its pid no longer naming its process -
+/// saying how its pid was found.
+fn stale_holder(conn: &Connection, row: &Row, now: &str) -> Option<Holder> {
+    if row.status != "running"
+        || !crate::commands::status::heartbeat_is_stale(now, row.heartbeat_at.as_deref(), "running")
+    {
+        return None;
+    }
+    let found = match row.pid {
+        None => Holder::Gone,
+        // a start that cannot be read from the table reads as none
+        Some(pid) => holder(pid, crate::db::starts::pipeline_start(conn, &row.id).ok().flatten().as_deref()),
+    };
+    (found != Holder::Alive).then_some(found)
+}
+
+fn is_stale(conn: &Connection, row: &Row, now: &str) -> bool {
+    stale_holder(conn, row, now).is_some()
 }
 
 // --- the stop record -------------------------------------------------------------------
@@ -310,15 +356,22 @@ fn settle(conn: &Connection, row: &Row, stop: &Stop, masker: &Masker) -> Result<
     Ok(done)
 }
 
-fn stale_stop(row: &Row) -> Stop {
+/// The stop of a stale pipeline; `found` is how its pid was found
+/// (`stale_holder`).
+fn stale_stop(row: &Row, found: Holder) -> Stop {
+    let pid = row.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into());
+    let at_pid = if found == Holder::Reused {
+        format!("pid {pid} now belongs to another process")
+    } else {
+        format!("no thoth process at pid {pid}")
+    };
     Stop::new(
         "stale",
         format!(
-            "pipeline {} stopped answering: last heartbeat {} and no thoth process at pid {}; it is \
-             recorded as stopped. No worker was cancelled.",
+            "pipeline {} stopped answering: last heartbeat {} and {at_pid}; it is recorded as \
+             stopped. No worker was cancelled.",
             row.id,
             row.heartbeat_at.as_deref().unwrap_or("never"),
-            row.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into())
         ),
     )
     .next(format!("thoth status {}", row.task_id))
@@ -369,8 +422,13 @@ fn duration(flag: &str, value: Option<&str>) -> Result<Option<u64>> {
 /// Checks one `PROFILE:MODEL[:EFFORT]` entry; reads only. The inner error is
 /// why the entry fails (the text after `invalid --FLAG entry K of L ('E'): `);
 /// the outer one is a database error. Without a profile database
-/// (`gconn` None) every profile is unknown.
-pub(crate) fn check_entry(gconn: Option<&Connection>, raw: &str) -> Result<std::result::Result<Entry, String>> {
+/// (`gconn` None) every profile is unknown. `home` is the state directory,
+/// where a demo profile may run only when `thoth demo` made it (DEMO-1).
+pub(crate) fn check_entry(
+    gconn: Option<&Connection>,
+    home: &Path,
+    raw: &str,
+) -> Result<std::result::Result<Entry, String>> {
     use crate::commands::auto_pick::{effort_optional, is_auto, AUTO};
     let parts: Vec<&str> = raw.split(':').map(str::trim).collect();
     if !(2..=3).contains(&parts.len()) || parts.iter().any(|p| p.is_empty()) {
@@ -392,9 +450,7 @@ pub(crate) fn check_entry(gconn: Option<&Connection>, raw: &str) -> Result<std::
         return Ok(Err(format!("no such profile: {profile_id}")));
     };
     let gconn = gconn.expect("a profile was found, so there is a connection");
-    if let Err(e) =
-        crate::commands::profile::require_supported_harness(&format!("profile {profile_id}"), &profile.harness)
-    {
+    if let Err(e) = crate::adapter::demo::require_launchable(home, profile_id, &profile.harness) {
         return Ok(Err(format!("{e:#}")));
     }
     let adapter = crate::adapter::for_harness(&profile.harness);
@@ -421,15 +477,22 @@ pub(crate) fn check_entry(gconn: Option<&Connection>, raw: &str) -> Result<std::
 }
 
 /// Checks one flag entry: `invalid FLAG entry K of L ('ENTRY'): WHY`.
-pub(crate) fn parse_entry(gconn: Option<&Connection>, flag: &str, pos: usize, total: usize, raw: &str) -> Result<Entry> {
-    check_entry(gconn, raw)?.map_err(|why| anyhow!("invalid {flag} entry {pos} of {total} ('{raw}'): {why}"))
+pub(crate) fn parse_entry(
+    gconn: Option<&Connection>,
+    home: &Path,
+    flag: &str,
+    pos: usize,
+    total: usize,
+    raw: &str,
+) -> Result<Entry> {
+    check_entry(gconn, home, raw)?.map_err(|why| anyhow!("invalid {flag} entry {pos} of {total} ('{raw}'): {why}"))
 }
 
 /// LIGHT-1: checks one entry of a stored default list again at start; one
 /// that no longer passes refuses the start (nothing is skipped).
-fn parse_stored_entry(gconn: &Connection, flag: &str, pos: usize, total: usize, e: &Entry) -> Result<Entry> {
+fn parse_stored_entry(gconn: &Connection, home: &Path, flag: &str, pos: usize, total: usize, e: &Entry) -> Result<Entry> {
     let raw = e.text();
-    check_entry(Some(gconn), &raw)?.map_err(|why| {
+    check_entry(Some(gconn), home, &raw)?.map_err(|why| {
         anyhow!(
             "invalid stored default {flag} entry {pos} of {total} ('{raw}'): {why}; store a list that passes \
              with `thoth pipeline defaults set {flag} PROFILE:MODEL[:EFFORT] --reason TEXT`, or give \
@@ -543,6 +606,7 @@ fn risk_rule(subject: &str, risk: &str, impl_default: &Stored, rev_default: &Sto
 /// default as stored. Nothing is picked, ranked or reordered.
 fn entries_of(
     gconn: &Connection,
+    home: &Path,
     a: &StartArgs<'_>,
     impl_default: &Stored,
     rev_default: &Stored,
@@ -551,12 +615,12 @@ fn entries_of(
     match impl_default {
         None => {
             for (i, raw) in a.implementers.iter().enumerate() {
-                implementers.push(parse_entry(Some(gconn), "--implementer", i + 1, a.implementers.len(), raw)?);
+                implementers.push(parse_entry(Some(gconn), home, "--implementer", i + 1, a.implementers.len(), raw)?);
             }
         }
         Some(l) => {
             for (i, e) in l.entries.iter().enumerate() {
-                implementers.push(parse_stored_entry(gconn, "--implementer", i + 1, l.entries.len(), e)?);
+                implementers.push(parse_stored_entry(gconn, home, "--implementer", i + 1, l.entries.len(), e)?);
             }
         }
     }
@@ -564,12 +628,12 @@ fn entries_of(
     match rev_default {
         None => {
             for (i, raw) in a.reviewers.iter().enumerate() {
-                reviewers.push(parse_entry(Some(gconn), "--reviewer", i + 1, a.reviewers.len(), raw)?);
+                reviewers.push(parse_entry(Some(gconn), home, "--reviewer", i + 1, a.reviewers.len(), raw)?);
             }
         }
         Some(l) => {
             for (i, e) in l.entries.iter().enumerate() {
-                reviewers.push(parse_stored_entry(gconn, "--reviewer", i + 1, l.entries.len(), e)?);
+                reviewers.push(parse_stored_entry(gconn, home, "--reviewer", i + 1, l.entries.len(), e)?);
             }
         }
     }
@@ -628,7 +692,8 @@ struct Prepared {
     conn: Connection,
     task_id: String,
     entry_status: String,
-    stale_olds: Vec<Row>,
+    /// Each stale running pipeline, with how its pid was found.
+    stale_olds: Vec<(Row, Holder)>,
     settings: Settings,
     settings_json: Value,
     require_reason: bool,
@@ -664,8 +729,8 @@ fn prepare_start(paths: &Paths, cwd: &Path, a: &StartArgs<'_>) -> Result<Prepare
     let now = ids::now_rfc3339();
     let mut stale_olds = Vec::new();
     for old in running_for_task(&conn, &task_id)? {
-        if is_stale(&old, &now) {
-            stale_olds.push(old);
+        if let Some(found) = stale_holder(&conn, &old, &now) {
+            stale_olds.push((old, found));
         } else {
             bail!(
                 "task {task_id} already has a running pipeline {} (step {}); follow it with `thoth \
@@ -684,7 +749,7 @@ fn prepare_start(paths: &Paths, cwd: &Path, a: &StartArgs<'_>) -> Result<Prepare
     }
     risk_rule(&format!("task {task_id}"), &task.risk, &impl_default, &rev_default)?;
     let gconn = db::open_global(paths)?;
-    let (implementers, reviewers) = entries_of(&gconn, a, &impl_default, &rev_default)?;
+    let (implementers, reviewers) = entries_of(&gconn, &paths.home, a, &impl_default, &rev_default)?;
     let max_attempts = match max_attempts {
         Some(n) => n,
         None => state::get_task_attempt_cap(&conn, &task_id)?,
@@ -758,7 +823,7 @@ fn record_start(p: &Prepared) -> Result<()> {
     let Prepared { conn, task_id, stale_olds, settings, settings_json, id, row, now, masker, .. } = p;
     let tx = db::write_tx(conn)?;
     for old in running_for_task(&tx, task_id)? {
-        if !stale_olds.iter().any(|s| s.id == old.id) {
+        if !stale_olds.iter().any(|(s, _)| s.id == old.id) {
             bail!(
                 "task {task_id} already has a running pipeline {} (step {}); follow it with `thoth \
                  pipeline show {task_id}`, or stop it with `thoth pipeline stop {task_id}`",
@@ -767,8 +832,8 @@ fn record_start(p: &Prepared) -> Result<()> {
             );
         }
     }
-    for old in stale_olds {
-        settle_in(&tx, old, &stale_stop(old), masker)?;
+    for (old, found) in stale_olds {
+        settle_in(&tx, old, &stale_stop(old, *found), masker)?;
     }
     pipelines::insert_running(&tx, id, task_id, &settings_json.to_string(), now, &row.dir)?;
     state::append_event(
@@ -813,8 +878,8 @@ fn launch_start(p: &Prepared) -> Result<Started> {
         masker,
     );
 
-    let pid = match spawn_background(root, id) {
-        Ok(pid) => pid,
+    let (pid, start) = match spawn_background(root, id) {
+        Ok(started) => started,
         Err(e) => {
             let stop = Stop::new(
                 "spawn_failed",
@@ -829,7 +894,8 @@ fn launch_start(p: &Prepared) -> Result<Started> {
             );
         }
     };
-    pipelines::set_pid(conn, pid as i64, id)?;
+    // CANCEL-1: the pid and its start in one write.
+    crate::db::starts::set_pipeline_pid(conn, pid as i64, start.as_deref(), id)?;
 
     // AUTO-1b: every entry of both lists is used in order, so AUTO-1a's
     // "only the first entry" warning is gone; the key stays for later notes.
@@ -854,16 +920,19 @@ fn launch_start(p: &Prepared) -> Result<Started> {
     })
 }
 
-fn spawn_background(root: &Path, id: &str) -> Result<u32> {
+/// The background process's pid and (CANCEL-1) the text of its start, read
+/// by this process right after starting it (`None` when it could not be read).
+fn spawn_background(root: &Path, id: &str) -> Result<(u32, Option<String>)> {
     if std::env::var_os(SPAWN_FAIL_SEAM).is_some() {
         bail!("{SPAWN_FAIL_SEAM} is set (test seam)");
     }
     let exe = std::env::current_exe()?;
-    crate::process::controller().spawn_detached(
+    let (pid, start) = crate::process::controller().spawn_detached_started(
         &exe.to_string_lossy(),
         &["pipeline-run".to_string(), id.to_string()],
         root,
-    )
+    )?;
+    Ok((pid, crate::process::start::record_text(crate::process::start::Kind::Pipeline, start)))
 }
 
 // --- show, stop, status ------------------------------------------------------------
@@ -902,7 +971,7 @@ fn show_doc(conn: &Connection, row: &Row, now: &str) -> Result<Value> {
         "task_status": task_status,
         "status": row.status,
         "step": row.step,
-        "stale": is_stale(row, now),
+        "stale": is_stale(conn, row, now),
         "stop_requested": row.stop_requested,
         "settings": with_sources(&row.settings),
         "implementer_index": row.implementer_index,
@@ -1193,7 +1262,7 @@ pub fn new(paths: &Paths, cwd: &Path, a: NewArgs<'_>) -> Result<i32> {
     risk_rule(&format!("spec {file}"), &risk, &impl_default, &rev_default)?;
     {
         let gconn = db::open_global(paths)?;
-        entries_of(&gconn, sa, &impl_default, &rev_default)?;
+        entries_of(&gconn, &paths.home, sa, &impl_default, &rev_default)?;
     }
     if !matches!(risk.as_str(), "low" | "normal") {
         bail!("{}", heavy_path_refusal(&a, &file, &risk));
@@ -1287,8 +1356,8 @@ pub fn stop(paths: &Paths, cwd: &Path, needle: &str, json: bool) -> Result<i32> 
     };
     let masker = Masker::load(Some(&paths.home));
     let now = ids::now_rfc3339();
-    if is_stale(&row, &now) {
-        settle(&conn, &row, &stale_stop(&row), &masker)?;
+    if let Some(found) = stale_holder(&conn, &row, &now) {
+        settle(&conn, &row, &stale_stop(&row, found), &masker)?;
         let v = json!({"ok": true, "pipeline_id": row.id, "status": "stopped"});
         output::emit(json, &v, &format!("pipeline {} had stopped answering; it is recorded as stopped (stale)", row.id));
         return Ok(0);
@@ -1329,7 +1398,7 @@ pub(crate) fn status_of_task(conn: &Connection, task_id: &str, now: &str) -> Val
             "pipeline_id": row.id,
             "status": row.status,
             "step": row.step,
-            "stale": is_stale(&row, now),
+            "stale": is_stale(conn, &row, now),
             "stop_reason": row.stop.as_ref().map(|s| s["reason"].clone()),
             "started_at": row.started_at,
             "ended_at": row.ended_at,
@@ -1391,7 +1460,7 @@ pub fn ownership_gate(paths: &Paths, cwd: &Path, target: Target<'_>, command: &s
     let own = std::env::var(PIPELINE_ID_ENV).ok();
     let in_run = std::env::var_os("THOTH_RUN_ID").is_some();
     for row in running_for_task(&conn, &task_id).unwrap_or_default() {
-        if is_stale(&row, &now) {
+        if is_stale(&conn, &row, &now) {
             continue;
         }
         if !in_run && own.as_deref() == Some(row.id.as_str()) {
@@ -1453,7 +1522,9 @@ mod slots {
     }
 
     /// Every slot file with its owner, after taking away the recoverable
-    /// ones: malformed, or whose pid is gone or now runs another program.
+    /// ones: malformed, or whose pid is gone or now runs another program -
+    /// or, CANCEL-1, whose pid is now held by a process with another start
+    /// than the owner's `started` (`holder`).
     fn live_holders(dir: &Path) -> Vec<Value> {
         let mut out = Vec::new();
         let Ok(entries) = std::fs::read_dir(dir) else { return out };
@@ -1469,7 +1540,7 @@ mod slots {
                 .and_then(|t| serde_json::from_str::<Value>(t).ok())
                 .filter(|v| v["pid"].as_i64().is_some() && v["pipeline_id"].is_string());
             match owner {
-                Some(v) if live_thoth(v["pid"].as_i64().unwrap_or(0)) => {
+                Some(v) if holder(v["pid"].as_i64().unwrap_or(0), v["started"].as_str()) == Holder::Alive => {
                     let mut v = v;
                     v["file"] = json!(path.display().to_string());
                     out.push(v);
@@ -1494,6 +1565,13 @@ mod slots {
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
         let deadline = Instant::now() + wait;
         let pid = std::process::id();
+        // CANCEL-1: the owner's start beside its pid (null when it cannot be
+        // read), so a pipeline that later finds this file can tell this
+        // process from another one that took the pid.
+        let started = crate::process::start::record_text(
+            crate::process::start::Kind::Pipeline,
+            crate::process::start::of_self(),
+        );
         loop {
             if stop() {
                 return Ok(Outcome::Stopped);
@@ -1512,6 +1590,7 @@ mod slots {
                         "task_id": owner.task_id,
                         "run_id": owner.run_id,
                         "acquired_at": ids::now_rfc3339(),
+                        "started": started,
                     });
                     // Written whole to a private file, then linked into place:
                     // the link fails when the slot was taken meanwhile, and a
@@ -1594,7 +1673,7 @@ struct Bg {
     exe: PathBuf,
     step_index: i64,
     current_step: String,
-    verify_pid: Arc<AtomicU32>,
+    verify_step: VerifyStep,
     verify_killed: Arc<AtomicBool>,
     /// AUTO-1b: zero-based list positions; they only move forward.
     impl_index: usize,
@@ -1619,6 +1698,11 @@ fn below_normal(child: &std::process::Child) {
 #[cfg(not(windows))]
 fn below_normal(_child: &std::process::Child) {}
 
+/// The verify step that is running, if any: its pid and (CANCEL-1) the text
+/// of the start read when it began, set together and cleared together. The
+/// step has no stored pid; the heartbeat thread reads it from here.
+type VerifyStep = Arc<Mutex<Option<(u32, Option<String>)>>>;
+
 pub fn run_background(pipeline_id: &str) -> Result<i32> {
     let paths = Paths::from_env()?;
     let cwd = std::env::current_dir()?;
@@ -1628,17 +1712,24 @@ pub fn run_background(pipeline_id: &str) -> Result<i32> {
     if row.status != "running" {
         return Ok(0);
     }
-    pipelines::set_pid(&conn, std::process::id() as i64, pipeline_id)?;
+    // CANCEL-1: its own pid with its own start, in one write (the same pid
+    // and start `pipeline start` recorded, unless they could not be read
+    // there).
+    let own_start = crate::process::start::record_text(
+        crate::process::start::Kind::Pipeline,
+        crate::process::start::of_self(),
+    );
+    crate::db::starts::set_pipeline_pid(&conn, std::process::id() as i64, own_start.as_deref(), pipeline_id)?;
     let masker = Masker::load(Some(&paths.home));
     let settings: Settings = serde_json::from_value(row.settings.clone())
         .map_err(|e| anyhow!("pipeline {pipeline_id}'s settings cannot be read: {e}"))?;
-    let verify_pid = Arc::new(AtomicU32::new(0));
+    let verify_step: VerifyStep = Arc::new(Mutex::new(None));
     let verify_killed = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicBool::new(false));
     let heartbeat = {
         let (paths, repo_id, id) = (paths.clone(), repo_id.clone(), row.id.clone());
-        let (pid, killed, done) = (verify_pid.clone(), verify_killed.clone(), done.clone());
-        std::thread::spawn(move || heartbeat_loop(paths, repo_id, id, pid, killed, done))
+        let (step, killed, done) = (verify_step.clone(), verify_killed.clone(), done.clone());
+        std::thread::spawn(move || heartbeat_loop(paths, repo_id, id, step, killed, done))
     };
     let mut bg = Bg {
         paths,
@@ -1652,7 +1743,7 @@ pub fn run_background(pipeline_id: &str) -> Result<i32> {
         exe: std::env::current_exe()?,
         step_index: 0,
         current_step: row.step.clone(),
-        verify_pid,
+        verify_step,
         verify_killed,
         impl_index: 0,
         rev_index: 0,
@@ -1679,23 +1770,49 @@ fn heartbeat_loop(
     paths: Paths,
     repo_id: String,
     id: String,
-    verify_pid: Arc<AtomicU32>,
+    verify_step: VerifyStep,
     killed: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
 ) {
     let Ok(conn) = db::open_state(&paths, &repo_id) else { return };
     let mut last: Option<Instant> = None;
+    // CANCEL-1 test seam (debug builds only, `process::start::test_pause_file`):
+    // while this file exists no heartbeat is written, so a test can make a
+    // live pipeline look stale on Windows as well as on Linux.
+    let pause = crate::process::start::test_pause_file("THOTH_TEST_PIPELINE_PAUSE_FILE");
     while !done.load(Ordering::SeqCst) {
-        if last.is_none_or(|l| l.elapsed() >= HEARTBEAT_EVERY) {
+        let paused = pause.as_deref().is_some_and(Path::exists);
+        if !paused && last.is_none_or(|l| l.elapsed() >= HEARTBEAT_EVERY) {
             let _ = pipelines::beat(&conn, &ids::now_rfc3339(), &id);
             last = Some(Instant::now());
         }
         let stop = pipelines::stop_requested(&conn, &id).unwrap_or(false);
-        let pid = verify_pid.load(Ordering::SeqCst);
-        if stop && pid != 0 && !killed.swap(true, Ordering::SeqCst) {
-            let _ = crate::process::controller().kill_tree(pid);
+        let step = verify_step.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some((pid, start)) = step.filter(|(pid, _)| stop && *pid != 0) {
+            if !killed.swap(true, Ordering::SeqCst) {
+                kill_verify_step(pid, start.as_deref());
+            }
         }
         std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Kills the verify step's tree for a stop request - CANCEL-1: only while
+/// the process holding its pid has the start recorded when the step began
+/// (on Windows held open from that comparison until the kill is confirmed).
+/// A start that could not be read when the step began, or that cannot be
+/// read now, leaves the pid to the rule from before: it is killed.
+fn kill_verify_step(pid: u32, start: Option<&str>) {
+    use crate::process::start::Verdict;
+    match crate::process::start::judge(pid, start) {
+        // `_held` keeps it open (Windows) until the end of this arm
+        Verdict::Same(_held) => {
+            let _ = crate::process::controller().kill_tree(pid);
+        }
+        Verdict::Gone | Verdict::Other => {}
+        Verdict::NoRecord | Verdict::Unreadable => {
+            let _ = crate::process::controller().kill_tree(pid);
+        }
     }
 }
 
@@ -2076,15 +2193,21 @@ impl Bg {
             stdin: None,
         })?;
         let pid = child.id();
+        // CANCEL-1: read while the step is held unreaped (Windows: from its
+        // own handle), so it can only be this step's start.
+        let start = crate::process::start::record_text(
+            crate::process::start::Kind::Pipeline,
+            crate::process::start::of_child(&child),
+        );
         below_normal(&child);
         self.verify_killed.store(false, Ordering::SeqCst);
-        self.verify_pid.store(pid, Ordering::SeqCst);
+        *self.verify_step.lock().unwrap_or_else(|e| e.into_inner()) = Some((pid, start));
         let mut bytes = Vec::new();
         if let Some(mut out) = child.stdout.take() {
             let _ = out.read_to_end(&mut bytes);
         }
         let status = child.wait();
-        self.verify_pid.store(0, Ordering::SeqCst);
+        *self.verify_step.lock().unwrap_or_else(|e| e.into_inner()) = None;
         crate::process::release_job(pid);
         let stderr = std::fs::read(&raw).map(|b| String::from_utf8_lossy(&b).to_string()).unwrap_or_default();
         let _ = std::fs::remove_file(&raw);

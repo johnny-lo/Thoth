@@ -228,7 +228,7 @@ fn the_top_level_keys_and_tables_only_with_the_flag() {
     write_caches(&f);
     let (task, _) = f.create_task(Fixture::SPEC);
     let keys = [
-        "candidates", "live_quota_refresh", "model", "quota_reserve_percent", "role", "score_refresh", "tables", "task_history", "task_id",
+        "candidates", "live_quota_refresh", "model", "model_list_refresh", "quota_reserve_percent", "role", "score_refresh", "tables", "task_history", "task_id",
         "unmatched",
     ];
     for task in [None, Some(task.as_str())] {
@@ -1140,8 +1140,8 @@ fn the_mcp_recommend_tool_returns_the_same_document_as_the_cli() {
     for needle in NEEDLES {
         assert!(description.contains(needle), "{needle}: {description}");
     }
-    // CROSS-1: `tables` joins the parameters
-    assert_eq!(sorted_keys(&tool["inputSchema"]["properties"]), ["repo", "role", "tables", "task"]);
+    // CROSS-1: `tables` joins the parameters; IMP-C6: and `compact`
+    assert_eq!(sorted_keys(&tool["inputSchema"]["properties"]), ["compact", "repo", "role", "tables", "task"]);
     assert_eq!(tool["inputSchema"]["properties"]["tables"], json!({"type": "boolean"}));
     let help = String::from_utf8(f.cmd().args(["recommend", "--help"]).assert().success().get_output().stdout.clone()).unwrap();
     for needle in NEEDLES.iter().chain(&["--tables"]) {

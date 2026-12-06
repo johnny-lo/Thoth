@@ -7,14 +7,23 @@
 //! their live-run counts and never write.
 //!
 //! A run counts as dead only when all three hold: it is `running`, its
-//! heartbeat is older than `status::STALE_AFTER_SECONDS`, and the pid its
-//! runner recorded is not a running thoth process. A run with no recorded
-//! `runner_pid` is never judged. The pid alone is not trusted: a pid that now
-//! runs another program is as gone as a pid nobody has, but a pid that cannot
-//! be asked about counts as alive, since a wrong settle is worse than a late one.
+//! heartbeat is older than `status::STALE_AFTER_SECONDS`, and its recorded
+//! runner pid no longer names its runner. A run with no recorded
+//! `runner_pid` is never judged.
+//!
+//! CANCEL-1: a runner pid recorded with its start (`process::start`) names
+//! the runner only while the process holding the pid has that start: no
+//! process at the pid, or one with another start, is a lost runner whatever
+//! its image name, and a process with the same start is the runner however
+//! old the heartbeat. A pid recorded without a start (an older thoth's run,
+//! a start that names another pid or does not parse), or one whose holder's
+//! start cannot be read, keeps the rule from before: a pid that now runs
+//! another program is as gone as a pid nobody has, but a pid that cannot be
+//! asked about counts as alive, since a wrong settle is worse than a late one.
 
 use crate::db::state::{self, Run, RunFinish};
 use crate::model::{role, InterruptedReason, RunStatus, TaskStatus};
+use crate::process::start::{self, Verdict};
 use anyhow::Result;
 use rusqlite::Connection;
 use std::path::Path;
@@ -50,18 +59,51 @@ fn is_thoth_process(pid: i64) -> bool {
     }
 }
 
+/// How a lost runner's pid was found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lost {
+    /// No process holds the pid, or (no start recorded) it is no thoth process.
+    Gone,
+    /// The process holding the pid has another start than the recorded one.
+    Reused,
+}
+
+/// `Some` when the recorded runner no longer holds `pid`.
+fn runner_lost(pid: i64, runner_start: Option<&str>) -> Option<Lost> {
+    match start::judge_stored(pid, runner_start) {
+        Verdict::Same(_) => None,
+        Verdict::Gone => Some(Lost::Gone),
+        Verdict::Other => Some(Lost::Reused),
+        Verdict::NoRecord | Verdict::Unreadable => (!is_thoth_process(pid)).then_some(Lost::Gone),
+    }
+}
+
+/// `runner_is_gone`, saying how.
+fn why_runner_is_gone(
+    run_status: &str,
+    heartbeat_at: Option<&str>,
+    runner_pid: Option<i64>,
+    runner_start: Option<&str>,
+    now: &str,
+) -> Option<Lost> {
+    let pid = runner_pid?;
+    if !crate::commands::status::heartbeat_is_stale(now, heartbeat_at, run_status) {
+        return None;
+    }
+    runner_lost(pid, runner_start)
+}
+
 /// Whether this run is one the rule settles: `running`, a stale heartbeat, a
-/// recorded runner pid that is no running thoth process.
+/// recorded runner pid that no longer names its runner (`runner_start` is
+/// the start recorded beside it, if any).
 pub(crate) fn runner_is_gone(
     run_status: &str,
     heartbeat_at: Option<&str>,
     runner_pid: Option<i64>,
+    runner_start: Option<&str>,
     now: &str,
 ) -> bool {
-    let Some(pid) = runner_pid else {
-        return false;
-    };
-    crate::commands::status::heartbeat_is_stale(now, heartbeat_at, run_status) && !is_thoth_process(pid)
+    why_runner_is_gone(run_status, heartbeat_at, runner_pid, runner_start, now).is_some()
 }
 
 /// Settles every run of the repository that `runner_is_gone`: the run becomes
@@ -74,21 +116,30 @@ pub(crate) fn runner_is_gone(
 pub(crate) fn settle_dead_runners(conn: &Connection, now: &str) -> Result<Vec<String>> {
     let mut settled = Vec::new();
     for run in state::list_running_runs_with_runner(conn)? {
-        if !runner_is_gone(&run.status, run.heartbeat_at.as_deref(), run.runner_pid, now) {
+        // Read on its own: a start that names another pid than the one this
+        // row shows (the row moved in between) reads as no start.
+        let runner_start = crate::db::starts::run_processes(conn, &run.run_id)?.and_then(|p| p.runner_start);
+        let Some(lost) =
+            why_runner_is_gone(&run.status, run.heartbeat_at.as_deref(), run.runner_pid, runner_start.as_deref(), now)
+        else {
             continue;
-        }
-        if settle_one(conn, &run, now)? {
+        };
+        if settle_one(conn, &run, now, lost)? {
             settled.push(run.run_id.clone());
         }
     }
     Ok(settled)
 }
 
-fn settle_one(conn: &Connection, run: &Run, now: &str) -> Result<bool> {
+fn settle_one(conn: &Connection, run: &Run, now: &str, lost: Lost) -> Result<bool> {
     let pid = run.runner_pid.unwrap_or_default();
+    let why = match lost {
+        Lost::Gone => "no thoth process has that pid".to_string(),
+        Lost::Reused => format!("pid {pid} now belongs to another process"),
+    };
     let note = format!(
         "runner process {pid} was gone when thoth status looked: the run's heartbeat stopped at {} \
-         and no thoth process has that pid",
+         and {why}",
         run.heartbeat_at.as_deref().unwrap_or("-")
     );
     let finish = RunFinish {
@@ -111,6 +162,7 @@ fn settle_one(conn: &Connection, run: &Run, now: &str) -> Result<bool> {
         "interrupted_reason": "crash",
         "note": note,
         "runner_pid": pid,
+        "runner_pid_reused": lost == Lost::Reused,
         "settled_by": "status",
         "task_status_written": task_status.map(|w| w.to.as_str()),
     });

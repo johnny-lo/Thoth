@@ -20,8 +20,26 @@ struct Server {
 
 impl Server {
     fn start(f: &common::Fixture) -> Self {
+        Self::start_from(f, common::scrubbed(Command::new(env!("CARGO_BIN_EXE_thoth"))))
+    }
+
+    /// SMALL-19: the server as the leader of a process group of its own, so a
+    /// test can signal that whole group the way a terminal's Ctrl-C does.
+    #[cfg(unix)]
+    fn start_in_own_group(f: &common::Fixture) -> Self {
+        use std::os::unix::process::CommandExt;
         let mut c = common::scrubbed(Command::new(env!("CARGO_BIN_EXE_thoth")));
+        c.process_group(0);
+        Self::start_from(f, c)
+    }
+
+    fn start_from(f: &common::Fixture, c: Command) -> Self {
+        Self::start_with(f, c, &[])
+    }
+
+    fn start_with(f: &common::Fixture, mut c: Command, extra: &[&str]) -> Self {
         c.arg("mcp")
+            .args(extra)
             .current_dir(f.repo.path())
             .env("THOTH_HOME", f.home.path())
             .env("THOTH_CLAUDE_BIN", env!("CARGO_BIN_EXE_fake-claude"))
@@ -58,6 +76,26 @@ impl Server {
         assert_eq!(v["jsonrpc"], "2.0");
         assert!(v.get("error").is_none(), "{v}");
         v["result"].clone()
+    }
+
+    fn call_line(&mut self, line: &str) -> Value {
+        let input = self.input.as_mut().unwrap();
+        writeln!(input, "{line}").unwrap();
+        input.flush().unwrap();
+        let mut s = String::new();
+        self.output.read_line(&mut s).unwrap();
+        let v: Value = serde_json::from_str(&s).unwrap();
+        assert_eq!(v["jsonrpc"], "2.0");
+        assert!(v.get("error").is_none(), "{v}");
+        v["result"].clone()
+    }
+
+    fn call_raw(&mut self, name: &str, arguments: &str) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.call_line(&format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{name}","arguments":{arguments}}}}}"#
+        ))
     }
 }
 
@@ -380,20 +418,98 @@ fn verify_start_validates_its_parameters_before_creating_a_job() {
 #[test]
 fn job_status_refuses_a_wait_seconds_outside_the_server_maximum() {
     let f = common::fixture();
+    commit_slow_script(&f);
+    let (_task_id, run_id) = settled_run(&f);
+    let (_, _, shell, cmd) = SLOW;
+    let mut s = Server::start_with(&f, common::scrubbed(Command::new(env!("CARGO_BIN_EXE_thoth"))), &["--max-wait", "1s"]);
+    let added = s.call("thoth_checks_add", json!({"id":"slow","cmd":cmd,"shell":shell}));
+    assert_eq!(added["isError"], false, "{added}");
+    approve(&f);
+    let started = s.call("thoth_verify_start", json!({"run":run_id}));
+    assert_eq!(started["isError"], false, "{started}");
+    let job_id = started["structuredContent"]["job_id"].as_str().unwrap().to_owned();
+    let r = s.call("thoth_job_status", json!({"job_id":job_id,"wait_seconds":-1}));
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(r.to_string().contains("wait_seconds"), "{r}");
+    let ok = s.call("thoth_job_status", json!({"job_id":job_id,"wait_seconds":0}));
+    assert_eq!(ok["isError"], false, "{ok}");
+    assert_eq!(ok["content"].as_array().unwrap().len(), 1, "{ok}");
+    assert_eq!(ok["structuredContent"]["status"], "working", "{ok}");
+    let too_large = format!("1{}", "0".repeat(309));
+    for wait in ["31", "9223372036854775808", too_large.as_str()] {
+        let before = Instant::now();
+        let over = s.call_raw("thoth_job_status", &format!(r#"{{"job_id":"{job_id}","wait_seconds":{wait}}}"#));
+        let took = before.elapsed();
+        assert_eq!(over["isError"], false, "{over}");
+        assert!(took >= Duration::from_secs(1), "{wait}: returned after {took:?}");
+        let content = over["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2, "{over}");
+        let note = content[0]["text"].as_str().unwrap();
+        assert!(note.contains(&format!("wait_seconds asked for {wait} seconds")) && note.contains("maximum of 1 seconds"), "{note}");
+        let doc = &over["structuredContent"];
+        assert_eq!(&serde_json::from_str::<Value>(content[1]["text"].as_str().unwrap()).unwrap(), doc);
+        assert_eq!(doc["job_id"], job_id.as_str(), "{over}");
+        assert_eq!(doc["status"], "working", "{wait}: {over}");
+    }
+    let done = poll_until_done(&mut s, &job_id);
+    assert_eq!(done["structuredContent"]["status"], "completed", "{done}");
+}
+
+#[test]
+fn job_status_reads_wait_seconds_as_the_request_wrote_it() {
+    let f = common::fixture();
     let job_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
     let dir = f.home.path().join("mcp").join("jobs").join(job_id);
     std::fs::create_dir_all(&dir).unwrap();
     let meta = json!({"job_id":job_id,"kind":"verify","argv":["verify","R","--json"],"repo":".","run":"R","started_at":"2026-10-01T00:00:00Z","pid":1});
     std::fs::write(dir.join("meta.json"), meta.to_string()).unwrap();
-    let mut s = Server::start(&f);
-    let max_wait: i64 = 30;
-    for bad in [max_wait + 1, -1] {
-        let r = s.call("thoth_job_status", json!({"job_id":job_id,"wait_seconds":bad}));
-        assert_eq!(r["isError"], true, "{r}");
-        assert!(r.to_string().contains("wait_seconds"), "{r}");
+    let mut s = Server::start_with(&f, common::scrubbed(Command::new(env!("CARGO_BIN_EXE_thoth"))), &["--max-wait", "1s"]);
+    let big = format!("1{}", "0".repeat(309));
+    let params = |args: &str| format!(r#""params":{{"name":"thoth_job_status","arguments":{{"job_id":"{job_id}",{args}}}}}"#);
+    let line = |id: u64, body: &str| format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call",{body}}}"#);
+    let capped = [
+        (line(1, &params(&format!(r#""wait_seconds":{big}"#))), big.clone()),
+        (line(2, &params(&format!(r#""wait_seconds":1,"wait_seconds":{big}"#))), big.clone()),
+        (line(3, &params(&format!(r#""wait_seconds":{big},"wait_seconds":31"#))), "31".to_owned()),
+        (line(4, &params(&format!(r#""wait_seconds":{big},"wait_seconds":18446744073709551617"#))), "18446744073709551617".to_owned()),
+        (
+            line(5, &format!(r#""x":{{"params":{{"arguments":{{"wait_seconds":77}}}}}},"params":{{"name":"thoth_job_status","y":"\"wait_seconds\":78","z":[{{"wait_seconds":79}}],"arguments":{{"job_id":"{job_id}","wait_seconds":{big}}}}}"#)),
+            big.clone(),
+        ),
+        (line(6, &format!(r#"{},{}"#, params(r#""wait_seconds":0"#), params(&format!(r#""wait_seconds":{big}"#)))), big.clone()),
+    ];
+    for (l, asked) in capped {
+        let r = s.call_line(&l);
+        assert_eq!(r["isError"], false, "{r}");
+        let t = r["content"].as_array().unwrap();
+        assert_eq!(t.len(), 2, "{r}");
+        let note = t[0]["text"].as_str().unwrap();
+        assert!(note.contains(&format!("wait_seconds asked for {asked} seconds,")) && note.contains("maximum of 1 seconds"), "{note}");
+        assert_eq!(r["structuredContent"]["job_id"], job_id, "{r}");
     }
-    let ok = s.call("thoth_job_status", json!({"job_id":job_id,"wait_seconds":0}));
-    assert_eq!(ok["isError"], false, "{ok}");
+    let uncapped = [
+        line(7, &params(&format!(r#""wait_seconds":{big},"wait_seconds":0"#))),
+        line(8, &format!(r#"{},{}"#, params(&format!(r#""wait_seconds":{big}"#)), params(r#""wait_seconds":0"#))),
+    ];
+    for l in uncapped {
+        let r = s.call_line(&l);
+        assert_eq!(r["isError"], false, "{r}");
+        assert_eq!(r["content"].as_array().unwrap().len(), 1, "{r}");
+        assert_eq!(r["structuredContent"]["job_id"], job_id, "{r}");
+    }
+    let refused = [
+        format!("-{big}"),
+        format!("{big}.5"),
+        format!("{big}e1"),
+        "1e400".to_owned(),
+        "-1E+400".to_owned(),
+        format!("31,\"wait_seconds\":-{big}"),
+    ];
+    for (id, wait) in (10..).zip(refused) {
+        let r = s.call_line(&line(id, &params(&format!(r#""wait_seconds":{wait}"#))));
+        assert_eq!(r["isError"], true, "{wait}: {r}");
+        assert!(r["structuredContent"]["error"].as_str().unwrap().contains("wait_seconds"), "{r}");
+    }
 }
 
 /// AC12 (i): at_base becomes `--at-base` in the job's argv.
@@ -537,4 +653,81 @@ fn a_running_job_outlives_the_server_that_started_it() {
     let rows = verify_rows(&mut second, &task_id);
     assert_eq!(rows.len(), 1, "{rows:#?}");
     assert_eq!(rows[0]["collected_by"], "control_plane");
+}
+
+/// SMALL-19 AC4: a signal to the server's whole process group (Ctrl-C in the
+/// terminal that runs `thoth mcp`) does not reach the job: it finishes, and a
+/// second server reports it completed.
+#[cfg(unix)]
+#[test]
+fn a_running_job_outlives_a_signal_to_the_servers_process_group() {
+    let f = common::fixture();
+    commit_slow_script(&f);
+    let (task_id, run_id) = settled_run(&f);
+    let (_, _, shell, cmd) = SLOW;
+    let mut s = Server::start_in_own_group(&f);
+    let added = s.call("thoth_checks_add", json!({"id":"slow","cmd":cmd,"shell":shell}));
+    assert_eq!(added["isError"], false, "{added}");
+    approve(&f);
+    let started = s.call("thoth_verify_start", json!({"run":run_id}));
+    assert_eq!(started["structuredContent"]["status"], "working", "{started}");
+    let job_id = started["structuredContent"]["job_id"].as_str().unwrap().to_owned();
+
+    // The server leads its group, so the group id is its pid.
+    let group = format!("-{}", s.child.id());
+    let killed = Command::new("kill").args(["-TERM", "--", &group]).status().unwrap();
+    assert!(killed.success(), "kill -TERM -- {group}");
+    s.child.wait().unwrap();
+    drop(s);
+
+    let mut second = Server::start(&f);
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let done = loop {
+        let r = second.call("thoth_job_status", json!({"job_id":job_id}));
+        assert_eq!(r["isError"], false, "{r}");
+        if r["structuredContent"]["status"] == "completed" {
+            break r;
+        }
+        assert!(Instant::now() < deadline, "the job never finished after the signal: {r}");
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    let doc = &done["structuredContent"];
+    assert_eq!(doc["recovered"], true, "{done}");
+    assert_eq!(doc["result"]["ok"], true, "{done}");
+    let rows = verify_rows(&mut second, &task_id);
+    assert_eq!(rows.len(), 1, "{rows:#?}");
+    assert_eq!(rows[0]["collected_by"], "control_plane");
+}
+
+/// SMALL-19 AC5: a check whose id starts with `-` (the CLI accepts one after
+/// `--`) can be removed through the server; adding one through it is still
+/// refused.
+#[test]
+fn checks_remove_takes_an_id_that_starts_with_a_dash() {
+    let f = common::fixture();
+    f.cmd().arg("init").assert().success();
+    f.cmd()
+        .args(["checks", "add", "--cmd", "true", "--json", "--", "-dash"])
+        .assert()
+        .success();
+    let mut s = Server::start(&f);
+    let listed = s.call("thoth_checks_list", json!({}));
+    assert!(check_row(&listed, "-dash").is_some(), "{listed}");
+
+    let removed = s.call("thoth_checks_remove", json!({"id":"-dash"}));
+    assert_eq!(removed["isError"], false, "{removed}");
+    assert_eq!(
+        removed["structuredContent"],
+        json!({"check_id":"-dash","ok":true,"was_approved":false}),
+        "{removed}"
+    );
+    let listed = s.call("thoth_checks_list", json!({}));
+    assert_eq!(listed["isError"], false, "{listed}");
+    assert!(check_row(&listed, "-dash").is_none(), "{listed}");
+
+    let added = s.call("thoth_checks_add", json!({"id":"-x","cmd":"true"}));
+    assert_eq!(added["isError"], true, "{added}");
+    assert!(added.to_string().contains("parameter id must not start with '-'"), "{added}");
+    let listed = s.call("thoth_checks_list", json!({}));
+    assert!(check_row(&listed, "-x").is_none(), "{listed}");
 }

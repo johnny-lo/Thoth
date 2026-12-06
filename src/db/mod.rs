@@ -3,6 +3,7 @@ pub mod global;
 pub mod migrations;
 pub mod pipelines;
 pub mod reports;
+pub mod starts;
 pub mod state;
 
 use anyhow::{Context, Result};

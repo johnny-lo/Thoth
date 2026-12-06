@@ -125,10 +125,9 @@ worker's annotation of an artifact remains a claim. It does not gain evidentiary
 weight merely because a stronger model repeats it.
 
 The evidence hierarchy prefers executable or raw artifacts, then official sources,
-repository sources, external sources, and finally agent interpretation. When a
-source document is evidence, its URL, document version, retrieval time, and locator
-are required, and the complete retrieved bytes are preserved so that reviewers
-inspect the same snapshot.
+repository sources, external sources, and finally agent interpretation. A
+research claim must carry its sources, each a URL and a verbatim quote; Thoth does
+not download or preserve the pages, and a source-check review verifies the quotes.
 
 ### Two evidence levels
 
@@ -138,9 +137,14 @@ what was observed, but the worker selected the command, and a shell pipeline may
 mask the meaningful exit status.
 
 `control_executed` evidence comes from a verification command executed by Thoth.
-Thoth obtains both the exit status and output directly. High-risk key claims may
-be required to cite at least one item at this level; verification reruns are not
-the default for ordinary work.
+Thoth obtains both the exit status and output directly. Verification reruns are
+not the default for ordinary work.
+
+Thoth does not store the two levels as a field: every evidence row has
+`collected_by` `control_plane`; the level is read from the evidence kind and label
+(a captured worker command versus a `verify: ` row). The high-risk rule (condition
+5 below) requires each claim to cite at least one evidence row of the task,
+whichever level.
 
 The `collected_by` field records the provenance boundary: whether evidence was
 recorded by the control plane rather than authored by the worker. It does not, by
@@ -181,21 +185,28 @@ a reason such as quota, crash, or user action. Its worktree and harness session 
 serve as a checkpoint for resume, while rerouting can place later work on another
 profile. A rejected task increments the attempt for its next run.
 
-Thoth assigns `UNVERIFIED` without model judgment when any of these six conditions
-holds:
+Thoth assigns `UNVERIFIED` without model judgment when any of these conditions
+holds (the numbers are the ones Thoth records):
 
 1. The result document fails schema validation.
-2. A claim has no evidence reference.
+2. A `test_result` or `doc_reference` claim has no evidence reference.
 3. Referenced evidence is missing.
 4. Referenced evidence fails its hash check.
-5. A high-risk claim lacks control-plane-level evidence.
-6. The candidate diff modified or deleted an existing test file or a check's
-   input file (or added a file named like a word of a check's command) and the
-   worker's result does not declare that file.
+5. On a high-risk task, a claim (other than a `research` claim) cites no evidence
+   row of the task.
+6. Retired. It made a delivery `UNVERIFIED` when the diff changed a protected file
+   that the worker's result did not declare; the number is not reused.
+7. A research task's completed result has no claim of kind `research`.
 
-The sixth condition only makes the change visible: Thoth computes the list from
-the diff and shows it to the reviewer, who still decides whether a check was
-weakened. Tests written inline in a source file are outside its reach.
+Separately, Thoth lists on the diff evidence every existing test file, check input
+file and inline Rust test region that the diff modified or deleted, and every file
+named like a check word that it added, modified or deleted; the reviewer sees the
+list and the commander approves each entry, except a check input file (which
+`verify`'s fingerprint check already guards), before a review can pass. Not declaring
+one is not a reason for `UNVERIFIED`. The list only makes the change visible: the
+reviewer still decides whether a check was weakened. Tests written inline in a Rust source file are covered too (a changed or
+deleted inline test region is listed as `inline_test`); inline tests in other
+languages are outside its reach.
 
 `UNVERIFIED` is distinct from `REJECT`: it says the support for a conclusion is
 insufficient, not that the implementation has been shown to violate the task.
@@ -203,23 +214,30 @@ insufficient, not that the implementation has been shown to violate the task.
 <!-- source: v6.1 §4, §15, §16; proposal §6 -->
 ## What is deliberately not built
 
-Thoth does not rebuild the planning, implementation, and review workflow. Those
-behaviors belong to the commander and native agent harnesses. The removed plan for
+Thoth does not plan work or choose accounts, models or efforts; it can run the
+implementation and review loop of one task in the background (`thoth pipeline`)
+with the implementers and reviewers the commander supplies, in the order given.
+The reasoning behind each step belongs to the commander and native agent
+harnesses. The removed plan for
 a built-in hierarchical workflow was unnecessary after real use showed that the
 control plane's value was routing and evidence, not owning agent reasoning.
 
-It does not provide a persistent MCP connection or daemon. That capability is
-deferred unless a commander appears that can call Thoth only through MCP. A
-command-line contract is sufficient for current commanders and avoids adding a
-resident service without a demonstrated need.
+It provides an MCP server (`thoth mcp`, stdio, started per client session) that
+runs each tool as the same `thoth COMMAND --json`; there is still no daemon that
+runs without a client, and the command line remains the contract. A command-line
+contract is sufficient for current commanders and avoids adding a resident service
+without a demonstrated need.
 
-It does not build a visual agent office. It also does not build an interactive GUI,
-dashboard, or mobile front end. Human-readable output and a read-only static report
-are rendered from database facts; external interfaces can consume `thoth` output.
+It does not build a visual agent office. It does not build a standalone GUI or
+mobile front end; besides the read-only static report, the Claude Code plugin has a
+small panel that reads `thoth --json` output and can cancel, close or re-dispatch
+through the same commands. Human-readable output and the static report are rendered
+from database facts; external interfaces can consume `thoth` output.
 
 The Retriever role was removed because workers and reviewers already search and
 read files through their native harnesses. Its durable requirement survives in the
-`source_document` evidence schema and preserved snapshot.
+research claim's required sources (a URL and a verbatim quote per source) and the
+source-check review.
 
 The Presenter role was removed because status and review packets can be rendered
 deterministically from the database. Verdicts, evidence identifiers, URLs, hashes,

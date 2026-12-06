@@ -26,7 +26,8 @@ const TABLE: &str = "CREATE TABLE IF NOT EXISTS pipelines (
   stop              TEXT,
   dir               TEXT NOT NULL,
   implementer_index INTEGER NOT NULL DEFAULT 0,
-  reviewer_index    INTEGER NOT NULL DEFAULT 0
+  reviewer_index    INTEGER NOT NULL DEFAULT 0,
+  pipeline_start    TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_pipelines_task ON pipelines(task_id);";
 
@@ -76,9 +77,11 @@ fn row_of(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
 
 /// Creates the table and its index when missing. Lazy: only a pipeline start
 /// calls it, so a repository that never ran one has no `pipelines` table.
+/// A table created before CANCEL-1 gains `pipeline_start` here too
+/// (`starts`; the column is read and written only there).
 pub fn ensure_table(conn: &Connection) -> Result<()> {
     conn.execute_batch(TABLE)?;
-    Ok(())
+    super::starts::ensure_pipeline_column(conn)
 }
 
 /// Whether this state.db has the table; an error is returned, not read as
@@ -145,15 +148,6 @@ pub fn insert_running(
         "INSERT INTO pipelines (pipeline_id, task_id, status, step, settings, heartbeat_at, \
          started_at, dir) VALUES (?1, ?2, 'running', 'starting', ?3, ?4, ?4, ?5)",
         params![id, task_id, settings, now, dir],
-    )?;
-    Ok(())
-}
-
-/// Records the pid of the process that runs the pipeline.
-pub fn set_pid(conn: &Connection, pid: i64, id: &str) -> Result<()> {
-    conn.execute(
-        "UPDATE pipelines SET pipeline_pid = ?1 WHERE pipeline_id = ?2",
-        params![pid, id],
     )?;
     Ok(())
 }

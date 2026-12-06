@@ -15,7 +15,7 @@ claude plugin install thoth@thoth
 ```
 
 See the "Claude Code plugin" section of [mcp.md](mcp.md) for a local checkout and for the names Claude Code gives the skill and tools.
-In Claude Code the plugin also adds a read-only panel, opened with `/thoth`: see "Thoth panel" in the same section.
+In Claude Code the plugin also adds a panel, opened with `/thoth`, that shows tasks and quota and can cancel a run, close a task or dispatch it again (each in two presses); it never approves checks or makes a first dispatch: see "Thoth panel" in the same section.
 
 ## Codex
 

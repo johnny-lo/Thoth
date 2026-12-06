@@ -388,12 +388,16 @@ pub fn run(
     let (repo_id, root, conn) = crate::commands::task::open_repo(paths, cwd)?;
     let run_id = ids::resolve_prefix(&state::list_run_ids(&conn)?, needle)?;
     // SMALL-11 (5): while the checks run, the run's worktree is held against
-    // every sweep. A dry run and `--at-base` run nothing in it.
-    let hold = (!dry_run && !at_base)
-        .then(|| crate::verify_hold::acquire(paths, &repo_id, &run_id))
-        .flatten();
+    // every sweep. A dry run and `--at-base` run nothing in it. REVFIX-3: the
+    // hold is taken under the worktree's lock; when it cannot be, nothing
+    // runs, nothing is recorded and no sweep follows.
+    let hold = if dry_run || at_base {
+        None
+    } else {
+        Some(hold_run_worktree(paths, &repo_id, &conn, &run_id)?)
+    };
     let result = run_held(paths, &repo_id, &root, &conn, &run_id, dry_run, timeout_secs, at_base, json);
-    if hold.is_some() {
+    if let Some(hold) = hold {
         // Whatever the result, and after the hold is let go: if the task is
         // finished by now, its worktrees go, by the checks every sweep runs.
         drop(hold);
@@ -404,6 +408,35 @@ pub fn run(
         }
     }
     result
+}
+
+/// REVFIX-3: the hold on the run's worktree (`None` when it is not there, or
+/// when the run is unknown: `run_held` then refuses as before), or the
+/// refusal when the worktree's lock is kept by a sweep removing it, or the
+/// lock or the hold cannot be made.
+fn hold_run_worktree(
+    paths: &Paths,
+    repo_id: &str,
+    conn: &Connection,
+    run_id: &str,
+) -> Result<Option<crate::verify_hold::Hold>> {
+    use crate::verify_hold::HoldRefusal;
+    let Some(run) = state::get_run(conn, run_id)? else {
+        return Ok(None);
+    };
+    match crate::verify_hold::hold_worktree(paths, repo_id, run_id, &run.worktree) {
+        Ok(hold) => Ok(hold),
+        Err(HoldRefusal::Busy) => bail!(
+            "the worktree for run {run_id} is being removed by a worktree sweep ({}), so there is \
+             nowhere to re-run; no check was run",
+            Path::new(&run.worktree).display()
+        ),
+        Err(HoldRefusal::Failed(e)) => bail!(
+            "could not hold the worktree for run {run_id} ({}) against the worktree sweeps: {e}; \
+             no check was run",
+            Path::new(&run.worktree).display()
+        ),
+    }
 }
 
 /// The sweep a verify runs for its run's task once it holds nothing; never

@@ -127,7 +127,26 @@ cargo install --git https://github.com/johnny-lo/Thoth --locked --bin thoth
 另外需要 `git`，以及你要用的 worker CLI：Claude Code（`claude`）、Codex
 （`codex`）或 Google Antigravity（`agy`），照官方方式安裝即可。
 
-### 2. 登記 worker 帳號
+### 2. 先試一輪：thoth demo
+
+```
+thoth demo
+```
+
+一個指令就在你的電腦完整跑一輪，worker 和審查者都由 `thoth` 內建的腳本演出：不用
+AI 帳號、不連網路、不用裝 worker CLI（只要 `git`，Linux 另外要 systemd 使用者工作
+階段）。它會建一個用完即丟的 git repo、建任務、派工、記下 worker 跑的每個指令和
+結束碼、做交付檢查、拿到一條意見的 REJECT、把意見放進 worker 的提示再派一次、拿到
+PASS，最後寫出報告頁並用瀏覽器打開。大約十秒。
+
+所有東西都放在系統暫存資料夾裡的一個新資料夾 `thoth-demo-XXXXXX`：repo、示範自己的
+狀態目錄和兩個腳本帳號。你自己的狀態目錄、設定、帳號和 repo 都不會被讀或改。資料夾
+會留著，讓你用 Thoth 自己的指令回頭看這一輪；示範最後會印出這些指令（照你的 shell；
+`--shell powershell|cmd|bash|sh` 可以換）和刪掉資料夾的指令。`--no-open` 不打開報告
+頁；`--remove` 在這一輪 PASS 後刪掉資料夾，也不會打開報告頁。`--json` 只印一份 JSON。
+細節見 `docs/phase2/usage.md` 的 Trying Thoth without an account。
+
+### 3. 登記 worker 帳號
 
 每個 worker 帳號都有自己的設定資料夾，由你自己建立、自己登入一次。**不要**把
 profile 指到你平常用的 `~/.claude` 或 `~/.codex`：worker 會往裡面寫 session 檔，
@@ -158,7 +177,7 @@ Windows PowerShell：先 `New-Item -ItemType Directory -Force "$HOME\.thoth\prof
 再 `$env:CLAUDE_CONFIG_DIR = "$HOME\.thoth\profiles\claude-1"; claude`，
 離開後再執行 `Remove-Item Env:\CLAUDE_CONFIG_DIR`。
 
-### 3. 跑一件任務
+### 4. 跑一件任務
 
 `spec.json`：
 
@@ -324,6 +343,7 @@ repo 的所有任務，以及 `REJECT` 和 `unverified` 的審查抓到了什麼
 
 | 指令 | 用途 |
 |---|---|
+| `thoth demo [--no-open] [--remove]` | 在用完即丟的資料夾裡，看腳本演出的 worker 和審查者完整跑一輪；不用帳號、不連網路 |
 | `thoth init` | 登記目前的 git repo（做一次） |
 | `thoth setup` | 一步一步設定帳號、這個 repo、檢查與插件，每一步先問 |
 | `thoth doctor` | 檢查這台機器的設定，什麼都不改 |
@@ -410,7 +430,7 @@ cargo clippy --all-targets -- -D warnings
 ```
 
 測試從不呼叫真的 `claude`、`codex` 或 `agy`，而是在暫存的 git repo 上跑 `src/bin/`
-裡的測試替身。設計摘要在 [docs/design.md](docs/design.md)。
+裡的測試替身。設計摘要在 [docs/design.md](docs/design.md)。想貢獻修改，請先讀 [AGENTS.md](AGENTS.md)（英文）。
 
 ## 授權
 

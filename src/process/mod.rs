@@ -1,7 +1,9 @@
+pub mod contained;
 mod ctrl_c;
 #[cfg(target_os = "linux")]
 pub mod linux;
 mod shell;
+pub mod start;
 #[cfg(windows)]
 pub mod windows;
 
@@ -151,7 +153,24 @@ pub struct ShellOutput {
 
 pub trait ProcessController {
     /// Start a process that outlives this one. Returns its native PID.
-    fn spawn_detached(&self, program: &str, args: &[String], cwd: &Path) -> Result<u32>;
+    /// Production starts go through `spawn_detached_started` (CANCEL-1);
+    /// this stays for the controller tests.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn spawn_detached(&self, program: &str, args: &[String], cwd: &Path) -> Result<u32> {
+        self.spawn_detached_started(program, args, cwd).map(|(pid, _)| pid)
+    }
+    /// `spawn_detached`, also returning the new process's start as the
+    /// operating system reports it (CANCEL-1, `start`), read by this
+    /// process right after starting it; `None` when it could not be read
+    /// (never guessed). Windows reads it from the handle of the process just
+    /// created, before that handle is let go; Linux keeps it only when the
+    /// pid is, after the read, still inside the new unit's cgroup.
+    fn spawn_detached_started(
+        &self,
+        program: &str,
+        args: &[String],
+        cwd: &Path,
+    ) -> Result<(u32, Option<start::Start>)>;
     /// Start the harness child with stdout piped.
     fn spawn_child(&self, spec: ChildSpec<'_>) -> Result<Child>;
     /// Kill the process and every descendant, then confirm it is gone.

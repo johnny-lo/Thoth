@@ -240,7 +240,7 @@ fn refresh_agy(paths: &Paths, conn: &Connection, profile: &Profile, limit_ms: u6
 
 /// Reads one child pipe to its end on a separate thread; the bytes arrive on
 /// the returned channel once the pipe closes.
-fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver<Vec<u8>> {
+pub(crate) fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver<Vec<u8>> {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
         let mut bytes = Vec::new();
@@ -251,7 +251,7 @@ fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver<Vec<u8>> {
 }
 
 /// The pipe's bytes, or None when the deadline passes before the pipe closes.
-fn collected(receiver: &mpsc::Receiver<Vec<u8>>, deadline: Instant) -> Option<Vec<u8>> {
+pub(crate) fn collected(receiver: &mpsc::Receiver<Vec<u8>>, deadline: Instant) -> Option<Vec<u8>> {
     match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(bytes) => Some(bytes),
         Err(mpsc::RecvTimeoutError::Disconnected) => Some(Vec::new()),
@@ -431,7 +431,7 @@ fn refresh_codex(paths: &Paths, conn: &Connection, profile: &Profile, repos: &[S
     RefreshResult { profile_id: profile.profile_id.clone(), status: "refreshed", error: None }
 }
 
-fn timeout_ms() -> u64 {
+pub(crate) fn timeout_ms() -> u64 {
     crate::commands::settings::effective("live-quota-timeout-ms").parse().unwrap_or(30_000)
 }
 

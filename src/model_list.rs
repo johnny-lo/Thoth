@@ -65,6 +65,21 @@ pub(crate) fn remember(conn: &Connection, profile_id: &str, auth: &AuthStatus) -
     Ok(Some(Fresh { models: models.clone(), seen_at, stored: true }))
 }
 
+pub(crate) fn remember_unless_changed(
+    conn: &Connection,
+    profile_id: &str,
+    auth: &AuthStatus,
+    observed: &(Option<String>, Option<String>),
+) -> Result<Option<Fresh>> {
+    let Some(models) = auth.models.as_ref().filter(|m| !m.is_empty()) else {
+        return Ok(None);
+    };
+    let seen_at = crate::ids::now_rfc3339();
+    let json = serde_json::to_string(models)?;
+    let stored = global::set_profile_models_if_unchanged(conn, profile_id, &json, &seen_at, observed)?;
+    Ok(Some(Fresh { models: models.clone(), seen_at, stored }))
+}
+
 /// `remember`, with a failure turned into one warning line on stderr; the
 /// list just read is still returned so the launch can check against it.
 pub(crate) fn remember_or_warn(conn: &Connection, profile_id: &str, auth: &AuthStatus) -> Option<Fresh> {

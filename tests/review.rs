@@ -28,11 +28,17 @@ fn review_pass_settles_the_task_pass_and_review_show_reports_the_findings() {
     let r = f.review_start(&task_id, "claude-a", "review_pass", &["--model", "haiku", "--no-edit"]);
     let reviewer_run = r["run_id"].as_str().unwrap().to_string();
     assert_eq!(r["target_run_id"], serde_json::json!(implementer_run.clone()));
-    assert_eq!(r["allowed_tools"], "Bash,Read,Glob,Grep");
-    assert!(
-        !r["allowed_tools"].as_str().unwrap().contains("Write"),
-        "brief §15: the reviewer may not have Write or Edit"
+    let reviewer_tools = format!(
+        "Read,Glob,Grep,Bash(\"{}\" evidence show *),Write(./.agent/**),Edit(./.agent/**)",
+        env!("CARGO_BIN_EXE_thoth")
     );
+    assert_eq!(r["allowed_tools"], reviewer_tools);
+    for bare in ["Write", "Edit", "Bash"] {
+        assert!(
+            !r["allowed_tools"].as_str().unwrap().split(',').any(|t| t == bare),
+            "IMP-C1: the reviewer gets no bare {bare}"
+        );
+    }
     assert_eq!(r["worktree_reused"], false);
 
     // the review worktree is a detached checkout of the candidate
@@ -180,7 +186,7 @@ fn review_pass_settles_the_task_pass_and_review_show_reports_the_findings() {
         .unwrap();
     assert_eq!(role, "reviewer");
     assert_eq!(rstatus, "completed");
-    assert_eq!(tools, "Bash,Read,Glob,Grep");
+    assert_eq!(tools, reviewer_tools);
 
     // no new evidence: Open question 4, a reviewer's own commands are not
     // evidence about the implementation

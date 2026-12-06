@@ -375,6 +375,8 @@ pub fn run(paths: &Paths, refresh: bool, json_output: bool) -> Result<i32> {
         refresh && crate::commands::settings::secret(&paths.home, "aistupidlevel-api-key").is_some();
     let aa_attempted =
         refresh && crate::commands::settings::secret(&paths.home, "artificialanalysis-api-key").is_some();
+    let model_list_refresh = super::model_list_refresh::refresh_stale(paths);
+    model_list_refresh.warn_unless_json(json_output);
     let refreshed = if refresh {
         refresh_caches(paths)?
     } else {
@@ -558,7 +560,11 @@ pub fn run(paths: &Paths, refresh: bool, json_output: bool) -> Result<i32> {
             }
         }
     }
-    output::emit(json_output, &snapshot.json(), plain.trim_end());
+    let mut value = snapshot.json();
+    if let Some(object) = value.as_object_mut() {
+        object.insert("model_list_refresh".into(), model_list_refresh.json());
+    }
+    output::emit(json_output, &value, plain.trim_end());
     Ok(0)
 }
 
@@ -572,6 +578,12 @@ pub(crate) fn load(paths: &Paths, refreshed: bool) -> Result<ModelSnapshot> {
 /// is fetched and the result says `off`. `thoth models`, `report` and
 /// `recommend` share this.
 pub(crate) fn auto_refresh_if_permitted(paths: &Paths) -> AutoRefresh {
+    auto_refresh_with_warning(paths, true)
+}
+
+/// IMP-C6: as `auto_refresh_if_permitted`; `warn` false leaves the failure
+/// line out of stderr (`recommend --json`, whose document carries it).
+pub(crate) fn auto_refresh_with_warning(paths: &Paths, warn: bool) -> AutoRefresh {
     let auto = if AUTO_REFRESH_ALLOWED
         .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
         .is_ok()
@@ -587,7 +599,7 @@ pub(crate) fn auto_refresh_if_permitted(paths: &Paths) -> AutoRefresh {
             backed_off: Vec::new(),
         }
     };
-    if !auto.failed.is_empty() {
+    if warn && !auto.failed.is_empty() {
         let details = auto
             .failed
             .iter()

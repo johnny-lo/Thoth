@@ -123,8 +123,6 @@ pub(super) fn prepare_run(
     // dispatch and resume, reviewer included.
     adapter.prepare_launch(run, &run_dir, &thoth_exe)?;
     if is_review {
-        // The reviewer has no `Write` tool and creates `.agent/review.json`
-        // with a shell redirect, which cannot create a missing directory.
         std::fs::create_dir_all(Path::new(&run.worktree).join(".agent"))?;
     }
     Ok((

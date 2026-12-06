@@ -19,6 +19,41 @@ pub struct ClaudeCodeAdapter {
 /// MCP server is added (`--strict-mcp-config` stays).
 pub const CLAUDE_RESEARCH_TOOLS: &[&str] = &["WebFetch", "WebSearch"];
 
+pub const REVIEWER_WRITE_PATH: &str = "./.agent/**";
+
+pub const REVIEWER_TOOL_NAMES: &[&str] = &["Read", "Glob", "Grep", "Bash", "Write", "Edit"];
+
+pub fn reviewer_tools_paragraph(report: &str) -> String {
+    format!("The only file you write is your report, {report}; change nothing else. Read files with Read, Glob and Grep, and write the report with the Write tool. Any write outside .agent/, by any tool including Bash, is refused.")
+}
+
+pub fn reviewer_tool_names(research: bool) -> String {
+    let mut names: Vec<&str> = REVIEWER_TOOL_NAMES.to_vec();
+    if research {
+        names.extend(CLAUDE_RESEARCH_TOOLS);
+    }
+    names.join(",")
+}
+
+pub fn evidence_show_command(thoth_exe: &str) -> String {
+    format!("\"{thoth_exe}\" evidence show")
+}
+
+pub fn reviewer_rules(thoth_exe: &str, research: bool) -> String {
+    let mut rules = vec![
+        "Read".to_string(),
+        "Glob".to_string(),
+        "Grep".to_string(),
+        format!("Bash({} *)", evidence_show_command(thoth_exe)),
+        format!("Write({REVIEWER_WRITE_PATH})"),
+        format!("Edit({REVIEWER_WRITE_PATH})"),
+    ];
+    if research {
+        rules.extend(CLAUDE_RESEARCH_TOOLS.iter().map(|t| t.to_string()));
+    }
+    rules.join(",")
+}
+
 impl ClaudeCodeAdapter {
     pub fn from_env() -> Self {
         ClaudeCodeAdapter {
@@ -370,7 +405,12 @@ pub fn build_review_prompt(
     protected_changes: &[String],
 ) -> String {
     let mut s = String::new();
-    s.push_str("You are an independent reviewer. The current directory is a read-only checkout of the candidate commit. You have no Write or Edit tool, and you must not modify any file here except .agent/review.json.\n\n");
+    s.push_str("You are an independent reviewer. The current directory is a checkout of the candidate commit. ");
+    s.push_str(&reviewer_tools_paragraph(".agent/review.json"));
+    s.push_str(&format!(
+        " Use Bash only for the {} command given below; every other shell command is refused.\n\n",
+        evidence_show_command(thoth_exe)
+    ));
     s.push_str("## Goal under review\n");
     s.push_str(spec.goal.trim());
     s.push_str("\n\n## Acceptance criteria\n");
@@ -416,12 +456,13 @@ pub fn build_review_prompt(
         }
     }
     s.push_str("\nThe index is also on disk at .agent/evidence-index.json. To read the bytes behind a code:\n");
-    s.push_str(&format!("\"{thoth_exe}\" evidence show E001 --json\n"));
+    s.push_str(&format!("{} E001 --json\n", evidence_show_command(thoth_exe)));
 
     s.push_str("\n## Rules\n");
     match diff_code {
         Some(code) => s.push_str(&format!(
-            "1. Read the candidate diff before anything else: \"{thoth_exe}\" evidence show {code} --bytes 200000. It includes the test files. Changing a test so it passes is the classic escape route, so if the tests moved, say what moved and why it does or does not matter.\n"
+            "1. Read the candidate diff before anything else: {} {code} --bytes 200000. It includes the test files. Changing a test so it passes is the classic escape route, so if the tests moved, say what moved and why it does or does not matter.\n",
+            evidence_show_command(thoth_exe)
         )),
         None => s.push_str(
             "1. No diff evidence was captured for this candidate. Record that as an extra finding and judge what you can from the worktree itself.\n",
@@ -439,7 +480,7 @@ pub fn build_review_prompt(
     }
     s.push_str("2. Judge every acceptance criterion separately as met or unmet, and cite at least one evidence code for each judgement. Do not invent codes.\n");
     s.push_str("3. Do not trust the implementer's summary. A claim is not evidence.\n");
-    s.push_str("4. Do not modify any file in this directory except .agent/review.json.\n");
+    s.push_str("4. Change no file in this directory but your report, .agent/review.json.\n");
     // REV-1 (AC2): only a blocking finding is a reason to REJECT; the same
     // rule text for all three harnesses.
     s.push_str(&format!("5. {}\n", crate::review_json::VERDICT_RULE));
@@ -451,7 +492,7 @@ pub fn build_review_prompt(
     s.push_str(&format!("8. {}\n", crate::review_json::REQUIRED_CHECKS_RULE));
 
     s.push_str("\n## Output\n");
-    s.push_str("You have no Write tool, so create the file with a shell redirect (a Bash heredoc works). Write `.agent/review.json` in the current directory with exactly this shape:\n");
+    s.push_str("Write `.agent/review.json` in the current directory with the Write tool, with exactly this shape:\n");
     s.push_str("{\"verdict\":\"PASS\",\"findings\":{\"criteria\":[{\"id\":\"");
     s.push_str(criterion_ids.first().map(|s| s.as_str()).unwrap_or("AC1"));
     s.push_str("\",\"verdict\":\"met\",\"evidence\":[\"E001\"],\"note\":\"optional\"}],\"extra_findings\":[{\"severity\":\"minor\",\"note\":\"...\",\"evidence\":[\"E001\"],\"fix_size\":\"S\",\"category\":\"docs\"}]}}\n");
@@ -519,7 +560,11 @@ impl HarnessAdapter for ClaudeCodeAdapter {
             // whitelist of built-in tools (measured 2026-09-26, claude
             // 2.1.283). Same list, same empty-skip rule.
             args.push("--tools".to_string());
-            args.push(req.allowed_tools.to_string());
+            args.push(if req.reviewer {
+                reviewer_tool_names(req.research)
+            } else {
+                req.allowed_tools.to_string()
+            });
         }
         // With no `--mcp-config`, this loads no MCP servers at all, so the
         // account's claude.ai connectors are out of the worker's reach.
@@ -528,7 +573,11 @@ impl HarnessAdapter for ClaudeCodeAdapter {
         // does load `hooks`, and that it *merges* with user-level settings
         // rather than replacing them. Appended last so the flags Phase 1's
         // tests pin keep their positions.
-        if let Some(settings) = &req.settings_path {
+        if req.reviewer {
+            args.push("--permission-mode".to_string());
+            args.push("dontAsk".to_string());
+            args.push("--setting-sources=".to_string());
+        } else if let Some(settings) = &req.settings_path {
             args.push("--settings".to_string());
             args.push(settings.display().to_string());
         }
@@ -557,12 +606,8 @@ impl HarnessAdapter for ClaudeCodeAdapter {
         }
     }
 
-    fn reviewer_allowed_tools(&self, default: &str, research: bool) -> String {
-        if research {
-            super::with_tools(default, CLAUDE_RESEARCH_TOOLS)
-        } else {
-            default.to_string()
-        }
+    fn reviewer_allowed_tools(&self, _default: &str, research: bool, thoth_exe: &str) -> String {
+        reviewer_rules(thoth_exe, research)
     }
 
     fn auth_command(&self, config_dir: &str, cwd: &Path) -> CommandPlan {
@@ -949,6 +994,7 @@ mod tests {
             timeout_seconds: 1800,
             effort: None,
             research: false,
+            reviewer: false,
         };
         let plan = adapter().build_command(&req);
         assert_eq!(plan.program, "claude");
@@ -994,6 +1040,7 @@ mod tests {
             timeout_seconds: 1800,
             effort: None,
             research: false,
+            reviewer: false,
         };
         let plan = adapter().build_command(&req);
         assert_eq!(plan.args[0], "-p");
@@ -1024,6 +1071,7 @@ mod tests {
             timeout_seconds: 1800,
             effort: Some("high".to_string()),
             research: false,
+            reviewer: false,
         };
         let plan = adapter().build_command(&req);
         assert_eq!(
@@ -1062,6 +1110,7 @@ mod tests {
             timeout_seconds: 1800,
             effort: Some("max".to_string()),
             research: false,
+            reviewer: false,
         };
         let plan = adapter().build_command(&req);
         assert_eq!(
@@ -1103,6 +1152,7 @@ mod tests {
             timeout_seconds: 1800,
             effort: None,
             research: false,
+            reviewer: false,
         };
         let plan = adapter().build_command(&req);
         assert!(!plan.args.contains(&"--allowedTools".to_string()));
@@ -1119,7 +1169,7 @@ mod tests {
             model: "sonnet",
             session_id: "11111111-2222-3333-4444-555555555555",
             resume_session_id: None,
-            allowed_tools: "Bash,Read,Glob,Grep",
+            allowed_tools: r#"Read,Glob,Grep,Bash("C:\tools (x86)\thoth.exe" evidence show *),Write(./.agent/**),Edit(./.agent/**)"#,
             config_dir: "C:/cfg/claude-b",
             cwd: std::path::PathBuf::from("C:/wt/a1"),
             settings_path: None,
@@ -1128,13 +1178,18 @@ mod tests {
             timeout_seconds: 1800,
             effort: None,
             research: false,
+            reviewer: true,
         };
         let plan = adapter().build_command(&req);
         let at = plan.args.iter().position(|a| a == "--tools").unwrap();
-        assert_eq!(plan.args[at + 1], "Bash,Read,Glob,Grep");
+        assert_eq!(plan.args[at + 1], "Read,Glob,Grep,Bash,Write,Edit");
         let al = plan.args.iter().position(|a| a == "--allowedTools").unwrap();
-        assert_eq!(plan.args[al + 1], plan.args[at + 1]);
+        assert_eq!(plan.args[al + 1], req.allowed_tools);
         assert_eq!(plan.args.iter().filter(|a| *a == "--strict-mcp-config").count(), 1);
+        let mode = plan.args.iter().position(|a| a == "--permission-mode").unwrap();
+        assert_eq!(plan.args[mode + 1], "dontAsk");
+        assert_eq!(plan.args.iter().filter(|a| *a == "--setting-sources=").count(), 1);
+        assert!(!plan.args.contains(&"--settings".to_string()));
         assert_eq!(plan.stdin.as_deref(), Some("P"));
     }
 
@@ -1194,6 +1249,7 @@ mod tests {
             timeout_seconds: 1800,
             effort: None,
             research: false,
+            reviewer: false,
         };
         let plan = adapter().build_command(&req);
         let n = plan.args.len();
@@ -1402,7 +1458,12 @@ mod tests {
         assert!(list_at < listed.find("2. Judge every acceptance criterion").unwrap());
 
         assert!(p.starts_with("You are an independent reviewer."));
-        assert!(p.contains("no Write or Edit tool"));
+        assert!(p.contains("The only file you write is your report, .agent/review.json; change nothing else."));
+        assert!(p.contains("write the report with the Write tool"));
+        assert!(p.contains("Any write outside .agent/, by any tool including Bash, is refused."));
+        assert!(p.contains("\n4. Change no file in this directory but your report, .agent/review.json.\n"));
+        assert!(!p.contains("heredoc") && !p.contains("shell redirect"));
+        assert!(!p.to_lowercase().contains("not modify any") && !p.contains("read-only checkout"));
         assert!(p.contains("AC1 — AC1: retries three times"));
         assert!(p.contains("AC2 — AC2: logs each attempt"));
         assert!(p.contains("## Constraints\n- no new dependencies"));

@@ -13,6 +13,9 @@ pub fn run(paths: &Paths, cwd: &Path, needle: &str, json: bool) -> Result<i32> {
     let run_id = ids::resolve_prefix(&state::list_run_ids(&conn)?, needle)?;
     let run = state::get_run(&conn, &run_id)?
         .ok_or_else(|| anyhow::anyhow!("run {run_id} disappeared"))?;
+    // DEMO-1 (AC3): the run's profile, before any check of the run's role or
+    // status, so the refusal never depends on them.
+    crate::adapter::demo::refuse_outside_demo_home(paths, &run.account)?;
 
     // Task 7 fix round 1 (I1): a reviewer run is not resumable, and this check
     // comes before every other precondition because an interrupted reviewer run
@@ -168,7 +171,8 @@ pub fn run(paths: &Paths, cwd: &Path, needle: &str, json: bool) -> Result<i32> {
              cancel will fall back to this shell's THOTH_CLAUDE_BIN"
         );
     }
-    let runner_pid = crate::commands::dispatch::spawn_runner(&root, &run_id)?;
+    let runner = crate::commands::dispatch::spawn_runner(&root, &run_id)?;
+    let runner_pid = runner.pid;
 
     // I3 (fix round 2, mirrors dispatch.rs's I2 controller ruling): the
     // runner is already live at this point, so a failure in any of the
@@ -181,9 +185,9 @@ pub fn run(paths: &Paths, cwd: &Path, needle: &str, json: bool) -> Result<i32> {
     warnings.extend(model_warning);
     warnings.extend(reserve_note);
 
-    if state::set_runner_pid(&conn, &run_id, runner_pid as i64).is_err() {
+    if runner.record(&conn, &run_id).is_err() {
         std::thread::sleep(std::time::Duration::from_millis(500));
-        if let Err(e) = state::set_runner_pid(&conn, &run_id, runner_pid as i64) {
+        if let Err(e) = runner.record(&conn, &run_id) {
             warnings.push(format!(
                 "runner started (pid {runner_pid}) but recording runner_pid failed: {e}; \
                  cancel escalation will need the pid manually"

@@ -614,6 +614,60 @@ fn the_runner_writes_the_file_when_a_run_ends() {
     assert_eq!(rv["quota"]["reliable"], true);
 }
 
+/// REVFIX-2 (AC2 d): a run of an ordinary state directory (not one thoth demo
+/// made) still gets what the systemd user manager holds: a records folder and
+/// machine name only the manager has (a `systemd-run` first on PATH adds them
+/// before its own arguments) receive its line. claude-bin is stored, so a
+/// runner without THOTH_CLAUDE_BIN would still start fake-claude.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_ordinary_runner_still_gets_the_user_managers_records_folder() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = init();
+    f.add_profile("claude-b");
+    f.cmd()
+        .args(["config", "set", "claude-bin", env!("CARGO_BIN_EXE_fake-claude"), "--json"])
+        .assert()
+        .success();
+    let folder = tempfile::tempdir().unwrap();
+    let real = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|d| d.join("systemd-run"))
+        .find(|p| p.is_file())
+        .expect("systemd-run must be on PATH for this test");
+    let quoted = |v: &str| format!("'{}'", v.replace('\'', r"'\''"));
+    let bin = tempfile::tempdir().unwrap();
+    let script = bin.path().join("systemd-run");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nexec {} {} {} \"$@\"\n",
+            quoted(&real.display().to_string()),
+            quoted(&format!("--setenv=THOTH_RECORDS_DIR={}", folder.path().display())),
+            quoted("--setenv=THOTH_MACHINE_NAME=standin-machine"),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut dirs = vec![bin.path().to_path_buf()];
+    dirs.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+
+    let (task, _) = f.create_task(Fixture::SPEC);
+    let mut c = f.cmd();
+    c.env("PATH", std::env::join_paths(dirs).unwrap())
+        .env("FAKE_SCENARIO", "ok")
+        .env("FAKE_TASK_ID", &task)
+        .args(["dispatch", &task, "--profile", "claude-b", "--model", "sonnet", "--effort", "medium", "--json"]);
+    let d: Value = serde_json::from_slice(&f.run_ok(c, "dispatch")).unwrap();
+    let run_id = d["run_id"].as_str().unwrap().to_string();
+    assert_eq!(f.wait_for(&task, "180s").1, "in_review");
+
+    let file = folder.path().join("standin-machine.jsonl");
+    let lines = poll_lines(&file, |l| l.iter().any(|x| x["run_id"] == run_id.as_str() && x["status"] == "completed"), 30);
+    let l = line_of(&lines, &run_id);
+    assert_eq!(l["machine"], "standin-machine", "{l}");
+    assert_eq!(l["role"], "implementer", "{l}");
+}
+
 // (e) review record updates the file ----------------------------------------------
 
 #[test]

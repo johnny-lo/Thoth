@@ -450,7 +450,16 @@ impl ProcessController for WindowsProcessController {
     /// with `0x800700e8` once the short-lived child exited. Under
     /// `CREATE_NO_WINDOW` there is a console to inherit - it's just hidden -
     /// so the whole tree stays windowless.
-    fn spawn_detached(&self, program: &str, args: &[String], cwd: &Path) -> Result<u32> {
+    ///
+    /// CANCEL-1: the new process's start is read from the handle of the
+    /// process just created, before that handle is let go, so it can only be
+    /// that process's.
+    fn spawn_detached_started(
+        &self,
+        program: &str,
+        args: &[String],
+        cwd: &Path,
+    ) -> Result<(u32, Option<super::start::Start>)> {
         use std::os::windows::process::CommandExt;
         use std::process::{Command, Stdio};
         // See `clear_std_handle_inheritance`'s doc comment: without this, a
@@ -481,7 +490,9 @@ impl ProcessController for WindowsProcessController {
             .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
             .spawn();
         restore_std_handle_inheritance(saved);
-        Ok(result?.id())
+        let child = result?;
+        let start = super::start::of_child(&child);
+        Ok((child.id(), start))
     }
 
     /// Starts a child whose life this process supervises for its own

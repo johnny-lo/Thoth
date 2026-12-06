@@ -552,7 +552,8 @@ fn ac4_b_plain_usage_and_recommend_only_read_the_stored_reading() {
     assert_eq!(candidate["newest_observed_at"], windows[0]["observed_at"]);
     assert!(has_reason(candidate, &["gemini-weekly", GEMINI, "25% used"]), "{candidate}");
     assert!(has_reason(candidate, &["3p-weekly", OTHER, "0% used"]), "{candidate}");
-    assert_eq!(launches(&f).len(), 1);
+    let args: Vec<Value> = launches(&f).iter().map(|l| l["args"].clone()).collect();
+    assert_eq!(args, [json!(["-p", "/usage", "--output-format", "json"]), json!(["models"])]);
     assert_eq!(live_quota_rows(&f), 1);
 }
 

@@ -7,7 +7,7 @@ use crate::process::{self, ChildSpec};
 use super::outcome::{KillReason, StreamTally};
 use super::settle::{log_runner_error, settle_terminal, TaskStatusWrite};
 use super::stream::{handle_line, StreamState};
-use super::{heartbeat_every, poll_every, InboxWatch, DB_POLL_FAILURE_LIMIT, KILL_WAIT_GRACE, STREAM_DRAIN_GRACE};
+use super::{beat_unless_paused, heartbeat_every, poll_every, InboxWatch, DB_POLL_FAILURE_LIMIT, KILL_WAIT_GRACE, STREAM_DRAIN_GRACE};
 use anyhow::{bail, Result};
 use rusqlite::Connection;
 use std::collections::BTreeMap;
@@ -29,6 +29,7 @@ pub(super) struct LaunchBase<'a> {
     pub(super) timeout_seconds: i64,
     pub(super) effort: Option<String>,
     pub(super) research: bool,
+    pub(super) reviewer: bool,
 }
 
 impl LaunchBase<'_> {
@@ -52,6 +53,7 @@ impl LaunchBase<'_> {
             timeout_seconds: self.timeout_seconds,
             effort: self.effort.clone(),
             research: self.research,
+            reviewer: self.reviewer,
         }
     }
 }
@@ -61,6 +63,10 @@ pub(super) struct Spawned {
     pub(super) child: std::process::Child,
     pub(super) worker_pid: u32,
     pub(super) worker_image: Option<String>,
+    /// CANCEL-1: the text of the worker's start, read while the runner still
+    /// holds it unreaped (`None` when it could not be read); recorded beside
+    /// `worker_pid` in the same write.
+    pub(super) worker_start: Option<String>,
     pub(super) stdout: std::process::ChildStdout,
 }
 
@@ -77,31 +83,67 @@ pub(super) struct LaunchFiles<'a> {
 /// SMALL-16: agy takes its prompt on the command line and has no prompt-file
 /// or stdin flag a plain prompt could use. When the command line with the
 /// full prompt is over thoth's cap, the full prompt is written, byte for
-/// byte, to `relative` in the worktree and the `-p` value becomes the short
-/// sentence naming it. Under the cap, or without a `-p PROMPT` pair, the plan
-/// stays as it is (and any other long argument still fails the cap check).
-fn move_long_prompt_to_file(plan: &mut CommandPlan, prompt: &str, relative: &str) -> Result<()> {
-    if process::command_line_len(&plan.program, &plan.args) <= process::COMMAND_LINE_CAP {
+/// byte, to `relative` in `cwd` and the `-p` value becomes the short
+/// sentence naming it. Under the cap, or without a `-p PROMPT` pair, the
+/// line stays as it is (and any other long argument still fails the cap
+/// check). REVFIX-3: `program` and `args` are the command line the runner
+/// starts (after `process::resolve_harness_command`), which on Windows is
+/// longer than the built one when an npm shim became node.exe and its script.
+fn move_long_prompt_to_file(
+    program: &str,
+    args: &mut [String],
+    cwd: &Path,
+    prompt: &str,
+    relative: &str,
+) -> Result<()> {
+    if process::command_line_len(program, args) <= process::COMMAND_LINE_CAP {
         return Ok(());
     }
-    let Some(at) = plan
-        .args
+    let Some(at) = args
         .iter()
         .position(|a| a == "-p")
         .map(|i| i + 1)
-        .filter(|&i| plan.args.get(i).is_some_and(|a| a == prompt))
+        .filter(|&i| args.get(i).is_some_and(|a| a == prompt))
     else {
         return Ok(());
     };
-    let path = plan.cwd.join(relative);
+    let path = cwd.join(relative);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)
             .map_err(|e| anyhow::anyhow!("could not create {}: {e}", dir.display()))?;
     }
     std::fs::write(&path, prompt.as_bytes())
         .map_err(|e| anyhow::anyhow!("could not write the long prompt to {}: {e}", path.display()))?;
-    plan.args[at] = crate::adapter::antigravity::prompt_file_instruction(relative);
+    args[at] = crate::adapter::antigravity::prompt_file_instruction(relative);
     Ok(())
+}
+
+/// Turns a built program and its arguments into the ones the runner starts
+/// (`process::resolve_harness_command` in production).
+pub(super) type Resolver = dyn Fn(&str, &[String]) -> Result<(String, Vec<String>)>;
+
+/// The program and arguments one launch starts, from the command the adapter
+/// built. REVFIX-3, in this order: the command is resolved into the one the
+/// runner starts, the long prompt (agy, `long_prompt_file`) moved to its
+/// file when that line is over the cap, then the cap checked on it.
+/// `resolve` is `process::resolve_harness_command` in production; the
+/// prompt file is written under `plan.cwd`.
+pub(super) fn launch_command(
+    plan: &CommandPlan,
+    prompt: &str,
+    long_prompt_file: Option<&str>,
+    resolve: &Resolver,
+) -> Result<(String, Vec<String>)> {
+    // Windows: an npm `.cmd` shim becomes `node.exe <entry.js> ...`; never
+    // run through cmd.exe. A failure here settles the run before any spawn.
+    let (program, mut launch_args) = resolve(&plan.program, &plan.args)?;
+    if let Some(relative) = long_prompt_file {
+        move_long_prompt_to_file(&program, &mut launch_args, &plan.cwd, prompt, relative)?;
+    }
+    // W3: refuse a command line Windows would reject (os error 206) with a
+    // message that says why, before anything is spawned.
+    process::check_command_line(&program, &launch_args)?;
+    Ok((program, launch_args))
 }
 
 /// Builds one launch's command, then resolves, checks and spawns it, feeds
@@ -115,16 +157,13 @@ pub(super) fn spawn_attempt(
     masker: &crate::redact::Masker,
 ) -> Result<Spawned> {
     let (stderr_path, run_dir) = (files.stderr_path, files.run_dir);
-    let mut plan = adapter.build_command(req);
-    if let Some(relative) = files.long_prompt_file {
-        move_long_prompt_to_file(&mut plan, &req.prompt, relative)?;
-    }
-    // Windows: an npm `.cmd` shim becomes `node.exe <entry.js> ...`; never
-    // run through cmd.exe. A failure here settles the run before any spawn.
-    let (program, launch_args) = process::resolve_harness_command(&plan.program, &plan.args)?;
-    // W3: refuse a command line Windows would reject (os error 206) with a
-    // message that says why, before anything is spawned.
-    process::check_command_line(&program, &launch_args)?;
+    let plan = adapter.build_command(req);
+    let (program, launch_args) = launch_command(
+        &plan,
+        &req.prompt,
+        files.long_prompt_file,
+        &process::resolve_harness_command,
+    )?;
     // RD-2 (H15): the worker never gets Thoth's own keys, nor any variable the
     // masker takes for a secret; the runner keeps them to mask with. RD-4:
     // nor a copy of a known value under another name, secrets.json's
@@ -145,6 +184,10 @@ pub(super) fn spawn_attempt(
         stdin: plan.stdin.as_deref(),
     })?;
     let worker_pid = child.id();
+    // CANCEL-1: read before anything else, while `child` is held unreaped
+    // (Windows: from its own handle), so it can only be this worker's.
+    let worker_start =
+        process::start::record_text(process::start::Kind::Worker, process::start::of_child(&child));
     // W3: claude and codex read the prompt from stdin; a separate thread
     // writes it and closes the pipe (see `feed_stdin` on why this never
     // deadlocks).
@@ -173,6 +216,7 @@ pub(super) fn spawn_attempt(
         child,
         worker_pid,
         worker_image,
+        worker_start,
         stdout,
     })
 }
@@ -293,6 +337,7 @@ pub(super) fn watch_attempt<'a>(
         mut child,
         worker_pid,
         worker_image,
+        worker_start: _,
         stdout,
     } = spawned;
 
@@ -375,6 +420,14 @@ pub(super) fn watch_attempt<'a>(
     // M6: consecutive touch_heartbeat/read_cancel_requested failures.
     let mut db_poll_failures: u32 = 0;
     let exit_code: Option<i32>;
+    // CANCEL-1 test seam (debug builds only, `process::start::test_pause_file`):
+    // while this file exists the runner writes no heartbeat (nor anywhere
+    // else: `beat_unless_paused`, SMALL-20), reads no cancel
+    // request and does not look whether its worker has exited; the worker
+    // keeps running and its output is still read. A worker that ended
+    // meanwhile is noticed once the file is gone. Lets a test stall a live
+    // runner on Windows as well as on Linux.
+    let pause = process::start::test_pause_file("THOTH_TEST_RUNNER_PAUSE_FILE");
 
     loop {
         while let Ok(line) = rx.try_recv() {
@@ -383,6 +436,10 @@ pub(super) fn watch_attempt<'a>(
         stream.settle_commands(conn, run, tally.session_id.as_deref(), false);
         if let Some(w) = watch.as_mut() {
             w.drain(conn, run);
+        }
+        if pause.as_deref().is_some_and(Path::exists) {
+            std::thread::sleep(poll_every());
+            continue;
         }
         if last_heartbeat.elapsed() >= beat {
             match state::touch_heartbeat(conn, &run.run_id, &ids::now_rfc3339()) {
@@ -559,7 +616,7 @@ pub(super) fn watch_attempt<'a>(
     let mut last_heartbeat = Instant::now();
     loop {
         if last_heartbeat.elapsed() >= beat {
-            let _ = state::touch_heartbeat(conn, &run.run_id, &ids::now_rfc3339());
+            beat_unless_paused(conn, &run.run_id);
             last_heartbeat = Instant::now();
         }
         match rx.recv_timeout(Duration::from_millis(200)) {
@@ -599,7 +656,7 @@ pub(super) fn watch_attempt<'a>(
     // thing this runner has to tolerate), so `cancel`'s staleness check must
     // not see a heartbeat that is already stale from the *drain*, before the
     // tail below even starts.
-    let _ = state::touch_heartbeat(conn, &run.run_id, &ids::now_rfc3339());
+    beat_unless_paused(conn, &run.run_id);
 
     let evidence_recorded = stream.evidence_recorded;
     Ok(AttemptEnd::Exited {

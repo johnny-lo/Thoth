@@ -528,7 +528,7 @@ impl HarnessAdapter for AntigravityAdapter {
     }
 
     /// Scope G2b: the tool lock allows reading tools only.
-    fn reviewer_allowed_tools(&self, _default: &str, research: bool) -> String {
+    fn reviewer_allowed_tools(&self, _default: &str, research: bool, _thoth_exe: &str) -> String {
         let tools = AGY_REVIEWER_TOOLS.join(",");
         if research {
             super::with_tools(&tools, AGY_RESEARCH_TOOLS)
@@ -601,10 +601,11 @@ impl HarnessAdapter for AntigravityAdapter {
 
     /// Scope G2b: an agy reviewer cannot write files, so its verdict is the
     /// result line's `structured_output`, written here for the unchanged
-    /// ingest. Without one nothing is written, and the ingest reports
-    /// `review_invalid` (read).
-    fn write_review_output(&self, path: &Path, result: Option<&ResultEvent>, run_dir: &Path) {
-        launch::write_agy_review(path, result, run_dir);
+    /// ingest. AGYOUT-1: without one, the last JSON object of the response
+    /// text; without that either nothing is written, and the ingest reports
+    /// `review_invalid` (read) with the returned reason.
+    fn write_review_output(&self, path: &Path, result: Option<&ResultEvent>, run_dir: &Path) -> Option<String> {
+        launch::write_agy_review(path, result, run_dir)
     }
 
     fn launch_hooks(&self, run: &state::Run, resume_session: Option<&str>) -> Box<dyn LaunchHooks> {
@@ -709,7 +710,7 @@ mod tests {
             session_id: "unused", resume_session_id: resume, allowed_tools: "ignored",
             config_dir: "/agy-data", cwd: PathBuf::from("/work"), settings_path: None,
             extra_env: vec![("EXTRA".into(), "yes".into())], review_output: None,
-            timeout_seconds: 4500, effort: None, research: false }
+            timeout_seconds: 4500, effort: None, research: false, reviewer: false }
     }
 
     #[test]
@@ -923,6 +924,38 @@ mod tests {
         let review = include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/codex/exec-review-output-schema.jsonl"));
         assert_eq!(result_of(&codex, review).structured_output, None);
+    }
+
+    /// AGYOUT-1: the document of a response without structured_output is
+    /// the last complete object found by scanning each `{`.
+    #[test]
+    fn the_response_scan_takes_the_last_complete_object() {
+        use serde_json::json;
+        let pretty = serde_json::to_string_pretty(&json!({"verdict": "PASS", "findings": {"criteria": []}})).unwrap();
+        let cases: Vec<(&str, String, Option<serde_json::Value>)> = vec![
+            ("one compact object", r#"{"verdict":"PASS"}"#.into(), Some(json!({"verdict": "PASS"}))),
+            ("one pretty-printed object", pretty.clone(),
+                Some(json!({"verdict": "PASS", "findings": {"criteria": []}}))),
+            ("two objects with prose between", r#"{"n":1} then I thought again: {"n":2} done."#.into(),
+                Some(json!({"n": 2}))),
+            ("an object in a code fence", "Here it is:\n```json\n{\"n\": 3}\n```\n".into(), Some(json!({"n": 3}))),
+            ("a candidate whose string holds braces", r#"{"note":"a { b } c {"}"#.into(),
+                Some(json!({"note": "a { b } c {"}))),
+            ("a nested object inside a complete one", r#"{"outer":{"inner":1}}"#.into(),
+                Some(json!({"outer": {"inner": 1}}))),
+            ("an array holding one object", r#"[{"n":4}]"#.into(), Some(json!({"n": 4}))),
+            ("a bare array of numbers, a string and a number", r#"[1, 2, 3] "text" 42"#.into(), None),
+            ("a complete object, then an unfinished one", r#"{"n":5} {"verdict": "#.into(), Some(json!({"n": 5}))),
+            ("an unfinished object holding a complete inner object",
+                r#"{"n":6} {"verdict": "PASS", "findings": {"criteria": []}, "#.into(),
+                Some(json!({"criteria": []}))),
+            ("an object with a trailing comma holding an inner object",
+                r#"{"a": {"inner": 7}, }"#.into(), Some(json!({"inner": 7}))),
+            ("an empty text", String::new(), None),
+        ];
+        for (name, text, want) in cases {
+            assert_eq!(launch::last_json_object(&text), want, "{name}: {text}");
+        }
     }
 
     #[test]

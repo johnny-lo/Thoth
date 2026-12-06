@@ -607,7 +607,7 @@ pub fn profile_usage(paths: &Paths, only: Option<&str>, refresh: bool, json_outp
     let window_line = |prefix: &str, w: &Value| {
         let resets_at = w["resets_at"].as_str().unwrap_or("null");
         format!(
-            "  {prefix}{}: {}% resets_at={} observed_at={} source={} reset_since_observed={}{}\n",
+            "  {prefix}{}: {}% used resets_at={} observed_at={} source={} reset_since_observed={}{}\n",
             w["name"].as_str().unwrap_or(""),
             w["used_percent"],
             resets_at,
@@ -813,7 +813,7 @@ pub(crate) fn ranked_candidates(
             let label = w.group.as_ref().map(|g| format!("{} ({g})", w.name)).unwrap_or_else(|| w.name.clone());
             if w.is_reset() {
                 reasons.push(format!(
-                    "{}: was {}% at {}, reset at {} (counts as 0%)",
+                    "{}: was {}% used at {}, reset at {} (counts as 0%)",
                     label,
                     used,
                     normalize_rfc(&w.observed_at),
@@ -892,16 +892,46 @@ pub(crate) fn ranked_candidates(
     Ok(candidates)
 }
 
+/// `recommend`'s document shape: `--tables` adds the three full tables,
+/// IMP-C6's `--compact` trims each candidate's model detail.
+#[derive(Clone, Copy)]
+pub struct RecommendShape {
+    pub tables: bool,
+    pub compact: bool,
+}
+
+/// IMP-C6: the compact document: every candidate keeps its keys, each entry
+/// of `models` keeps only `model`, `names` and `no_effort`, and
+/// `usage_other_models` is empty.
+fn compact_candidates(out: &mut Value) {
+    for c in out["candidates"].as_array_mut().into_iter().flatten() {
+        for m in c["models"].as_array_mut().into_iter().flatten() {
+            if let Some(o) = m.as_object_mut() {
+                o.retain(|k, _| matches!(k.as_str(), "model" | "names" | "no_effort"));
+            }
+        }
+        if let Some(o) = c.as_object_mut() {
+            if o.contains_key("usage_other_models") {
+                o.insert("usage_other_models".into(), json!([]));
+            }
+        }
+    }
+}
+
 pub fn recommend(
     paths: &Paths,
     role: &str,
     task: Option<&str>,
     model: Option<&str>,
-    with_tables: bool,
+    shape: RecommendShape,
     json_output: bool,
 ) -> Result<i32> {
+    let with_tables = shape.tables;
     if role != "implementer" && role != "reviewer" {
         bail!("--role must be implementer or reviewer");
+    }
+    if shape.compact && shape.tables {
+        bail!("--compact cannot be used with --tables: --compact leaves the tables out");
     }
     // RJ-1: only the accounts' facts; which profile, model and effort to use
     // is the commander's choice. The task is resolved here for both roles.
@@ -911,14 +941,21 @@ pub fn recommend(
         None => None,
     };
     // QR-1: due readings are refreshed before ranking; failures only warn.
+    // IMP-C6: with --json the document carries both refreshes' failures
+    // (`live_quota_refresh.results[].error`, `score_refresh.failed`), so
+    // stderr stays free of them for a commander whose shell merges streams.
     let refresh = super::live_quota::refresh_for_ranking(paths);
-    for warning in &refresh.warnings {
-        masked_eprintln!("warning: {warning}");
+    if !json_output {
+        for warning in &refresh.warnings {
+            masked_eprintln!("warning: {warning}");
+        }
     }
+    let model_list_refresh = super::model_list_refresh::refresh_stale(paths);
+    model_list_refresh.warn_unless_json(json_output);
     // RJ-2: the day's first call refreshes the external tables when the
     // switch is on (`main` wraps this command in `with_auto_refresh`); a
     // failure warns once and the old caches are sent.
-    let score_refresh = super::models::auto_refresh_if_permitted(paths);
+    let score_refresh = super::models::auto_refresh_with_warning(paths, !json_output);
     let candidates = ranked_candidates(paths, role, task_id.as_deref(), model)?;
     // TIER-1: the stored tiers, read-only; no tier when they cannot be read.
     // MODELS-1: the stored agy model lists, from the same read-only open (a
@@ -969,18 +1006,24 @@ pub fn recommend(
         unmatched.extend(missing);
         candidate_values.push(value);
     }
-    let out = json!({
+    let mut out = json!({
         "role": role,
         "task_id": task_id,
         "model": model,
         "candidates": candidate_values,
         "live_quota_refresh": refresh.json(),
+        "model_list_refresh": model_list_refresh.json(),
         "score_refresh": score_refresh.json(),
         "tables": if with_tables { tables.clone() } else { Value::Null },
         "unmatched": unmatched,
         "task_history": task_history.as_ref().map(super::task_history::TaskHistory::json),
         "quota_reserve_percent": super::settings::quota_reserve_percent(&paths.home),
     });
+    // The human text below is built from `candidate_values`, so --compact
+    // changes only the --json document.
+    if shape.compact {
+        compact_candidates(&mut out);
+    }
     // The same text with or without --tables.
     let lang = Lang::from_env();
     let mut lines: Vec<String> = Vec::new();

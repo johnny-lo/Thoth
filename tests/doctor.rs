@@ -784,3 +784,393 @@ fn mcp() {
     assert_eq!(r["structuredContent"]["shell"], "bash", "{r:#}");
     assert_eq!(r["structuredContent"]["shell_source"], "flag");
 }
+
+// SMALL-19 AC2: a value holding `$`, a backtick or `'` is taken literally ---
+
+/// A folder name the shell would expand inside double quotes: `$HOME`, a
+/// command substitution that creates MARK, and a single quote.
+#[cfg(unix)]
+const V: &str = "v$HOME`touch MARK`'q";
+
+/// The text of `fix` from the first `start` to the end of its line.
+#[cfg(unix)]
+fn from_to_line_end(fix: &str, start: &str) -> String {
+    let at = fix.find(start).unwrap_or_else(|| panic!("no {start:?} in {fix:?}"));
+    fix[at..].lines().next().unwrap().to_string()
+}
+
+/// `script` run by `sh -c` in `dir`; its stdout, after asserting it exited 0.
+#[cfg(unix)]
+fn sh_in(dir: &Path, script: &str) -> String {
+    let out = Command::new("sh").arg("-c").arg(script).current_dir(dir).output().unwrap();
+    assert!(
+        out.status.success(),
+        "sh -c {script:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// `doctor --json --shell SHELL` with the fakes and a clean shell
+/// environment, from `cwd`, with `vars` on top.
+#[cfg(unix)]
+fn doctor_with(f: &common::Fixture, cwd: &Path, shell: &str, vars: &[(&str, &std::ffi::OsStr)]) -> Value {
+    let mut c = f.cmd_in(cwd);
+    for v in SHELL_VARS {
+        c.env_remove(v);
+    }
+    for (k, v) in vars {
+        c.env(k, v);
+    }
+    c.args(["doctor", "--json", "--shell", shell]);
+    run(c).1
+}
+
+#[cfg(unix)]
+#[test]
+fn a_broken_config_fix_in_a_folder_with_shell_characters_removes_that_file() {
+    let f = common::fixture();
+    let top = tempfile::tempdir().unwrap();
+    let home = top.path().join(V);
+    std::fs::create_dir(&home).unwrap();
+    let cfg = home.join("config.json");
+    std::fs::write(&cfg, "broken").unwrap();
+    let vars = [("THOTH_HOME", home.as_os_str())];
+
+    let v = doctor_with(&f, f.repo.path(), "bash", &vars);
+    let config = &items(&v)["config"];
+    assert_eq!(config["status"], "warn", "{config}");
+    let line = from_to_line_end(&fix(config), "rm ");
+    let empty = tempfile::tempdir().unwrap();
+    sh_in(empty.path(), &line);
+    assert!(!cfg.exists(), "{line} must remove {}", cfg.display());
+    assert!(!empty.path().join("MARK").exists(), "{line} ran the backticks");
+    assert!(home.is_dir());
+
+    std::fs::write(&cfg, "broken").unwrap();
+    let v = doctor_with(&f, f.repo.path(), "powershell", &vars);
+    let config = &items(&v)["config"];
+    let doubled = cfg.display().to_string().replace('\'', "''");
+    assert!(fix(config).contains(&format!("Remove-Item '{doubled}'")), "{config}");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_state_dir_fix_sets_thoth_home_to_a_folder_with_shell_characters_exactly() {
+    let f = common::fixture();
+    let home = tempfile::tempdir().unwrap();
+    let old = home.path().join(V);
+    let v = doctor_in(home.path(), &f, &[("AGENTCTL_HOME", &old)]);
+    let sd = &items(&v)["state_dir"];
+    assert_eq!(sd["status"], "fail", "{sd}");
+    let line = from_to_line_end(&fix(sd), "export ");
+    let empty = tempfile::tempdir().unwrap();
+    let printed = sh_in(empty.path(), &format!("{line}; printf %s \"$THOTH_HOME\""));
+    assert_eq!(printed, old.display().to_string(), "{line}");
+    assert!(!empty.path().join("MARK").exists(), "{line} ran the backticks");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_checks_path_fix_puts_a_folder_with_shell_characters_first_on_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = common::fixture();
+    f.cmd().arg("init").assert().success();
+    add_missing_program_check(&f);
+    let top = tempfile::tempdir().unwrap();
+    let user = top.path().join(V);
+    let bin = user.join(".cargo").join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let exe = bin.join("nosuchexe-zz");
+    std::fs::write(&exe, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let vars = [("HOME", user.as_os_str()), ("USERPROFILE", user.as_os_str())];
+    let v = doctor_with(&f, f.repo.path(), "bash", &vars);
+    let ch = &items(&v)["checks"];
+    assert_eq!(ch["status"], "fail", "{ch}");
+    let line = from_to_line_end(&fix(ch), "export PATH=");
+    let empty = tempfile::tempdir().unwrap();
+    let printed = sh_in(empty.path(), &format!("{line}; printf %s \"$PATH\""));
+    let want = format!("{}:", bin.display());
+    // Only the start of PATH is shown on failure, not the whole value.
+    let shown: String = printed.chars().take(want.chars().count() + 20).collect();
+    assert!(printed.starts_with(&want), "{line} gave a PATH starting {shown}, want it to start with {want}");
+    assert!(!empty.path().join("MARK").exists(), "{line} ran the backticks");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_plugin_fix_names_a_repository_with_shell_characters_exactly() {
+    let f = common::fixture();
+    let top = tempfile::tempdir().unwrap();
+    let r = top.path().join(V);
+    std::fs::create_dir(&r).unwrap();
+    common::git(&r, &["init", "--initial-branch=main"]);
+    std::fs::create_dir_all(r.join(".claude-plugin")).unwrap();
+    std::fs::write(
+        r.join(".claude-plugin").join("marketplace.json"),
+        r#"{"name":"thoth","owner":{"name":"t"},"plugins":[]}"#,
+    )
+    .unwrap();
+    let manifest_dir = r.join("plugins").join("thoth").join(".claude-plugin");
+    std::fs::create_dir_all(&manifest_dir).unwrap();
+    std::fs::write(manifest_dir.join("plugin.json"), r#"{"name":"thoth","version":"0.1.0"}"#).unwrap();
+
+    let none = std::ffi::OsStr::new("[]");
+    let v = doctor_with(&f, &r, "bash", &[("FAKE_CLAUDE_PLUGINS", none)]);
+    let it = items(&v);
+    let root = it["repo"]["data"]["root"].as_str().unwrap_or_else(|| panic!("{v:#}")).to_string();
+    let p = &it["plugin"];
+    assert_eq!(p["status"], "fail", "{p}");
+    let start = "claude plugin marketplace add ";
+    let line = from_to_line_end(&fix(p), start);
+    let source = &line[start.len()..];
+    let empty = tempfile::tempdir().unwrap();
+    let printed = sh_in(empty.path(), &format!("printf %s {source}"));
+    assert_eq!(printed, root, "{source}");
+    assert!(!empty.path().join("MARK").exists(), "{source} ran the backticks");
+}
+
+/// SMALL-21 (AC2): the plugin fix quotes a repository folder holding a `'`
+/// or a character a shell acts on, under bash, sh and PowerShell; a folder of
+/// only letters, digits, `.` and `-` stays bare.
+#[cfg(unix)]
+#[test]
+fn the_plugin_fix_quotes_a_repository_with_a_single_quote_or_shell_characters() {
+    let f = common::fixture();
+    let top = tempfile::tempdir().unwrap();
+    let none = std::ffi::OsStr::new("[]");
+    let start = "claude plugin marketplace add ";
+    for folder in ["it's", "a;b", "a&b(c)", "plain_1.2-x"] {
+        // The set-up of the_plugin_fix_names_a_repository_with_shell_characters_exactly.
+        let r = top.path().join(folder);
+        std::fs::create_dir(&r).unwrap();
+        common::git(&r, &["init", "--initial-branch=main"]);
+        std::fs::create_dir_all(r.join(".claude-plugin")).unwrap();
+        std::fs::write(
+            r.join(".claude-plugin").join("marketplace.json"),
+            r#"{"name":"thoth","owner":{"name":"t"},"plugins":[]}"#,
+        )
+        .unwrap();
+        let manifest_dir = r.join("plugins").join("thoth").join(".claude-plugin");
+        std::fs::create_dir_all(&manifest_dir).unwrap();
+        std::fs::write(manifest_dir.join("plugin.json"), r#"{"name":"thoth","version":"0.1.0"}"#).unwrap();
+
+        for shell in ["bash", "sh"] {
+            let v = doctor_with(&f, &r, shell, &[("FAKE_CLAUDE_PLUGINS", none)]);
+            let it = items(&v);
+            let root = it["repo"]["data"]["root"].as_str().unwrap_or_else(|| panic!("{v:#}")).to_string();
+            let p = &it["plugin"];
+            assert_eq!(p["status"], "fail", "{folder} {shell}: {p}");
+            let line = from_to_line_end(&fix(p), start);
+            let source = &line[start.len()..];
+            let empty = tempfile::tempdir().unwrap();
+            let printed = sh_in(empty.path(), &format!("printf %s {source}"));
+            assert_eq!(printed, root, "{folder} {shell}: {source}");
+            let made: Vec<_> = std::fs::read_dir(empty.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+            assert!(made.is_empty(), "{folder} {shell}: {source} made {made:?}");
+            if folder == "plain_1.2-x" && shell == "bash" {
+                assert_eq!(line, format!("{start}{root}"), "{p}");
+            }
+        }
+
+        let v = doctor_with(&f, &r, "powershell", &[("FAKE_CLAUDE_PLUGINS", none)]);
+        let it = items(&v);
+        let root = it["repo"]["data"]["root"].as_str().unwrap_or_else(|| panic!("{v:#}")).to_string();
+        let p = &it["plugin"];
+        assert_eq!(p["status"], "fail", "{folder} powershell: {p}");
+        let line = from_to_line_end(&fix(p), start);
+        if folder == "plain_1.2-x" {
+            assert_eq!(line, format!("{start}{root}"), "{p}");
+        } else {
+            assert_eq!(line, format!("{start}'{}'", root.replace('\'', "''")), "{folder}: {p}");
+        }
+    }
+}
+
+// SMALL-20 T1: the quoting branches of SMALL-19 that no test ran. No
+// PowerShell runs here, so its lines are compared with the text the rule
+// gives: single quotes, each `'` (and each typographic single quote) doubled.
+
+#[cfg(unix)]
+#[test]
+fn the_powershell_path_fix_takes_a_folder_with_shell_characters_literally() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = common::fixture();
+    f.cmd().arg("init").assert().success();
+    add_missing_program_check(&f);
+    let top = tempfile::tempdir().unwrap();
+    let user = top.path().join(V);
+    let bin = user.join(".cargo").join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let exe = bin.join("nosuchexe-zz");
+    std::fs::write(&exe, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let vars = [("HOME", user.as_os_str()), ("USERPROFILE", user.as_os_str())];
+    let v = doctor_with(&f, f.repo.path(), "powershell", &vars);
+    let ch = &items(&v)["checks"];
+    assert_eq!(ch["status"], "fail", "{ch}");
+    let b = bin.display().to_string().replace('\'', "''");
+    let want = format!("$env:Path = '{b};' + $env:Path");
+    assert!(fix(ch).contains(&want), "want {want:?} in {ch}");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_plugin_fix_under_sh_and_powershell_names_a_repository_with_shell_characters_exactly() {
+    let f = common::fixture();
+    let top = tempfile::tempdir().unwrap();
+    let r = top.path().join(V);
+    std::fs::create_dir(&r).unwrap();
+    common::git(&r, &["init", "--initial-branch=main"]);
+    std::fs::create_dir_all(r.join(".claude-plugin")).unwrap();
+    std::fs::write(
+        r.join(".claude-plugin").join("marketplace.json"),
+        r#"{"name":"thoth","owner":{"name":"t"},"plugins":[]}"#,
+    )
+    .unwrap();
+    let manifest_dir = r.join("plugins").join("thoth").join(".claude-plugin");
+    std::fs::create_dir_all(&manifest_dir).unwrap();
+    std::fs::write(manifest_dir.join("plugin.json"), r#"{"name":"thoth","version":"0.1.0"}"#).unwrap();
+    let none = std::ffi::OsStr::new("[]");
+    let start = "claude plugin marketplace add ";
+
+    let v = doctor_with(&f, &r, "sh", &[("FAKE_CLAUDE_PLUGINS", none)]);
+    let it = items(&v);
+    let root = it["repo"]["data"]["root"].as_str().unwrap_or_else(|| panic!("{v:#}")).to_string();
+    let p = &it["plugin"];
+    assert_eq!(p["status"], "fail", "{p}");
+    let line = from_to_line_end(&fix(p), start);
+    let source = &line[start.len()..];
+    let empty = tempfile::tempdir().unwrap();
+    let printed = sh_in(empty.path(), &format!("printf %s {source}"));
+    assert_eq!(printed, root, "{source}");
+    assert!(!empty.path().join("MARK").exists(), "{source} ran the backticks");
+
+    let v = doctor_with(&f, &r, "powershell", &[("FAKE_CLAUDE_PLUGINS", none)]);
+    let p = &items(&v)["plugin"];
+    assert_eq!(p["status"], "fail", "{p}");
+    let line = from_to_line_end(&fix(p), start);
+    assert_eq!(line, format!("{start}'{}'", root.replace('\'', "''")), "{p}");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_powershell_remove_line_doubles_the_typographic_single_quotes() {
+    let f = common::fixture();
+    let top = tempfile::tempdir().unwrap();
+    let home = top.path().join(format!("{V}\u{2018}\u{2019}\u{201A}\u{201B}"));
+    std::fs::create_dir(&home).unwrap();
+    let cfg = home.join("config.json");
+    std::fs::write(&cfg, "broken").unwrap();
+
+    let v = doctor_with(&f, f.repo.path(), "powershell", &[("THOTH_HOME", home.as_os_str())]);
+    let config = &items(&v)["config"];
+    assert_eq!(config["status"], "warn", "{config}");
+    // The temporary folder holds no quote; V's `'` and the four after it
+    // are each written twice.
+    let want = format!(
+        "Remove-Item '{}/v$HOME`touch MARK`''q\u{2018}\u{2018}\u{2019}\u{2019}\u{201A}\u{201A}\u{201B}\u{201B}/config.json'",
+        top.path().display()
+    );
+    assert!(fix(config).contains(&want), "want {want:?} in {config}");
+}
+
+// REVFIX-2 (AC4): one PowerShell rule for every value a fix line quotes. No
+// PowerShell runs here, so its lines are compared with the text the rule gives.
+
+/// REVFIX-2 (AC4 a): under PowerShell the `Remove-Item` lines of a broken
+/// config.json and secrets.json and the `$env:Path` line of a missing check
+/// program single-quote a folder holding a typographic double quote, which
+/// ends a double-quoted PowerShell string; the bash lines stay as they were.
+#[cfg(unix)]
+#[test]
+fn the_powershell_fix_lines_single_quote_a_value_with_a_typographic_double_quote() {
+    use std::os::unix::fs::PermissionsExt;
+    for piece in ["\u{201C}q\u{201D}x", "\u{201E}qx"] {
+        let f = common::fixture();
+        let top = tempfile::tempdir().unwrap();
+        // A THOTH_HOME of that name, with the approved check of a missing
+        // program (the set-up of add_missing_program_check), then a broken
+        // config.json and a broken secrets.json.
+        let home = top.path().join(format!("home{piece}"));
+        std::fs::create_dir(&home).unwrap();
+        for args in [
+            &["init"][..],
+            &["checks", "add", "t3", "--cmd", "nosuchexe-zz a.txt"],
+            &["checks", "approve", "--reason", "test approval"],
+        ] {
+            f.cmd().env("THOTH_HOME", &home).args(args).assert().success();
+        }
+        std::fs::write(home.join("config.json"), "broken").unwrap();
+        std::fs::write(home.join("secrets.json"), "broken").unwrap();
+        // A HOME of that name whose .cargo/bin holds the missing program (the
+        // set-up of the_powershell_path_fix_takes_a_folder_with_shell_characters_literally).
+        let user = top.path().join(format!("user{piece}"));
+        let bin = user.join(".cargo").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("nosuchexe-zz");
+        std::fs::write(&exe, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let vars = [("THOTH_HOME", home.as_os_str()), ("HOME", user.as_os_str()), ("USERPROFILE", user.as_os_str())];
+        let (s, b) = (home.display().to_string(), bin.display().to_string());
+        let expected = [
+            (
+                "powershell",
+                [format!("Remove-Item '{s}/config.json'"), format!("Remove-Item '{s}/secrets.json'")],
+                format!("$env:Path = '{b};' + $env:Path"),
+            ),
+            ("bash", [format!("rm \"{s}/config.json\""), format!("rm \"{s}/secrets.json\"")], format!("export PATH=\"{b}:$PATH\"")),
+        ];
+        for (shell, removes, path_line) in expected {
+            let v = doctor_with(&f, f.repo.path(), shell, &vars);
+            let it = items(&v);
+            let config = &it["config"];
+            assert_eq!(config["status"], "warn", "{piece} {shell}: {config}");
+            for want in &removes {
+                assert_eq!(from_to_line_end(&fix(config), want), *want, "{piece} {shell}: {config}");
+            }
+            let ch = &it["checks"];
+            assert_eq!(ch["status"], "fail", "{piece} {shell}: {ch}");
+            assert_eq!(from_to_line_end(&fix(ch), &path_line), path_line, "{piece} {shell}: {ch}");
+        }
+    }
+}
+
+/// REVFIX-2 (AC4 b, SMALL-21's reviewer's request): under PowerShell the
+/// plugin source is single-quoted when it holds a typographic double quote,
+/// and double-quoted when it holds only white space.
+#[cfg(unix)]
+#[test]
+fn the_plugin_fix_under_powershell_single_quotes_a_source_with_a_typographic_double_quote() {
+    let f = common::fixture();
+    let top = tempfile::tempdir().unwrap();
+    let none = std::ffi::OsStr::new("[]");
+    let start = "claude plugin marketplace add ";
+    for (folder, single) in [("my \u{201C}q\u{201D} repo", true), ("my repo", false)] {
+        // The set-up of the_plugin_fix_names_a_repository_with_shell_characters_exactly.
+        let r = top.path().join(folder);
+        std::fs::create_dir(&r).unwrap();
+        common::git(&r, &["init", "--initial-branch=main"]);
+        std::fs::create_dir_all(r.join(".claude-plugin")).unwrap();
+        std::fs::write(
+            r.join(".claude-plugin").join("marketplace.json"),
+            r#"{"name":"thoth","owner":{"name":"t"},"plugins":[]}"#,
+        )
+        .unwrap();
+        let manifest_dir = r.join("plugins").join("thoth").join(".claude-plugin");
+        std::fs::create_dir_all(&manifest_dir).unwrap();
+        std::fs::write(manifest_dir.join("plugin.json"), r#"{"name":"thoth","version":"0.1.0"}"#).unwrap();
+
+        let v = doctor_with(&f, &r, "powershell", &[("FAKE_CLAUDE_PLUGINS", none)]);
+        let it = items(&v);
+        let root = it["repo"]["data"]["root"].as_str().unwrap_or_else(|| panic!("{v:#}")).to_string();
+        let p = &it["plugin"];
+        assert_eq!(p["status"], "fail", "{folder}: {p}");
+        let want = if single { format!("{start}'{root}'") } else { format!("{start}\"{root}\"") };
+        assert_eq!(from_to_line_end(&fix(p), start), want, "{folder}: {p}");
+    }
+}

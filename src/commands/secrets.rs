@@ -156,7 +156,9 @@ impl Report {
             lines.push(format!("warning: {path} has unknown keys: {} (ignored)", unknown.join(", ")));
         }
         if self.private == Some(false) {
-            lines.push(format!("warning: {path} is readable by other users; run chmod 600 {path}"));
+            // SMALL-20: the command names the path by doctor's quoting rule.
+            let quoted = crate::commands::doctor::chmod_path(&path.to_string());
+            lines.push(format!("warning: {path} is readable by other users; run chmod 600 {quoted}"));
         }
         lines
     }

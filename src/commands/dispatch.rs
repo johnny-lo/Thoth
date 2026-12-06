@@ -543,6 +543,9 @@ pub fn run(paths: &Paths, cwd: &Path, args: DispatchArgs<'_>) -> Result<i32> {
     let task_id = ids::resolve_prefix(&state::list_task_ids(&conn)?, args.task)?;
     let task = state::get_task(&conn, &task_id)?
         .ok_or_else(|| anyhow::anyhow!("task {task_id} disappeared"))?;
+    // DEMO-1 (AC3): a demo profile outside a demo state directory is refused
+    // before the task's status is read, so the refusal never depends on it.
+    crate::adapter::demo::refuse_outside_demo_home(paths, args.profile)?;
     if !dispatch_allowed(&task.status) {
         bail!(
             "task {task_id} is '{}'; dispatch needs queued, interrupted, in_review, unverified, \
@@ -628,10 +631,7 @@ pub fn run(paths: &Paths, cwd: &Path, args: DispatchArgs<'_>) -> Result<i32> {
         Some(p) => p,
         None => bail!("no such profile: {}", args.profile),
     };
-    crate::commands::profile::require_supported_harness(
-        &format!("profile {}", profile.profile_id),
-        &profile.harness,
-    )?;
+    crate::adapter::demo::require_launchable(&paths.home, &profile.profile_id, &profile.harness)?;
     let adapter = crate::adapter::for_harness(&profile.harness);
     // MODELS-1: what a model-rule refusal lists (the stored list).
     let known_models = crate::model_list::known_models_text(&gconn, &profile);
@@ -1453,8 +1453,8 @@ pub(crate) fn start_run(
         }
     }
 
-    let runner_pid = match spawn_runner(repo_root, &run.run_id) {
-        Ok(pid) => pid,
+    let runner = match spawn_runner(repo_root, &run.run_id) {
+        Ok(runner) => runner,
         Err(e) => {
             on_spawn_failure(&e);
             // M3 (fix round 1): a best-effort compensating write; a failure is
@@ -1500,28 +1500,50 @@ pub(crate) fn start_run(
     // still fails, the start still succeeds, but warns that `cancel`'s
     // pid-based escalation will not have a pid to use until someone repairs
     // the row.
-    if state::set_runner_pid(conn, &run.run_id, runner_pid as i64).is_err() {
+    if runner.record(conn, &run.run_id).is_err() {
         std::thread::sleep(std::time::Duration::from_millis(500));
-        if let Err(e) = state::set_runner_pid(conn, &run.run_id, runner_pid as i64) {
+        if let Err(e) = runner.record(conn, &run.run_id) {
             warnings.push(format!(
-                "runner started (pid {runner_pid}) but recording runner_pid failed: {e}; \
-                 cancel escalation will need the pid manually"
+                "runner started (pid {}) but recording runner_pid failed: {e}; \
+                 cancel escalation will need the pid manually",
+                runner.pid
             ));
         }
     }
-    Ok(StartOutcome::Started { runner_pid, warnings })
+    Ok(StartOutcome::Started { runner_pid: runner.pid, warnings })
+}
+
+/// A runner `spawn_runner` started: its pid and (CANCEL-1) the text of its
+/// start as the operating system reports it, `None` when it could not be
+/// read.
+pub struct SpawnedRunner {
+    pub pid: u32,
+    pub start: Option<String>,
+}
+
+impl SpawnedRunner {
+    /// Records the runner of `run_id`: its pid and its start in one write, so
+    /// the pid is never stored beside another process's start (a start that
+    /// could not be read is stored as none, clearing an earlier runner's).
+    pub fn record(&self, conn: &rusqlite::Connection, run_id: &str) -> Result<()> {
+        crate::db::starts::set_runner_pid(conn, run_id, self.pid as i64, self.start.as_deref())
+    }
 }
 
 /// Launch `thoth run-worker <run_id>` detached, with cwd = repo root so the
 /// runner can rediscover the repo the same way every other command does.
-pub fn spawn_runner(repo_root: &Path, run_id: &str) -> Result<u32> {
+/// Every launch of a runner (dispatch, resume, review start, spec review
+/// start, and so everything that launches through them) comes here, and
+/// records what this returns with `SpawnedRunner::record`.
+pub fn spawn_runner(repo_root: &Path, run_id: &str) -> Result<SpawnedRunner> {
     let exe: PathBuf = std::env::current_exe()?;
     let ctrl = process::controller();
-    ctrl.spawn_detached(
+    let (pid, start) = ctrl.spawn_detached_started(
         &exe.display().to_string(),
         &["run-worker".to_string(), run_id.to_string()],
         repo_root,
-    )
+    )?;
+    Ok(SpawnedRunner { pid, start: process::start::record_text(process::start::Kind::Runner, start) })
 }
 
 #[cfg(test)]

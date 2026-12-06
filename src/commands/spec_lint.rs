@@ -253,6 +253,7 @@ pub fn lint(raw: &str, root: &Path, check_ids: &[String]) -> Report {
         fields.push(Field::new(format!("constraints[{i}]"), c));
     }
     errors.extend(fields.iter().filter_map(claude_write));
+    warnings.extend(plugin_checks_missing(&fields, &spec.checks, check_ids));
     errors.extend(unknown_test_targets(&fields, root));
     warnings.extend(missing_paths(&fields, root));
     warnings.extend(missing_names(&fields, root));
@@ -721,6 +722,99 @@ fn claude_write_finding(f: &Field, quoted: Range<usize>) -> Finding {
             f.text(quoted).trim()
         ),
     )
+}
+
+/// SMALL-21: the ids of this repository's plugin checks, the only ones
+/// `plugin_checks_missing` looks at.
+const PLUGIN_CHECKS: [&str; 2] = ["plugin-test", "plugin-validate"];
+
+impl Field {
+    /// SMALL-21: the plugin paths `range` names: REVFIX-1's words (see
+    /// `names_path`), inside or outside backticks, that start with `plugins/`
+    /// or `./plugins/` and have more after it once trailing `.`, `:`, `!` and
+    /// `?` are dropped; each with those dropped.
+    fn plugin_paths(&self, range: Range<usize>) -> Vec<String> {
+        let is_word_char = |c: char| {
+            c.is_ascii_graphic() && !matches!(c, '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';')
+        };
+        let mut out = Vec::new();
+        let mut i = range.start;
+        while i < range.end {
+            if !is_word_char(self.chars[i]) {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < range.end && is_word_char(self.chars[i]) {
+                i += 1;
+            }
+            let mut word = &self.chars[start..i];
+            while let [rest @ .., '.' | ':' | '!' | '?'] = word {
+                word = rest;
+            }
+            let word: String = word.iter().collect();
+            let after = word.strip_prefix("./").unwrap_or(&word).strip_prefix("plugins/");
+            if after.is_some_and(|rest| !rest.is_empty()) {
+                out.push(word);
+            }
+        }
+        out
+    }
+}
+
+/// SMALL-21: the first plugin path of the first clause of `f` that changes a
+/// plugin file: it names a plugin path and has a write word and no negation
+/// outside backticks, with `claude_write`'s word lists, its trailing negation
+/// clause and the negation a parenthetical aside shares. The continuation,
+/// quoted-ban, list-entry and folder-first rules of `claude_write` are not
+/// applied.
+fn first_plugin_write(f: &Field) -> Option<String> {
+    for sentence in f.segments() {
+        let facts: Vec<ClauseFacts> =
+            f.clauses(sentence.clone()).into_iter().map(|r| f.clause_facts(r)).collect();
+        let paths: Vec<Vec<String>> = facts.iter().map(|c| f.plugin_paths(c.range.clone())).collect();
+        let mut negated = shared_negation(f, &sentence, &facts);
+        // The trailing negation clause: a negation word, no plugin path and no
+        // write word of its own, last in the sentence.
+        if let ([before @ .., last], [.., last_paths]) = (facts.as_slice(), paths.as_slice()) {
+            if has_ban(&f.unquoted(last.range.clone())) && last_paths.is_empty() && !last.writes {
+                negated[..before.len()].iter_mut().for_each(|n| *n = true);
+            }
+        }
+        for (k, clause) in facts.iter().enumerate() {
+            if clause.writes && !negated[k] {
+                if let Some(p) = paths[k].first() {
+                    return Some(p.clone());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// SMALL-21: a spec that lists checks, but none of the plugin checks the
+/// catalogue holds, while a goal, criterion or constraint changes a plugin
+/// file. `verify` runs only the checks a spec lists. A warning only: a spec
+/// may name a plugin file to say it is not changed.
+fn plugin_checks_missing(fields: &[Field], checks: &[String], check_ids: &[String]) -> Option<Finding> {
+    let mut ids: Vec<&str> = PLUGIN_CHECKS.iter().copied().filter(|p| check_ids.iter().any(|c| c == p)).collect();
+    ids.sort_unstable();
+    if checks.is_empty() || ids.is_empty() || checks.iter().any(|c| ids.contains(&c.as_str())) {
+        return None;
+    }
+    fields.iter().find_map(|f| {
+        first_plugin_write(f).map(|path| {
+            Finding::new(
+                "plugin_checks_missing",
+                f.location(),
+                format!(
+                    "the spec changes {path} under plugins/, but its checks list none of this repository's \
+                     plugin checks ({}); verify runs only the checks a spec lists, so add them to checks",
+                    ids.join(", ")
+                ),
+            )
+        })
+    })
 }
 
 fn is_path_char(c: char) -> bool {

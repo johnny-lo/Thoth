@@ -9,3 +9,9 @@ byte is unchanged. agy exited 3 (`fc1-network-issue`), 1
 (`fc1-eligibility-tls-timeout`, whose stream had no init line) and 0
 (`fc1-stream-interrupted`). The runner classifies all three as transient
 interruptions (FC-1).
+`agyout1-spec-review-response-only-result.jsonl` is written by hand, not
+recorded: one `result` line in the shape agy 1.5.14 gave a spec reviewer on
+2026-11-23 (status SUCCESS, a `json_schema`, no `structured_output` key) whose
+`response` holds four pretty-printed spec review documents one after another,
+separated by a newline, each a REVISE whose AC1 finding note is `answer 1` to
+`answer 4` (AGYOUT-1). The conversation id and the token counts are made up.

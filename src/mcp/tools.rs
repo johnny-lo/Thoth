@@ -78,9 +78,9 @@ pub static TOOLS: &[Tool] = &[
     },
     Tool {
         name: "thoth_recommend",
-        description: "For every account, its quota facts and windows for an implementer or reviewer run (eligible or not, and why), the models it can run now with each model's matching scores in the three external tables (Artificial Analysis indexes, Agent Arena ranks, AI Stupid Level's recent degradation), Thoth's own usage of that account and model (average tokens and quota points, how many runs are left), and the model names no table matched; with tables true the three full filtered tables too; with task the task's attempts and reject history. It does not choose a profile, model or effort for you.",
+        description: "Every account's quota facts and windows for the role (eligible or not, and why), the models it can run now with their matching scores in the three external tables, Thoth's own usage (how many runs are left), and the model names no table matched; tables true adds the three full filtered tables; compact true keeps only each model's name and effort fields; task adds its attempts and reject history. It does not choose for you.",
         read_only: true,
-        params: &[p!("role", R, true), p!("task", S, false), p!("tables", B, false), REPO],
+        params: &[p!("role", R, true), p!("task", S, false), p!("tables", B, false), p!("compact", B, false), REPO],
         command: &["recommend"],
     },
     Tool {
@@ -124,7 +124,7 @@ pub static TOOLS: &[Tool] = &[
     },
     Tool {
         name: "thoth_wait",
-        description: "Wait for a task or run for a bounded number of seconds.",
+        description: "Wait for a task or run; timeout_seconds over the server maximum waits the maximum and says so.",
         read_only: true,
         params: &[
             p!("task", S, false),
@@ -286,7 +286,7 @@ pub static TOOLS: &[Tool] = &[
     },
     Tool {
         name: "thoth_job_status",
-        description: "Report a background job started by thoth_verify_start: working, completed, failed or unknown, with the verify result once it has finished.",
+        description: "Report a background job started by thoth_verify_start: working, completed, failed or unknown, with the verify result once finished. wait_seconds over the server maximum waits the maximum and says so.",
         read_only: true,
         params: &[p!("job_id", S, true), p!("wait_seconds", I, false)],
         command: &[],
@@ -385,7 +385,7 @@ pub static TOOLS: &[Tool] = &[
     },
     Tool {
         name: "thoth_pipeline_show",
-        description: "Read-only: the task's newest pipeline, its short conclusion first (stop reason, summary, next commands), then settings and steps; wait_seconds waits for it to stop, bounded by the server maximum. Full findings and evidence stay in thoth_review_show, thoth_evidence_list and thoth_events.",
+        description: "Read-only: the task's newest pipeline, its short conclusion first (stop reason, summary, next commands), then settings and steps; wait_seconds waits for it to stop (over the server maximum: waits the maximum and says so). Full findings and evidence stay in thoth_review_show, thoth_evidence_list and thoth_events.",
         read_only: true,
         params: &[p!("task", S, true), p!("wait_seconds", I, false), REPO],
         command: &["pipeline", "show"],

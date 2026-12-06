@@ -381,10 +381,14 @@ fn same_provider_source_checker_uses_existing_reason_gate_and_claude_web_tools()
         "source_check",
         &[("FAKE_CLAUDE_ARGS_LOG", log.to_str().unwrap())],
     );
-    let tools = format!("{TOOLS},WebFetch,WebSearch");
+    let tools = format!(
+        "Read,Glob,Grep,Bash(\"{}\" evidence show *),Write(./.agent/**),Edit(./.agent/**),WebFetch,WebSearch",
+        env!("CARGO_BIN_EXE_thoth")
+    );
     assert_eq!(r["allowed_tools"], tools);
     assert_eq!(wait(&f, r["run_id"].as_str().unwrap())["verdict"], "PASS");
-    assert!(pair(&argv(&log), "--tools", &tools));
+    assert!(pair(&argv(&log), "--allowedTools", &tools));
+    assert!(pair(&argv(&log), "--tools", "Read,Glob,Grep,Bash,Write,Edit,WebFetch,WebSearch"));
     assert_eq!(
         events(&f, &task, "review_started")[0]["detail"]["allowed_tools"],
         tools
@@ -622,7 +626,13 @@ fn research_spec_review_keeps_network_off_and_code_review_keeps_original_tools()
         "in_review"
     );
     let r = start(&f, &task, "claude-a", "review_pass", &[]);
-    assert_eq!(r["allowed_tools"], TOOLS);
+    assert_eq!(
+        r["allowed_tools"],
+        format!(
+            "Read,Glob,Grep,Bash(\"{}\" evidence show *),Write(./.agent/**),Edit(./.agent/**)",
+            env!("CARGO_BIN_EXE_thoth")
+        )
+    );
     assert_eq!(wait(&f, r["run_id"].as_str().unwrap())["verdict"], "PASS");
 }
 

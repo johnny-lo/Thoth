@@ -5,10 +5,20 @@
 //! reviewed or resumed again, so its worktree directories (several GB each once cargo has
 //! built in them) only take space. Its commits and its evidence (blobs,
 //! `runs/`, state.db) are what the commander still needs, and none of them is
-//! touched here: a directory goes only through `git worktree remove --force`,
-//! only after this module's own checks said it is safe, and only after every
-//! directory link inside it was removed without following it. Every other
+//! touched here: a worktree git lists goes only through `git worktree remove
+//! --force`, only after this module's own checks said it is safe, and only
+//! after every directory link inside it was removed without following it.
+//! WTLEFT-1: Thoth deletes a folder itself only when git has already dropped
+//! it as a worktree after a removal that failed part way - in the same sweep
+//! (git listed it before the failure and no longer lists it after), or in a
+//! later one on a `remove_failed` record that says so (or, for a record of an
+//! older thoth, on the `.git` file such a removal leaves). A folder git does
+//! not list is never handed to git and otherwise only kept. Every other
 //! status keeps its worktrees, because a rework or a resume continues in them.
+//! REVFIX-3: a removal or a delete of a leftover happens only with the
+//! worktree's lock held shared (`verify_hold::lock_for_removal`) and after a
+//! second look at the verify holds, so a `thoth verify` that took its hold
+//! after the sweep's first look keeps its worktree.
 //!
 //! The sweeps of `task create` and `worktrees prune` then delete each local
 //! branch `thoth/TASK/aN` and `thoth/TASK/aN-fix` of those tasks whose work is already in the task's
@@ -79,7 +89,9 @@ pub(crate) struct Removed {
     pub path: String,
     /// `worker`, `review` or `spec_review`.
     pub kind: String,
-    pub head: String,
+    /// WTLEFT-1: `None` only for a leftover deleted on a `remove_failed`
+    /// record that has no head (a record of an older thoth).
+    pub head: Option<String>,
     pub branch: Option<String>,
     pub task_status: String,
 }
@@ -171,54 +183,377 @@ fn is_finished(status: &str) -> bool {
     )
 }
 
+/// WTLEFT-1: the `git_error` detail of a folder git does not list as a
+/// worktree of this repository while `git status` works in it (a clone put
+/// there, or another repository's worktree).
+const NOT_LISTED: &str = "git does not list it as a worktree of this repository";
+
+/// WTLEFT-1: the start of the `remove_failed` detail when a later sweep could
+/// not delete a leftover git had already dropped.
+const DROPPED_EARLIER: &str =
+    "git no longer lists it as a worktree after an earlier removal failed";
+
 /// What happened to one candidate directory.
 enum Outcome {
-    Removed { head: String, branch: Option<String> },
+    /// `head` is `None` only for a leftover deleted on a record without one.
+    Removed { head: Option<String>, branch: Option<String> },
+    /// Kept for any reason but `remove_failed`.
     Kept { reason: &'static str, detail: String },
+    /// Kept as `remove_failed`, with what its event records (WTLEFT-1 AC5).
+    RemoveFailed { detail: String, failed: Failed },
     /// Already gone (another sweep removed it first): nothing to report.
     Gone,
 }
 
-/// The checks of WT-1 AC2 (d)-(g) for one directory that exists, in order.
-/// Only a directory that passes all of them reaches `git worktree remove`.
-fn check_and_remove(paths: &Paths, repo_id: &str, repo_root: &Path, raw: &str) -> Outcome {
+/// The additive keys of a `remove_failed` event (WTLEFT-1 AC5).
+struct Failed {
+    /// Git listed the folder when the sweep met it and no longer did after
+    /// the failed removal (or the record it was deleted on already said so).
+    git_dropped: bool,
+    /// The head read before git ran (the record's for a leftover deleted on
+    /// a record), and the branch; `None` when not known.
+    head: Option<String>,
+    branch: Option<String>,
+}
+
+fn kept(reason: &'static str, detail: impl Into<String>) -> Outcome {
+    Outcome::Kept { reason, detail: detail.into() }
+}
+
+/// Whether git's worktree list `listed` has the folder `dir` (`canon` its
+/// canonical form): the same path as written, or the same folder once both
+/// are resolved by the file system (git prints forward slashes on Windows).
+fn is_listed(listed: &[std::path::PathBuf], dir: &Path, canon: Option<&Path>) -> bool {
+    listed.iter().any(|l| {
+        l.as_path() == dir
+            || canon.is_some_and(|c| std::fs::canonicalize(l).is_ok_and(|lc| lc == c))
+    })
+}
+
+/// The checks of WT-1 AC2 (d)-(g) for one directory that exists, in order,
+/// after the `outside_worktrees_dir` check and WTLEFT-1's read of git's
+/// worktree list. Only a directory git lists (or a list that could not be
+/// read) goes on to the checks and `git worktree remove`; one git does not
+/// list goes to `not_listed`. A `state.db` read error is the only `Err`.
+fn check_and_remove(
+    paths: &Paths,
+    repo_id: &str,
+    repo_root: &Path,
+    conn: &Connection,
+    task_id: &str,
+    raw: &str,
+) -> Result<Outcome> {
     let dir = Path::new(raw);
-    let inside = match (
+    let (inside, canon) = match (
         std::fs::canonicalize(dir),
         std::fs::canonicalize(paths.worktrees_dir(repo_id)),
     ) {
-        (Ok(d), Ok(root)) => d != root && d.starts_with(&root),
-        _ => false,
+        (Ok(d), Ok(root)) => (d != root && d.starts_with(&root), Some(d)),
+        _ => (false, None),
     };
     if !inside {
-        return Outcome::Kept { reason: OUTSIDE_WORKTREES_DIR, detail: raw.to_string() };
+        return Ok(kept(OUTSIDE_WORKTREES_DIR, raw));
     }
+    // WTLEFT-1 AC1: git's list, read when the sweep meets the folder. When it
+    // cannot be read, today's checks and git decide, and Thoth deletes
+    // nothing itself.
+    let listed_first = match worktree::list_worktrees(repo_root) {
+        Ok(list) if !is_listed(&list, dir, canon.as_deref()) => {
+            return not_listed(paths, repo_id, repo_root, conn, task_id, raw);
+        }
+        Ok(_) => true,
+        Err(_) => false,
+    };
+    remove_listed(paths, repo_id, repo_root, conn, raw, canon.as_deref(), listed_first)
+}
+
+/// REVFIX-3: the `verify_running` detail when a sweep that may remove the
+/// worktree waited `LOCK_WAIT` for its lock in vain (a verify is taking its
+/// hold).
+const TAKING_ITS_HOLD: &str = "a thoth verify is taking its hold on this worktree";
+
+/// SMALL-11 (5): the `verify_running` outcome for a worktree a verify holds.
+fn held_by_verify(run_id: &str) -> Outcome {
+    kept(VERIFY_RUNNING, format!("thoth verify of run {run_id} is running its checks in this worktree"))
+}
+
+/// REVFIX-3: the worktree's lock, taken shared once the checks said the
+/// worktree `raw` (as stored) may go, and the second look at the holds made
+/// with it held; the removal then happens before the lock is let go
+/// (`SweepGuard::release`). `Err` with what to report instead: a hold seen
+/// now, a lock a verify kept for `LOCK_WAIT`, a lock that could not be made
+/// (all `verify_running`), or the worktree gone meanwhile.
+fn claim(
+    paths: &Paths,
+    repo_id: &str,
+    conn: &Connection,
+    raw: &str,
+) -> Result<std::result::Result<crate::verify_hold::SweepGuard, Outcome>> {
+    use crate::verify_hold::SweepLock;
+    let guard = match crate::verify_hold::lock_for_removal(paths, repo_id, raw) {
+        SweepLock::Taken(g) => g,
+        SweepLock::Busy => return Ok(Err(kept(VERIFY_RUNNING, TAKING_ITS_HOLD))),
+        SweepLock::Failed(e) => {
+            return Ok(Err(kept(VERIFY_RUNNING, format!("could not take the worktree's lock: {e}"))));
+        }
+        SweepLock::Gone => return Ok(Err(Outcome::Gone)),
+    };
+    if let Some(run_id) = verify_holding(paths, repo_id, conn, raw)? {
+        guard.release(Path::new(raw));
+        return Ok(Err(held_by_verify(&run_id)));
+    }
+    test_remove_pause();
+    Ok(Ok(guard))
+}
+
+/// WT-1's checks and `git worktree remove --force` for a folder git listed
+/// (`listed_first`) or whose listing could not be read. When git fails and
+/// the folder is still there, it is deleted here only when git listed it
+/// before and no longer lists it now (WTLEFT-1 AC1). REVFIX-3: the removal
+/// happens under the worktree's lock (`claim`). A `state.db` read error is
+/// the only `Err`.
+fn remove_listed(
+    paths: &Paths,
+    repo_id: &str,
+    repo_root: &Path,
+    conn: &Connection,
+    raw: &str,
+    canon: Option<&Path>,
+    listed_first: bool,
+) -> Result<Outcome> {
+    let dir = Path::new(raw);
     let changes = match worktree::status_porcelain(dir) {
         Ok(p) => non_agent_changes(&p),
-        Err(e) => return Outcome::Kept { reason: GIT_ERROR, detail: format!("{e:#}") },
+        Err(e) => return Ok(kept(GIT_ERROR, format!("{e:#}"))),
     };
     if !changes.is_empty() {
-        return Outcome::Kept { reason: UNCOMMITTED_CHANGES, detail: kept_detail(&changes) };
+        return Ok(kept(UNCOMMITTED_CHANGES, kept_detail(&changes)));
     }
     let head = match worktree::rev_parse_head(dir) {
         Ok(h) => h,
-        Err(e) => return Outcome::Kept { reason: GIT_ERROR, detail: format!("{e:#}") },
+        Err(e) => return Ok(kept(GIT_ERROR, format!("{e:#}"))),
     };
     match worktree::branches_containing(repo_root, &head) {
-        Ok(b) if b.is_empty() => {
-            return Outcome::Kept { reason: UNREACHABLE_HEAD, detail: head };
-        }
+        Ok(b) if b.is_empty() => return Ok(kept(UNREACHABLE_HEAD, head)),
         Ok(_) => {}
-        Err(e) => return Outcome::Kept { reason: GIT_ERROR, detail: format!("{e:#}") },
+        Err(e) => return Ok(kept(GIT_ERROR, format!("{e:#}"))),
     }
     let branch = worktree::head_branch(dir).ok().flatten();
-    match worktree::remove_worktree_force(repo_root, dir) {
-        Ok(()) => Outcome::Removed { head, branch },
+    let guard = match claim(paths, repo_id, conn, raw)? {
+        Ok(guard) => guard,
+        Err(outcome) => return Ok(outcome),
+    };
+    let outcome = remove_claimed(repo_root, dir, canon, listed_first, head, branch);
+    guard.release(dir);
+    Ok(outcome)
+}
+
+/// `remove_listed`'s removal, run with the worktree's lock held.
+fn remove_claimed(
+    repo_root: &Path,
+    dir: &Path,
+    canon: Option<&Path>,
+    listed_first: bool,
+    head: String,
+    branch: Option<String>,
+) -> Outcome {
+    let git = match worktree::remove_worktree_force(repo_root, dir) {
+        Ok(()) => return Outcome::Removed { head: Some(head), branch },
         Err(e) => match e.downcast_ref::<worktree::LinkCleanupError>() {
-            Some(link) => Outcome::Kept { reason: worktree::LINK_UNREMOVABLE, detail: link.detail() },
-            None if !dir.exists() => Outcome::Gone,
-            None => Outcome::Kept { reason: REMOVE_FAILED, detail: format!("{e:#}") },
+            Some(link) => return kept(worktree::LINK_UNREMOVABLE, link.detail()),
+            None if !dir.exists() => return Outcome::Gone,
+            None => format!("{e:#}"),
         },
+    };
+    let failed = |detail: String, git_dropped: bool, head: String, branch: Option<String>| {
+        Outcome::RemoveFailed { detail, failed: Failed { git_dropped, head: Some(head), branch } }
+    };
+    if !listed_first {
+        return failed(git, false, head, branch);
+    }
+    // Read again right after the failure: a removal git refused before
+    // touching anything (a locked worktree) is still listed.
+    match worktree::list_worktrees(repo_root) {
+        Err(e) => failed(format!("{git}; could not list the worktrees: {e:#}"), false, head, branch),
+        Ok(list) if is_listed(&list, dir, canon) => failed(git, false, head, branch),
+        // git stopped part way and has already dropped the worktree: what is
+        // left is no worktree any more, and git can no longer remove it.
+        Ok(_) => match delete_leftover(dir) {
+            Ok(()) => Outcome::Removed { head: Some(head), branch },
+            Err(Delete::Link(link)) => failed(format!("{git}; {}", link.detail()), true, head, branch),
+            Err(Delete::Dir(e)) => {
+                failed(format!("{git}; deleting the directory failed: {e}"), true, head, branch)
+            }
+        },
+    }
+}
+
+/// A folder git's list did not have when the sweep met it (WTLEFT-1 AC2,
+/// AC3). It is never handed to `git worktree remove`. It is deleted only on a
+/// `remove_failed` record that says git dropped it - and then only when it
+/// holds no repository of its own - or on an older thoth's record when it has
+/// the shape a part-way removal leaves; no git command runs on it then.
+/// Otherwise it is kept as `git_error`, and only `git status --porcelain`
+/// runs in it, to choose the detail. REVFIX-3: the delete happens under the
+/// worktree's lock (`claim`).
+fn not_listed(
+    paths: &Paths,
+    repo_id: &str,
+    repo_root: &Path,
+    conn: &Connection,
+    task_id: &str,
+    raw: &str,
+) -> Result<Outcome> {
+    let dir = Path::new(raw);
+    if let Some(record) = newest_remove_failed(conn, task_id, raw)? {
+        let may_delete = match record.get("git_dropped") {
+            Some(serde_json::Value::Bool(true)) => holds_no_repository(dir),
+            None => has_leftover_shape(repo_root, dir),
+            Some(_) => false,
+        };
+        if may_delete {
+            let head = record["head"].as_str().map(str::to_string);
+            let branch = record["branch"].as_str().map(str::to_string);
+            let guard = match claim(paths, repo_id, conn, raw)? {
+                Ok(guard) => guard,
+                Err(outcome) => return Ok(outcome),
+            };
+            let outcome = match delete_leftover(dir) {
+                Ok(()) => Outcome::Removed { head, branch },
+                Err(Delete::Link(link)) => kept(worktree::LINK_UNREMOVABLE, link.detail()),
+                Err(Delete::Dir(e)) => Outcome::RemoveFailed {
+                    detail: format!("{DROPPED_EARLIER}; deleting the directory failed: {e}"),
+                    failed: Failed { git_dropped: true, head, branch },
+                },
+            };
+            guard.release(dir);
+            return Ok(outcome);
+        }
+    }
+    Ok(match worktree::status_porcelain(dir) {
+        Err(e) => kept(GIT_ERROR, format!("{e:#}")),
+        Ok(_) => kept(GIT_ERROR, NOT_LISTED),
+    })
+}
+
+/// Why `delete_leftover` stopped.
+enum Delete {
+    /// A directory link inside could not be removed: nothing was deleted.
+    Link(worktree::LinkCleanupError),
+    /// The recursive delete failed.
+    Dir(std::io::Error),
+}
+
+/// Deletes a folder git no longer lists (WTLEFT-1): the directory links
+/// inside first, as before git (never followed, `.git` skipped), then the
+/// folder. A folder gone by the end of a failed delete counts as deleted.
+fn delete_leftover(dir: &Path) -> std::result::Result<(), Delete> {
+    worktree::remove_dir_links(dir).map_err(Delete::Link)?;
+    match std::fs::remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(_) if !exists(dir) => Ok(()),
+        Err(e) => Err(Delete::Dir(e)),
+    }
+}
+
+/// Whether anything is at `path` (not following a link there).
+fn exists(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+/// Whether nothing is at `path` for sure: not found, or a path through a
+/// file. Any other error (permission denied) is not taken as absence.
+fn is_absent(path: &Path) -> bool {
+    matches!(
+        std::fs::symlink_metadata(path),
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)
+    )
+}
+
+/// The folder the `gitdir: ` line of `dir/.git` names, when `dir/.git` is a
+/// file with such a line; a relative one is read from `dir`.
+fn gitdir_of(dir: &Path) -> Option<std::path::PathBuf> {
+    let meta = std::fs::symlink_metadata(dir.join(".git")).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let bytes = std::fs::read(dir.join(".git")).ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    let line = text.lines().find_map(|l| l.strip_prefix("gitdir: "))?;
+    let line = line.trim_end_matches(['\r', '\n']);
+    if line.is_empty() {
+        return None;
+    }
+    let named = Path::new(line);
+    if named.is_absolute() {
+        return Some(named.to_path_buf());
+    }
+    Some(std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()).join(named))
+}
+
+/// WTLEFT-1 AC2 (i): the folder holds no repository of its own - no `.git`
+/// entry, or a `.git` file whose `gitdir: ` line names a folder that does not
+/// exist. A `.git` folder, a link, or a `.git` file naming something that
+/// exists (or that cannot be read) is a repository, or may be one.
+fn holds_no_repository(dir: &Path) -> bool {
+    if is_absent(&dir.join(".git")) {
+        return true;
+    }
+    gitdir_of(dir).is_some_and(|g| is_absent(&g))
+}
+
+/// WTLEFT-1 AC2 (ii), for a record of an older thoth: `dir/.git` is a file
+/// whose `gitdir: ` line names a folder that does not exist directly inside
+/// this repository's worktree administration (`<git common dir>/worktrees`),
+/// compared as paths since that administration may be gone too.
+fn has_leftover_shape(repo_root: &Path, dir: &Path) -> bool {
+    let Some(gitdir) = gitdir_of(dir) else {
+        return false;
+    };
+    if !is_absent(&gitdir) {
+        return false;
+    }
+    let Ok(common) = worktree::git_common_dir(repo_root) else {
+        return false;
+    };
+    let admin = common.join("worktrees");
+    gitdir.parent().is_some_and(|p| resolved(p) == resolved(&admin))
+}
+
+/// `path` with `.` and `..` taken out as written, then its longest part that
+/// exists resolved by the file system and the rest appended, so two
+/// spellings of a path that may not exist (any more) compare equal.
+fn resolved(path: &Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut lexical = std::path::PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !lexical.pop() {
+                    lexical.push(c);
+                }
+            }
+            other => lexical.push(other),
+        }
+    }
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    let mut base = lexical.clone();
+    loop {
+        if let Ok(c) = std::fs::canonicalize(&base) {
+            let mut out = c;
+            for part in rest.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        match (base.file_name().map(|n| n.to_os_string()), base.parent()) {
+            (Some(name), Some(parent)) => {
+                rest.push(name);
+                base = parent.to_path_buf();
+            }
+            _ => return lexical,
+        }
     }
 }
 
@@ -463,6 +798,108 @@ fn already_kept(conn: &Connection, task_id: &str, path: &str, reason: &str) -> R
     Ok(false)
 }
 
+/// The newest `worktree_kept`/`worktree_removed` event detail for `path`
+/// (`runs.worktree` as stored), with its type.
+fn newest_for_path(
+    conn: &Connection,
+    task_id: &str,
+    path: &str,
+) -> Result<Option<(String, serde_json::Value)>> {
+    let events = state::events_since(conn, 0, Some(task_id))?;
+    for e in events.iter().rev() {
+        if e.event_type != event_type::WORKTREE_KEPT && e.event_type != event_type::WORKTREE_REMOVED {
+            continue;
+        }
+        let detail: serde_json::Value =
+            serde_json::from_str(&e.detail).unwrap_or(serde_json::Value::Null);
+        if detail["path"].as_str() == Some(path) {
+            return Ok(Some((e.event_type.clone(), detail)));
+        }
+    }
+    Ok(None)
+}
+
+/// WTLEFT-1 AC5: a `remove_failed` event is written unless the newest
+/// `worktree_kept`/`worktree_removed` for `path` is already a `remove_failed`
+/// with the same `git_dropped` (a missing key is a value of its own), so a
+/// `git_dropped` true is never hidden behind an older record.
+fn already_failed(conn: &Connection, task_id: &str, path: &str, git_dropped: bool) -> Result<bool> {
+    Ok(match newest_for_path(conn, task_id, path)? {
+        Some((ty, d)) => {
+            ty == event_type::WORKTREE_KEPT
+                && d["reason"].as_str() == Some(REMOVE_FAILED)
+                && d.get("git_dropped") == Some(&serde_json::Value::Bool(git_dropped))
+        }
+        None => false,
+    })
+}
+
+/// WTLEFT-1 AC2: the newest `worktree_kept` with reason `remove_failed` for
+/// `path`, unless a `worktree_removed` for it came after; the record a later
+/// sweep may delete a leftover on. Other kept reasons in between do not count.
+fn newest_remove_failed(conn: &Connection, task_id: &str, path: &str) -> Result<Option<serde_json::Value>> {
+    let events = state::events_since(conn, 0, Some(task_id))?;
+    for e in events.iter().rev() {
+        if e.event_type != event_type::WORKTREE_KEPT && e.event_type != event_type::WORKTREE_REMOVED {
+            continue;
+        }
+        let detail: serde_json::Value =
+            serde_json::from_str(&e.detail).unwrap_or(serde_json::Value::Null);
+        if detail["path"].as_str() != Some(path) {
+            continue;
+        }
+        if e.event_type == event_type::WORKTREE_REMOVED {
+            return Ok(None);
+        }
+        if detail["reason"].as_str() == Some(REMOVE_FAILED) {
+            return Ok(Some(detail));
+        }
+    }
+    Ok(None)
+}
+
+/// Test seam, for tests/worktrees.rs only; debug builds only, so a release
+/// build has no such switch. When `THOTH_TEST_WORKTREE_KEPT_PRE_WTLEFT` is
+/// set, a `remove_failed` event leaves out the keys WTLEFT-1 added, as a
+/// thoth from before WTLEFT-1 wrote it, so a test can make such a record
+/// through the CLI. Whether the event is written is decided as without it.
+#[cfg(debug_assertions)]
+fn test_pre_wtleft(d: &mut serde_json::Value) {
+    if std::env::var_os("THOTH_TEST_WORKTREE_KEPT_PRE_WTLEFT").is_none() {
+        return;
+    }
+    if let Some(o) = d.as_object_mut() {
+        for k in ["git_dropped", "head", "branch"] {
+            o.remove(k);
+        }
+    }
+}
+
+/// Test seam, debug builds only, so a release build has no such switch and
+/// ignores the variable. With `THOTH_TEST_WORKTREE_REMOVE_PAUSE=P`, a sweep
+/// writes the file `P.reached` right before it removes a worktree (after its
+/// checks, with the worktree's lock held and the second look at the holds
+/// done), then waits (at most 30 s) until the file `P.go` exists.
+#[cfg(debug_assertions)]
+fn test_remove_pause() {
+    let Some(p) = std::env::var_os("THOTH_TEST_WORKTREE_REMOVE_PAUSE").filter(|v| !v.is_empty()) else {
+        return;
+    };
+    let with = |ext: &str| {
+        let mut s = p.clone();
+        s.push(ext);
+        std::path::PathBuf::from(s)
+    };
+    let _ = std::fs::write(with(".reached"), b"");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !with(".go").exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn test_remove_pause() {}
+
 /// The run id of a running `thoth verify` that holds the worktree `path`
 /// (its run's `worktree`), if any.
 fn verify_holding(paths: &Paths, repo_id: &str, conn: &Connection, path: &str) -> Result<Option<String>> {
@@ -524,17 +961,15 @@ pub(crate) fn sweep(
                 continue;
             }
             // SMALL-11 (5): a worktree a running verify holds is not touched;
-            // that verify sweeps its task when it ends.
+            // that verify sweeps its task when it ends. REVFIX-3: looked at
+            // again, under the worktree's lock, right before a removal.
             let held_by = verify_holding(paths, repo_id, conn, &path)?;
             let outcome = match held_by {
-                Some(run_id) => Outcome::Kept {
-                    reason: VERIFY_RUNNING,
-                    detail: format!("thoth verify of run {run_id} is running its checks in this worktree"),
-                },
-                None => check_and_remove(paths, repo_id, repo_root, &path),
+                Some(run_id) => held_by_verify(&run_id),
+                None => check_and_remove(paths, repo_id, repo_root, conn, &task.task_id, &path)?,
             };
-            match outcome {
-                Outcome::Gone => {}
+            let (reason, detail, failed) = match outcome {
+                Outcome::Gone => continue,
                 Outcome::Removed { head, branch } => {
                     state::append_event(
                         conn,
@@ -561,37 +996,52 @@ pub(crate) fn sweep(
                         branch,
                         task_status: task.status.clone(),
                     });
+                    continue;
                 }
-                Outcome::Kept { reason, detail } => {
-                    if !already_kept(conn, &task.task_id, &path, reason)? {
-                        state::append_event(
-                            conn,
-                            &NewEvent {
-                                task_id: Some(task.task_id.clone()),
-                                run_id: None,
-                                event_type: event_type::WORKTREE_KEPT.to_string(),
-                                detail: serde_json::json!({
-                                    "task_id": task.task_id,
-                                    "path": path,
-                                    "kind": kind,
-                                    "reason": reason,
-                                    "detail": detail,
-                                    "task_status": task.status,
-                                    "source": source,
-                                }),
-                            },
-                        )?;
-                    }
-                    out.kept.push(Kept {
-                        task_id: task.task_id.clone(),
-                        path,
-                        kind: kind.to_string(),
-                        reason: reason.to_string(),
-                        detail,
-                        task_status: task.status.clone(),
-                    });
+                Outcome::Kept { reason, detail } => (reason, detail, None),
+                Outcome::RemoveFailed { detail, failed } => (REMOVE_FAILED, detail, Some(failed)),
+            };
+            let write = match &failed {
+                Some(f) => !already_failed(conn, &task.task_id, &path, f.git_dropped)?,
+                None => !already_kept(conn, &task.task_id, &path, reason)?,
+            };
+            if write {
+                let mut d = serde_json::json!({
+                    "task_id": task.task_id,
+                    "path": path,
+                    "kind": kind,
+                    "reason": reason,
+                    "detail": detail,
+                    "task_status": task.status,
+                    "source": source,
+                });
+                // WTLEFT-1 AC5: every remove_failed records whether git had
+                // dropped the folder, and the head and branch it had.
+                if let Some(f) = &failed {
+                    d["git_dropped"] = serde_json::json!(f.git_dropped);
+                    d["head"] = serde_json::json!(f.head);
+                    d["branch"] = serde_json::json!(f.branch);
+                    #[cfg(debug_assertions)]
+                    test_pre_wtleft(&mut d);
                 }
+                state::append_event(
+                    conn,
+                    &NewEvent {
+                        task_id: Some(task.task_id.clone()),
+                        run_id: None,
+                        event_type: event_type::WORKTREE_KEPT.to_string(),
+                        detail: d,
+                    },
+                )?;
             }
+            out.kept.push(Kept {
+                task_id: task.task_id.clone(),
+                path,
+                kind: kind.to_string(),
+                reason: reason.to_string(),
+                detail,
+                task_status: task.status.clone(),
+            });
         }
     }
     // Lets git forget registrations whose directory is already gone, so a
@@ -721,9 +1171,11 @@ pub fn prune(paths: &Paths, cwd: &Path, json: bool) -> Result<i32> {
         s.kept_branches.len()
     );
     for r in &s.removed {
-        let branch = match &r.branch {
-            Some(b) => format!("on branch {b}"),
-            None => format!("detached at {}", r.head.get(..7).unwrap_or(&r.head)),
+        let branch = match (&r.branch, &r.head) {
+            (Some(b), _) => format!("on branch {b}"),
+            (None, Some(h)) => format!("detached at {}", h.get(..7).unwrap_or(h)),
+            // WTLEFT-1: a leftover deleted on a record that had no head.
+            (None, None) => "head unknown".to_string(),
         };
         human.push_str(&format!(
             "\n  removed  {}  {}  (task {}, {branch})",

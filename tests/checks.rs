@@ -721,3 +721,69 @@ fn approve_refuses_a_path_only_check_whose_program_now_resolves_inside_the_repo(
     assert!(v.get("refused").is_none(), "{v}");
     assert_eq!(row(&list_with(&f, &home_only), "inrepo")["status"], "approved");
 }
+
+/// REVFIX-3 (AC4): a program inside a git worktree whose path holds a
+/// newline (outside THOTH_HOME and the repository) is still found inside a
+/// worktree, so `--exe-pin path` is refused for it.
+#[cfg(unix)]
+#[test]
+fn exe_pin_path_is_refused_inside_a_git_worktree_whose_path_holds_a_newline() {
+    let f = initialised();
+    let outer = tempfile::tempdir().unwrap();
+    let wt = outer.path().join("wt\nx");
+    common::git(&f.repo_path(), &["worktree", "add", "--detach", wt.to_str().unwrap(), "HEAD"]);
+    let wt_bin = wt.join("bin");
+    put_program(&wt_bin, env!("CARGO_BIN_EXE_fake-claude"));
+    let out = f
+        .cmd()
+        .env("PATH", path_with(&[&wt_bin]))
+        .args(["checks", "add", "t", "--cmd", "pinme --version", "--exe-pin", "path"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("--exe-pin path is refused for"), "{err}");
+    assert!(err.contains("it is inside a worktree"), "{err}");
+    let listed = f.cmd().args(["checks", "list", "--json"]).output().unwrap();
+    assert_eq!(listed.status.code(), Some(0), "{}", String::from_utf8_lossy(&listed.stderr));
+    let l = json_of(listed.stdout);
+    assert_eq!(l["checks"], serde_json::json!([]), "the refused check was stored: {l}");
+}
+
+/// REVFIX-3 (AC4): a git without `worktree list -z` (2.31 to 2.35) refuses
+/// the option with exit 129; Thoth then reads the line listing as before.
+#[cfg(unix)]
+#[test]
+fn exe_pin_path_works_with_a_git_that_has_no_nul_worktree_listing() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = initialised();
+    let real = std::env::split_paths(&std::env::var_os("PATH").expect("PATH is set"))
+        .map(|d| d.join("git"))
+        .find(|p| p.is_file())
+        .expect("git must be on PATH");
+    let git_bin = f.home_path().join("old-git");
+    std::fs::create_dir_all(&git_bin).unwrap();
+    let script = git_bin.join("git");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = worktree ] && [ \"$2\" = list ]; then\n  for a in \"$@\"; do\n    if [ \"$a\" = -z ]; then\n      echo \"error: unknown switch \\`z'\" >&2\n      echo 'usage: git worktree list [<options>]' >&2\n      exit 129\n    fi\n  done\nfi\nexec '{}' \"$@\"\n",
+            real.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let bin = program_dir(&f, "bin");
+    // `.output()`, not `.assert()`: a failure must not print the whole PATH.
+    let out = f
+        .cmd()
+        .env("PATH", path_with(&[&git_bin, &bin]))
+        .args(["checks", "add", "t", "--cmd", "pinme --version", "--exe-pin", "path", "--json"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    let v = json_of(out.stdout);
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["exe_pin"], "path", "{v}");
+}

@@ -26,12 +26,6 @@ use anyhow::{bail, Context, Result};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 
-/// brief §15: the reviewer may read and run, never edit. `Bash` stays in
-/// because the reviewer needs it for `thoth evidence show` and, since there
-/// is no `Write`, to create `.agent/review.json` with a redirect (Open question
-/// 16). The guarantee that matters - it cannot change the code under review -
-/// comes from the detached worktree plus this list together.
-///
 /// A codex reviewer is recorded with the same list but does not get it: its
 /// tools are fixed by the read-only sandbox and the disabled features (scope
 /// §2.2, §2.4). An adapter may record its own list instead
@@ -549,6 +543,8 @@ fn launch(paths: &Paths, cwd: &Path, args: StartArgs<'_>, confirm: bool) -> Resu
         .ok_or_else(|| anyhow::anyhow!("task {task_id} disappeared"))?;
     let mode = if is_confirm { ReviewMode::Confirm } else { start_mode(args.edit, &task.spec) };
     let is_edit = mode == ReviewMode::Edit;
+    // DEMO-1 (AC3): before the task's status is read.
+    crate::adapter::demo::refuse_outside_demo_home(paths, args.profile)?;
     if task.status != TaskStatus::InReview.as_str() {
         bail!(
             "task {task_id} is '{}'; {command} needs in_review",
@@ -620,10 +616,7 @@ fn launch(paths: &Paths, cwd: &Path, args: StartArgs<'_>, confirm: bool) -> Resu
         Some(p) => p,
         None => bail!("no such profile: {}", args.profile),
     };
-    crate::commands::profile::require_supported_harness(
-        &format!("profile {}", profile.profile_id),
-        &profile.harness,
-    )?;
+    crate::adapter::demo::require_launchable(&paths.home, &profile.profile_id, &profile.harness)?;
     // Scope §2.4: a codex reviewer takes a codex model, like a codex
     // implementer.
     let adapter = crate::adapter::for_harness(&profile.harness);
@@ -746,7 +739,11 @@ fn launch(paths: &Paths, cwd: &Path, args: StartArgs<'_>, confirm: bool) -> Resu
         .iter()
         .find(|c| c.profile.profile_id == profile.profile_id)
         .is_some_and(|c| c.recovered && c.profile.status == "rate_limited");
-    let allowed_tools = adapter.reviewer_allowed_tools(REVIEWER_ALLOWED_TOOLS, research);
+    let allowed_tools = adapter.reviewer_allowed_tools(
+        REVIEWER_ALLOWED_TOOLS,
+        research,
+        &std::env::current_exe()?.display().to_string(),
+    );
     let run_spec = crate::adapter::effort::with_launch(&task.spec, &launch)?;
     // Same pre-flight as `dispatch`: do not burn a worktree on a profile that
     // is not logged in.
@@ -1051,13 +1048,14 @@ fn launch(paths: &Paths, cwd: &Path, args: StartArgs<'_>, confirm: bool) -> Resu
         ));
     }
 
-    let runner_pid = crate::commands::dispatch::spawn_runner(&root, &run_id)?;
+    let runner = crate::commands::dispatch::spawn_runner(&root, &run_id)?;
+    let runner_pid = runner.pid;
     // Same best-effort pid bookkeeping as `dispatch` (its I2 ruling): the
     // reviewer is already live, so a failed write here is a warning, not a
     // failed command.
-    if state::set_runner_pid(&conn, &run_id, runner_pid as i64).is_err() {
+    if runner.record(&conn, &run_id).is_err() {
         std::thread::sleep(std::time::Duration::from_millis(500));
-        if let Err(e) = state::set_runner_pid(&conn, &run_id, runner_pid as i64) {
+        if let Err(e) = runner.record(&conn, &run_id) {
             warnings.push(format!(
                 "reviewer started (pid {runner_pid}) but recording runner_pid failed: {e}; \
                  cancel escalation will need the pid manually"
@@ -1552,19 +1550,23 @@ pub fn ingest_review(
     }
 }
 
+/// The runner's ingest of `.agent/review.json` at `path`. `missing` (AGYOUT-1)
+/// is the reason to give, in place of the read error, when the file cannot
+/// be read: the harness's answer held no document to write there.
 pub fn ingest_review_path(
     conn: &Connection,
     run: &Run,
     task: &state::Task,
     target_run_id: &str,
     path: &Path,
+    missing: Option<String>,
 ) -> ReviewIngest {
     match std::fs::read_to_string(path) {
         Ok(text) => ingest_review(conn, run, task, target_run_id, &text),
         Err(e) => review_invalid(
             conn,
             run,
-            format!("could not read review.json at {}: {e}", path.display()),
+            missing.unwrap_or_else(|| format!("could not read review.json at {}: {e}", path.display())),
             serde_json::json!({"stage": "read"}),
         ),
     }

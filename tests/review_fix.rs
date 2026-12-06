@@ -823,6 +823,50 @@ fn agy_fix_confirmed_by_claude_passes() {
     assert!(shown["findings"]["criteria"][0]["note"].as_str().unwrap().contains(&s(&last_event(&st, "review_fix_applied")["fix_commit"])));
 }
 
+#[test]
+fn a_claude_confirm_launches_with_the_write_scope_lists_dont_ask_and_no_setting_sources() {
+    let st = setup();
+    add_checks(&st, &[("green", true)]);
+    let (run, w) = edit_review(&st, "agy-a", &small_fix(&st));
+    assert_eq!(w["pending_fix"], true, "{}", st.f.explain_task(&st.task));
+    assert_eq!(verify(&st, &run, &[]).0, 0);
+    let log = st.f.home_path().join("confirm-args.jsonl");
+    let prompt_file = st.f.home_path().join("confirm-prompt.txt");
+    let c = confirm_with(
+        &st,
+        "claude-a",
+        "fix_confirm_approve",
+        &[("FAKE_CLAUDE_ARGS_LOG", log.to_str().unwrap()), ("FAKE_PROMPT_COPY", prompt_file.to_str().unwrap())],
+    );
+    assert_eq!(wait_run(&st, &s(&c["run_id"]))["verdict"], "PASS", "{}", st.f.explain_task(&st.task));
+    let launches: Vec<Vec<String>> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap()["args"].as_array().unwrap().iter().map(s).collect::<Vec<String>>())
+        .filter(|a| a.iter().any(|x| x == "-p"))
+        .collect();
+    assert_eq!(launches.len(), 1, "{launches:?}");
+    let args = &launches[0];
+    let after = |flag: &str| args[args.iter().position(|a| a == flag).unwrap_or_else(|| panic!("no {flag} in {args:?}")) + 1].clone();
+    let thoth = env!("CARGO_BIN_EXE_thoth");
+    let allowed = format!("Read,Glob,Grep,Bash(\"{thoth}\" evidence show *),Write(./.agent/**),Edit(./.agent/**)");
+    assert_eq!(after("--allowedTools"), allowed);
+    assert_eq!(c["allowed_tools"], allowed.as_str());
+    assert_eq!(after("--tools"), "Read,Glob,Grep,Bash,Write,Edit");
+    assert_eq!(after("--permission-mode"), "dontAsk");
+    assert_eq!(args.iter().filter(|a| a.starts_with("--setting-sources")).collect::<Vec<_>>(), ["--setting-sources="]);
+    assert!(!args.contains(&"--settings".to_string()), "{args:?}");
+    let prompt = std::fs::read_to_string(&prompt_file).unwrap();
+    assert!(prompt.contains("Write the document to .agent/review.json with the Write tool."), "{prompt}");
+    assert!(prompt.contains("The only file you write is your report, .agent/review.json; change nothing else."), "{prompt}");
+    assert!(prompt.contains("Any write outside .agent/, by any tool including Bash, is refused."), "{prompt}");
+    assert!(prompt.contains("do not raise new findings, and change no file but your report."), "{prompt}");
+    let lower = prompt.to_lowercase();
+    for old in ["not modify any", "you write no file", "shell redirect", "no write tool"] {
+        assert!(!lower.contains(old), "{old:?} still in:\n{prompt}");
+    }
+}
+
 /// AC5 (i): each family's malformed confirm lands at `schema` (not a
 /// missing file); the fix stays pending and a second confirm succeeds.
 #[test]

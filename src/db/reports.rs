@@ -182,22 +182,18 @@ pub fn account_rate_limit_warnings(conn: &Connection, profile: &str) -> Result<V
 
 /// `usage`'s `live_runs`: how many runs of `profile` are queued or running,
 /// leaving out a `running` run whose runner is gone (SMALL-11 (4): stale
-/// heartbeat and a recorded runner pid that is no thoth process), which
-/// `thoth status` settles as `interrupted`.
+/// heartbeat and a recorded runner pid that no process holds, or - CANCEL-1 -
+/// that a process with another start than the recorded one now holds, or
+/// that is no thoth process when no start was recorded), which `thoth
+/// status` settles as `interrupted`. The connection may be read-only on a
+/// database without the start columns; such a run reads as having no start.
 pub fn live_run_count(conn: &Connection, profile: &str) -> Result<i64> {
-    let mut stmt = conn.prepare(
-        "SELECT status, heartbeat_at, runner_pid FROM runs WHERE account=?1 AND status IN ('queued','running')",
-    )?;
-    let rows = stmt
-        .query_map([profile], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<i64>>(2)?))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let rows = super::starts::queued_or_running_of(conn, profile)?;
     let now = crate::ids::now_rfc3339();
     Ok(rows
         .iter()
-        .filter(|(status, heartbeat, pid)| {
-            !crate::runner::runner_is_gone(status, heartbeat.as_deref(), *pid, &now)
+        .filter(|(status, heartbeat, pid, start)| {
+            !crate::runner::runner_is_gone(status, heartbeat.as_deref(), *pid, start.as_deref(), &now)
         })
         .count() as i64)
 }

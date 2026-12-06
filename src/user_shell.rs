@@ -50,26 +50,117 @@ impl UserShell {
     /// A variable set for good: `setx` on Windows whatever the shell (as
     /// `Paths::from_env`'s refusal says), `export` elsewhere.
     pub fn persist_env(self, var: &str, value: &str) -> String {
-        persist_env_on(cfg!(windows), var, value)
+        persist_env_on(cfg!(windows), self, var, value)
     }
 
     pub fn prepend_path(self, dir: &str) -> String {
         prepend_path_on(cfg!(windows), self, dir)
     }
 
+    /// SMALL-19: a path holding `$`, a backtick or `"` is single-quoted for
+    /// PowerShell, bash and sh (`quoted_for`; REVFIX-2: for PowerShell also
+    /// one holding a typographic double quote); cmd's line is as before.
     pub fn remove_file(self, path: &str) -> String {
         match self {
-            UserShell::PowerShell => format!("Remove-Item \"{path}\""),
+            UserShell::PowerShell => format!("Remove-Item {}", quoted_for(self, path)),
             UserShell::Cmd => format!("del \"{path}\""),
-            UserShell::Bash | UserShell::Sh => format!("rm \"{path}\""),
+            UserShell::Bash | UserShell::Sh => format!("rm {}", quoted_for(self, path)),
         }
     }
 }
 
-/// `persist_env` for either platform, so both are testable on one.
-pub fn persist_env_on(windows: bool, var: &str, value: &str) -> String {
-    if windows {
+/// SMALL-19: whether `value` holds a character that a double-quoted string
+/// of PowerShell, bash or sh would expand (`$`, a backtick) or end on (`"`).
+pub fn needs_single_quotes(value: &str) -> bool {
+    value.contains(['$', '`', '"'])
+}
+
+/// REVFIX-2: `needs_single_quotes` for PowerShell, which also ends a
+/// double-quoted string on a typographic double quote (`“`, `”`, `„`).
+pub fn needs_powershell_single_quotes(value: &str) -> bool {
+    needs_single_quotes(value) || value.contains(['\u{201C}', '\u{201D}', '\u{201E}'])
+}
+
+/// `value` in single quotes for bash and sh: each `'` inside is written
+/// `'\''` (close, an escaped quote, reopen).
+pub fn posix_single_quoted(value: &str) -> String {
+    format!("'{}'", value.replace('\'', r"'\''"))
+}
+
+/// `value` in single quotes for PowerShell: each `'` inside is doubled. So
+/// are the typographic single quotes (U+2018 to U+201B), which PowerShell
+/// also takes as the quote character.
+pub fn powershell_single_quoted(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    for ch in value.chars() {
+        if matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            out.push(ch);
+        }
+        out.push(ch);
+    }
+    out.push('\'');
+    out
+}
+
+/// SMALL-21: one word of a bash or sh command, taken literally. Bare when
+/// every character is a letter or digit (of any script) or one of
+/// `/ . _ - + , : = @ %`; else in double quotes when it holds white space and
+/// none of `$`, a backtick, `"`, a backslash or `!`; else in single quotes,
+/// each `'` written `'\''`.
+pub fn posix_word(value: &str) -> String {
+    let bare = |c: char| c.is_alphanumeric() || "/._-+,:=@%".contains(c);
+    if !value.is_empty() && value.chars().all(bare) {
+        value.to_string()
+    } else if value.chars().any(char::is_whitespace) && !value.contains(['$', '`', '"', '\\', '!']) {
+        format!("\"{value}\"")
+    } else {
+        posix_single_quoted(value)
+    }
+}
+
+/// SMALL-21: one word of a PowerShell command, taken literally. Bare when
+/// every character is a letter or digit or one of `/ \ . _ - : + =`; else
+/// in double quotes when it holds white space and none of `$`, a backtick,
+/// `"` (nor a typographic double quote, which PowerShell also ends a
+/// double-quoted string on); else in single quotes (`powershell_single_quoted`).
+pub fn powershell_word(value: &str) -> String {
+    let bare = |c: char| c.is_alphanumeric() || "/\\._-:+=".contains(c);
+    if !value.is_empty() && value.chars().all(bare) {
+        value.to_string()
+    } else if value.chars().any(char::is_whitespace)
+        && !value.contains(['$', '`', '"', '\u{201C}', '\u{201D}', '\u{201E}'])
+    {
+        format!("\"{value}\"")
+    } else {
+        powershell_single_quoted(value)
+    }
+}
+
+/// One value of a fix line as `shell` reads it literally: single-quoted when
+/// it holds `$`, a backtick or `"` (bash and sh with `'\''`, PowerShell with
+/// `''`; REVFIX-2: under PowerShell also `“`, `”` or `„`), else in double
+/// quotes as before. cmd always gets double quotes.
+pub fn quoted_for(shell: UserShell, value: &str) -> String {
+    match shell {
+        UserShell::PowerShell if needs_powershell_single_quotes(value) => powershell_single_quoted(value),
+        UserShell::Bash | UserShell::Sh if needs_single_quotes(value) => posix_single_quoted(value),
+        _ => format!("\"{value}\""),
+    }
+}
+
+/// `persist_env` for either platform, so both are testable on one. REVFIX-2:
+/// on Windows under PowerShell the `setx` value follows `quoted_for`'s
+/// PowerShell rule; under cmd and Git Bash the line is as before.
+pub fn persist_env_on(windows: bool, shell: UserShell, var: &str, value: &str) -> String {
+    if windows && shell == UserShell::PowerShell {
+        format!("setx {var} {}", quoted_for(shell, value))
+    } else if windows {
         format!("setx {var} \"{value}\"")
+    } else if needs_single_quotes(value) {
+        // SMALL-19: an `export` line whatever the shell, so the bash and sh
+        // quoting.
+        format!("export {var}={}", posix_single_quoted(value))
     } else {
         format!("export {var}=\"{value}\"")
     }
@@ -80,11 +171,20 @@ pub fn persist_env_on(windows: bool, var: &str, value: &str) -> String {
 /// anything else (`DIR`, other shells, elsewhere) is left as is.
 pub fn prepend_path_on(windows: bool, shell: UserShell, dir: &str) -> String {
     match shell {
+        UserShell::PowerShell if needs_powershell_single_quotes(dir) => {
+            // SMALL-19: the folder taken literally, the old value appended.
+            format!("$env:Path = {} + $env:Path", powershell_single_quoted(&format!("{dir};")))
+        }
         UserShell::PowerShell => format!("$env:Path = \"{dir};$env:Path\""),
         UserShell::Cmd => format!("set PATH={dir};%PATH%"),
         UserShell::Bash | UserShell::Sh => {
             let dir = if windows { msys_path(dir) } else { dir.to_string() };
-            format!("export PATH=\"{dir}:$PATH\"")
+            if needs_single_quotes(&dir) {
+                // SMALL-19: the folder taken literally, `$PATH` still expanded.
+                format!("export PATH={}:\"$PATH\"", posix_single_quoted(&dir))
+            } else {
+                format!("export PATH=\"{dir}:$PATH\"")
+            }
         }
     }
 }
@@ -203,10 +303,10 @@ mod tests {
     #[test]
     fn user_shell_format_functions_verbatim() {
         use UserShell::*;
-        assert_eq!(persist_env_on(true, "V", "x"), r#"setx V "x""#);
-        assert_eq!(persist_env_on(false, "V", "x"), r#"export V="x""#);
         for s in [PowerShell, Cmd, Bash, Sh] {
-            assert_eq!(s.persist_env("V", "x"), persist_env_on(cfg!(windows), "V", "x"));
+            assert_eq!(persist_env_on(true, s, "V", "x"), r#"setx V "x""#);
+            assert_eq!(persist_env_on(false, s, "V", "x"), r#"export V="x""#);
+            assert_eq!(s.persist_env("V", "x"), persist_env_on(cfg!(windows), s, "V", "x"));
         }
 
         assert_eq!(PowerShell.prepend_path("DIR"), r#"$env:Path = "DIR;$env:Path""#);
@@ -223,6 +323,24 @@ mod tests {
         assert_eq!(Cmd.remove_file("p"), r#"del "p""#);
         assert_eq!(Bash.remove_file("p"), r#"rm "p""#);
         assert_eq!(Sh.remove_file("p"), r#"rm "p""#);
+    }
+
+    /// REVFIX-2 (AC4 c): the Windows THOTH_HOME line single-quotes, under
+    /// PowerShell only, a value holding a character that ends or expands a
+    /// double-quoted PowerShell string; cmd and Git Bash keep `setx` as it was.
+    #[test]
+    fn user_shell_windows_thoth_home_line_follows_the_shell() {
+        use UserShell::*;
+        for (value, powershell) in [
+            (r"C:\a$b", r"setx THOTH_HOME 'C:\a$b'"),
+            ("C:\\a\u{201C}b", "setx THOTH_HOME 'C:\\a\u{201C}b'"),
+            (r"C:\ab", r#"setx THOTH_HOME "C:\ab""#),
+        ] {
+            assert_eq!(persist_env_on(true, PowerShell, "THOTH_HOME", value), powershell, "{value}");
+            for s in [Cmd, Bash, Sh] {
+                assert_eq!(persist_env_on(true, s, "THOTH_HOME", value), format!("setx THOTH_HOME \"{value}\""), "{value} {s:?}");
+            }
+        }
     }
 
     #[test]

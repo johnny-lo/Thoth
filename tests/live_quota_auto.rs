@@ -282,11 +282,9 @@ fn ac10_g_a_failed_query_does_not_block() {
     assert_eq!(results[0]["profile_id"], "codex-a", "{v}");
     assert_eq!(results[0]["status"], "failed", "{v}");
     assert!(results[0]["error"].as_str().unwrap().contains("authentication required"), "{v}");
-    let warned = stderr
-        .lines()
-        .filter(|l| l.contains("warning: live quota refresh for codex-a failed:") && l.contains("ranking with the previous reading"))
-        .count();
-    assert_eq!(warned, 1, "{stderr}");
+    // IMP-C6: with --json the failure is only in the document, not on stderr.
+    assert!(!stderr.lines().any(|l| l.starts_with("warning:")), "{stderr}");
+    assert_eq!(stderr_lines_with(&stderr, "live quota refresh for"), 0, "{stderr}");
     assert_eq!(live_quota_rows(&f), 1);
     let codex = entry(&v["candidates"], "codex-a");
     assert_eq!(codex["quota_state"], "ok", "{v}");
@@ -304,12 +302,9 @@ fn ac10_h_a_timeout_does_not_block() {
     let codex = entry(&refresh_of(&v)["results"], "codex-a");
     assert_eq!(codex["status"], "failed", "{v}");
     assert!(codex["error"].as_str().unwrap().contains("timed out"), "{v}");
-    assert!(
-        stderr.lines().any(|l| l
-            == "warning: live quota refresh for codex-a failed: timed out; ranking without a quota reading"),
-        "{stderr}"
-    );
-    assert_eq!(stderr_lines_with(&stderr, "previous reading"), 0, "{stderr}");
+    // IMP-C6: with --json the failure is only in the document, not on stderr.
+    assert!(!stderr.lines().any(|l| l.starts_with("warning:")), "{stderr}");
+    assert_eq!(stderr_lines_with(&stderr, "live quota refresh for"), 0, "{stderr}");
     assert_eq!(live_quota_rows(&f), 0);
     assert!(has_reason(entry(&v["candidates"], "codex-a"), "no quota reading yet"), "{v}");
 }

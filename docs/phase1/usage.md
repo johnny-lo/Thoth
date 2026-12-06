@@ -135,7 +135,7 @@ normalisation as `profile add`). `--json` prints `profile_id` and the new
 `config_dir`. An unknown `ID` or a missing `DIR` exits non-zero and changes nothing.
 
 **`--harness` is `claude-code`, `codex` or `antigravity`.** `profile add` with any other
-value exits non-zero ("only claude-code, codex and antigravity are supported") and writes
+value exits non-zero ("--harness uses harness 'X', but only claude-code, codex, antigravity are supported") and writes
 no profile. `dispatch` applies the same check to the stored profile: if an
 older `global.db` already holds a profile with another harness, it exits
 non-zero naming that harness, before creating a run or changing the task's
@@ -313,7 +313,8 @@ Event types you will see in Phase 1: `task_created`, `status_change`,
 `harness_init`, `rate_limit_warning`, `api_retry`, `result_ingested`,
 `result_invalid`, `quota_exceeded`, `run_interrupted`, `cancel_requested`.
 
-`status_change` details carry `entity` (`task` or `run`), `id`, `from` and `to`.
+`status_change` details carry `entity` (`task` or `run`), `id` and `to`; a
+task's also carries `from`.
 
 ## Blocking instead of polling
 
@@ -321,7 +322,8 @@ Event types you will see in Phase 1: `task_created`, `status_change`,
 `in_review`, `unverified`, `failed`, `cancelled` or `interrupted`.
 
 Exit codes: `0` a terminal status was reached (the status is in the output),
-`3` the timeout expired (the task is still running), `1` something else failed.
+`3` the timeout expired (the task is still running), `2` the arguments were
+refused (for example a duration past 7 days), `1` something else failed.
 Durations accept `45`, `5s`, `30m`, `2h`; a bare number means seconds. The
 maximum accepted duration is 7 days (`168h` / `604800s`); anything past that is
 almost certainly a typo and is refused.
@@ -338,7 +340,8 @@ When the wait ends, `--json` also names the task's last implementer run
 even if an earlier run did, and all six are null on a timeout. The human
 output prints `brief: ...` under the status line, continuation lines indented
 two spaces, and when the brief was cut,
-`(cut at 1000 chars; full text: thoth task result <task>)`.
+`(cut at 1000 chars; full text: thoth task result <task> --run <run>)`, `<run>`
+being the `run_id` of its `--json` (SMALL-21: that form shows the whole brief).
 
 ## Reading the outcome
 
@@ -357,7 +360,10 @@ same room; no ellipsis is added, trailing whitespace after a cut is trimmed,
 newlines inside stay), masked before it is cut, and `brief_truncated` says
 whether it was cut. `thoth wait`, `thoth wait --run`, `thoth task result` and
 the run's settling `status_change` note show it; the whole summary and claims
-are in `thoth task result <task> [--run <run>]`. A delivery ingested before
+are in `thoth task result <task> [--run <run>]`. (SMALL-21) The whole brief is
+in `thoth task result <task> --run <run>`, the command every cut line names:
+with `--run` the brief is never cut (`brief_truncated` false); without it, it
+is cut like the others. A delivery ingested before
 BRIEF-1 has its brief taken from its stored result.json the same way.
 
 `thoth status <task> --json` gives each run a `next_step`: the command to run
@@ -377,8 +383,8 @@ could not be read).
 `thoth status <task>` lists the task's runs with `heartbeat_stale`. A
 `running` run whose heartbeat is more than 15 seconds old has probably lost its
 runner; `thoth cancel` will then kill the worker tree directly.
-`thoth status` with no argument lists every task that is not `pass` or
-`cancelled` — `failed` and, as of Phase 2, `reject` are both included even
+`thoth status` with no argument lists every task that is not `pass`,
+`cancelled` or `accepted` — `failed` and, as of Phase 2, `reject` are both included even
 though nothing is waiting on either any more, because both are still
 actionable (re-dispatchable; a `reject` dispatch is Phase 2's rework loop, see
 `docs/phase2/usage.md`).
@@ -390,7 +396,7 @@ repository still refuses there.
 
 `dispatch` accepts a task in `queued`, `interrupted`, `in_review`, `unverified`,
 `failed` or `reject`, and moves it to `running` before it returns. It refuses
-`draft`, `running`, `pass` and `cancelled`. A dispatch out of `reject` is a
+`draft`, `running`, `pass`, `cancelled` and `accepted`. A dispatch out of `reject` is a
 rework: it increments `attempt` — see `docs/phase2/usage.md`.
 
 ## Cancelling
@@ -404,22 +410,71 @@ a second. If the run is still not finished after 10 seconds and its heartbeat is
 stale (or it never started), `cancel` kills the worker tree and the runner
 directly and settles the row itself.
 
-Before killing a bare pid, `cancel` confirms it is still the process thoth
-actually started, by comparing the executable name the OS reports (`tasklist`
-on Windows, `/proc/<pid>/comm` on Linux) against the harness/thoth binary it
-expects (case- and extension-insensitive, e.g. `claude` and `claude.exe` are the
-same binary). Both OSes recycle process ids, so a stale pid could otherwise
-belong to something unrelated by the time `cancel` runs. Three outcomes for each pid it checks: the pid is simply gone (benign and
-often expected — see the Job Objects note below), the pid now belongs to a
-different image (never killed, and treated as a kill failure — see the
-`THOTH_CLAUDE_BIN` warning right below), or it matches and is killed. If
-every pid the escalation looked at ends up dead or already gone, the run
-settles `cancelled`; if a pid could not be confirmed dead, the run settles
-`failed` instead, with the kill error in `runs.error_text` — something may still
-be writing in that worktree, so it is not honest to call it a clean
-cancellation.
+Before killing a recorded pid, `cancel` confirms it is still the process thoth
+actually started. Both OSes recycle process ids, so a stale pid could otherwise
+belong to something unrelated by the time `cancel` runs — another claude
+session of yours, another run's worker or runner. It checks the worker pid,
+then the runner pid.
 
-**The expected worker image is the one the runner saw.** The runner records
+**First by the process's start.** Whoever starts a process thoth records also
+records its start as the OS reports it, right after starting it and in the same
+write as its pid: `dispatch`, `resume`, `review start` and `spec review start`
+(and so everything that launches through them) for the runner; the runner for
+its worker, when it claims the run and at every relaunch inside the same run (a
+transient retry, agy's relaunch without an effort). On Windows the start is the
+creation time `GetProcessTimes` reports, read from the handle of the process
+just created, before that handle is let go (`PID@windows:TICKS`); on Linux it
+is the boot id and the start time in clock ticks after boot, field 22 of
+`/proc/<pid>/stat` (`PID@linux:BOOT:TICKS`), read for the worker while the
+runner still holds it, and for the runner right after its pid is known, kept
+only when that pid is still inside the runner's new systemd unit. The start
+stays the same for the whole life of one process and differs for every other
+process that ever holds the pid, after a reboot too. A start that cannot be
+read is never guessed: the pid is recorded without one. Three outcomes for each
+pid recorded with a start:
+
+- no process holds the pid: a `pid gone` note (benign and often expected — see
+  the Job Objects note below);
+- the process holding the pid has another start: it is not the run's process,
+  so it is not killed, not even partly (no job, worker group, unit, descendant
+  or process-group kill). The pid goes into `reused_pids` and the note reads
+  `worker pid PID: pid gone (the pid now belongs to another process; not
+  killed)` (or `runner pid ...`). This is benign like a gone pid: the run still
+  settles `cancelled`;
+- the same start: it is the run's own process and is killed with its tree,
+  whatever image it shows now (a worker that exec'd into another program, a
+  `cancel` run from a shell whose `THOTH_CLAUDE_BIN` differs).
+
+On Windows the process is held open from the moment its start is compared until
+its kill is confirmed, so its pid cannot pass to another process in between; on
+Linux the start is compared right before the kill. When cancel escalates
+(`escalated` true), `cancel --json` reports
+`reused_pids` (`[]` when none) and `notes` beside `killed_pids` and
+`kill_errors`, and the human line ends with `; left alone, the pid now belongs
+to another process: [PID, ...]` when there is one. When the runner stops the
+run itself, the document has only `ok`, `run_id`, `status` and `escalated`
+(and a `note` while the runner is still heartbeating).
+
+**Otherwise by its image name, as before.** A pid recorded without a start (a
+run started by a thoth from before this change; a start that names another pid,
+which is what is left when such a thoth writes a new pid beside this version's
+start; one that cannot be parsed; one that could not be read when the process
+began), and a pid whose holder's start cannot be read now (access denied, say),
+is checked by comparing the executable name the OS reports (`tasklist` on
+Windows, `/proc/<pid>/comm` on Linux) against the harness/thoth binary it
+expects (case- and extension-insensitive, e.g. `claude` and `claude.exe` are the
+same binary). Three outcomes for each such pid: the pid is simply gone (benign),
+the pid now belongs to a different image (never killed, and treated as a kill
+failure — see the `THOTH_CLAUDE_BIN` warning right below), or it matches and is
+killed. So a run started before the upgrade and cancelled after it behaves as
+it did. If every pid the escalation looked at ends up dead, already gone or
+belonging to another process, the run settles `cancelled`; if a pid could not
+be confirmed dead, the run settles `failed` instead, with the kill error in
+`runs.error_text` — something may still be writing in that worktree, so it is
+not honest to call it a clean cancellation.
+
+**The expected worker image is the one the runner saw** (for a pid recorded
+without a start). The runner records
 the image name the OS reports for the worker pid as `worker_image`, and
 `cancel` compares against that when it is there. For a Claude run it is read
 right after the worker starts and sits on `run_started`. It matters for codex:
@@ -455,8 +510,12 @@ still in that job — the worker and anything it spawned — the moment the
 runner's handle to the job closes. This is by design: a dead runner can never
 leave a worker burning quota unsupervised. In practice this means the worker
 pid is very often already gone by the time `cancel`'s escalation runs against a
-dead runner; that shows up as a "pid gone" note, not a failure. The run still
-shows `running` with a stale heartbeat until `cancel` settles it.
+dead runner; that shows up as a "pid gone" note, not a failure. If Windows has
+meanwhile handed that pid to another process, the recorded start tells them
+apart: the other process is left alone and the note says the pid now belongs to
+another process; nothing is killed through `taskkill /PID PID /T /F` or the job
+named after the pid. The run still shows `running` with a stale heartbeat until
+`cancel` (or `thoth status`) settles it.
 
 **On Linux, the same guarantee comes from systemd and cgroups.** Each runner is
 the main process of its own transient `systemd --user` service
@@ -467,7 +526,10 @@ own cgroup inside that service (`.../thoth-<ULID>.service/worker-<pid>`), which
 it joins before it starts, so everything it spawns is in it too — including a
 grandchild that `setsid`s or double-forks away from its parent, which a
 process-group kill would miss. `cancel` and the runner kill a worker through
-that cgroup (`cgroup.kill`). To look at live runs: `systemctl --user status
+that cgroup (`cgroup.kill`). Here too a dead runner usually leaves a worker pid
+that is gone by the time `cancel` looks ("pid gone"); a pid that another process
+holds by then, with another start, is left alone with its worker group, unit
+and process group, and noted as belonging to another process. To look at live runs: `systemctl --user status
 thoth.slice`; a runner's own stderr (a panic, say) is in `journalctl --user
 -u thoth-<ULID>.service`. `thoth run-worker` started by hand re-runs
 itself inside such a service, in the foreground.
@@ -635,7 +697,7 @@ whole `summary` and `result_json`, plus `brief`, `brief_source` (`worker` or
 | `... is not inside a git repository` | cwd is not under a git working tree; `thoth status` without a TASK lists every registered repository's tasks there instead |
 | `id prefix must be at least 6 characters` | shorten-prefix guard; pass more characters |
 | `ambiguous id prefix, matches: ...` | two ids share that prefix |
-| `task <id> is '...'; dispatch needs queued, interrupted, in_review, unverified, failed or reject` | something is already running for this task, or it has reached a decided state (`pass`, `cancelled`, `draft`) |
+| `task <id> is '...'; dispatch needs queued, interrupted, in_review, unverified, failed or reject` | something is already running for this task, or it has reached a decided state (`pass`, `cancelled`, `accepted`, `draft`) |
 | `profile <id> failed its auth check` | `claude auth status --json` said `loggedIn:false` for that config dir |
 | `git worktree add failed ... already used by worktree at ...` | a stale worktree holds the branch; the `worktree_error` event has git's exact message |
 | `cancel could not kill every process: pid N: ...` | the process was still listed after the kill attempt. The run is settled as `failed` rather than `cancelled`, deliberately — something may still be writing in the worktree. Find the pid with `tasklist /FI "PID eq N"` (Linux: `ps -p N -o pid,comm`, and `cat /proc/N/cgroup` for its group) and deal with it before reusing that worktree |
@@ -698,16 +760,16 @@ in Traditional Chinese. There is no `--json`.
 What it checks, in order:
 
 - **Thoth state directory** (`state_dir`): where `THOTH_HOME` (or `~/.thoth`) points, and whether it exists. A missing directory is only a warning; the first command that needs it creates it. If only the old `~/.agentctl` exists, or only `AGENTCTL_HOME` is set, doctor reports it as a failure and prints the `setx` / `export` line, instead of refusing to run as every other command does; the other ways to settle it are under "Coming from agentctl" above.
-- **The three CLIs** (`cli_claude`, `cli_codex`, `cli_agy`): each one's `--version`, through the same Windows npm-shim resolution as `profile check`. A CLI that does not run fails when a registered profile uses it, and only warns otherwise. The fix is the install command (or the agy install page); doctor never installs anything.
+- **The three CLIs** (`cli_claude`, `cli_codex`, `cli_agy`): each one's `--version`, through the same Windows npm-shim resolution as `profile check`. A CLI that does not run fails when a registered profile uses it, and only warns otherwise. (SMALL-19) When the profile list cannot be read (the `profiles` item is `unknown`), a CLI that does not run fails as well, since a profile may use it; `thoth setup` follows the same rule. The fix is the install command (or the agy install page); doctor never installs anything.
 - **Profiles** (`profiles`, then one `profile:<id>` per profile): that `global.db` has at least one profile, and that each profile is logged in. A logged-out profile gets `thoth profile login <id>`; with no profile at all, the fix is `thoth profile login --harness claude-code|codex|antigravity`. Each profile's heading shows its stored tier (`Profile claude-a (Max)`, in Traditional Chinese `帳號 claude-a（Max）`); the detail is still what this check just saw. New (PANEL-3): the heading also names the login, the part of the login email before `@`: `Profile claude-a (alice, Max)`, `帳號 claude-a（alice，Max）`, from this check's email, else the stored one; without a name it is as before. `--json` does not change.
 - **This repository** (`repo`): that the current directory is in a git repository and that `thoth init` has been run for it.
 - **Checks** (`checks`): the approved checks of this repository. A check whose program is not on `PATH` right now fails, even when `thoth checks list` shows it as `approved` (an approval made while the program was missing still matches): `verify` could not run it. The fix names the program and shows how to put its folder on `PATH`; when the missing program is in `~/.cargo/bin` or `~/.local/bin`, the fix names that folder instead of a placeholder. A check whose pin changed since approval (`thoth checks list` calls it `stale`) is a warning, listed with what changed; approve it again in a terminal with `thoth checks approve` after looking at the change. Pending checks and an empty catalogue are warnings too. A check added with `--exe-pin path` is listed as `program pinned by path only`; that is information, not a warning.
 - **Config file** (`config`): that `config.json`, when present, is a JSON object with only the known keys. A broken file is a warning: every setting stored in it is ignored (environment variables and defaults still apply). An unknown key is a warning and blocks nothing. `secrets.json` (the two API keys) is checked the same way, and on Linux it must be readable by you only.
-- **Claude Code plugin** (`plugin`): that `claude plugin list --json` shows an enabled `thoth@...` plugin of the same version as this thoth (a marketplace install's `-<hash>` suffix is fine). When claude itself cannot run, this item is `unknown`. Inside Thoth's own repository (the root has `.claude-plugin/marketplace.json`) the install command points at that local folder; anywhere else it is `claude plugin marketplace add johnny-lo/Thoth`. When the local folder's path contains whitespace, the printed command has the path in double quotes.
+- **Claude Code plugin** (`plugin`): that `claude plugin list --json` shows an enabled `thoth@...` plugin of the same version as this thoth (a marketplace install's `-<hash>` suffix is fine). When claude itself cannot run, this item is `unknown`. Inside Thoth's own repository (the root's `.claude-plugin/marketplace.json` is named `thoth` and `plugins/thoth/.claude-plugin/plugin.json` exists) the install command points at that local folder; anywhere else it is `claude plugin marketplace add johnny-lo/Thoth`. (REVFIX-2) The local folder's path is quoted by the rule for word lines below (in double quotes when it holds white space and nothing a shell would act on).
 
 Exit code: `0` when nothing fails (warnings are fine), `1` when at least one item fails. `--json` prints the machine form described in `docs/adapter-usage.md`.
 
-Every command in a fix is written for your shell. Doctor detects it from the environment: on Windows Git Bash (`MSYSTEM` or `SHLVL`, which is also what Claude Code's `!` runs), then PowerShell (a per-user module folder in `PSModulePath`), then cmd (`PROMPT`), else PowerShell; on Linux, `bash` when `$SHELL` is bash, else `sh`. `--shell powershell|cmd|bash|sh` overrides it. Known limit: a cmd window opened from PowerShell looks like PowerShell to doctor; use `--shell cmd` there.
+Every command in a fix is written for your shell. Doctor detects it from the environment: on Windows Git Bash (`MSYSTEM` or `SHLVL`, which is also what Claude Code's `!` runs), then PowerShell (a per-user module folder in `PSModulePath`), then cmd (`PROMPT`), else PowerShell; on Linux, `bash` when `$SHELL` is bash, else `sh`. `--shell powershell|cmd|bash|sh` overrides it. Known limit: a cmd window opened from PowerShell looks like PowerShell to doctor; use `--shell cmd` there. (REVFIX-2) Every path or value in a fix is quoted by one rule, so the shell takes it literally instead of expanding it or cutting it short. The lines that always quote their value (the `rm` / `Remove-Item` line for a broken `config.json` or `secrets.json`, the `export THOTH_HOME=` line outside Windows (a POSIX line whatever the shell) and the `setx THOTH_HOME` line on Windows under PowerShell (REVFIX-3), and the `export PATH=` / `$env:Path` line of a missing check program, in doctor and in setup's checks step) write it in single quotes when it holds `$`, a backtick or `"`, and under PowerShell also when it holds a typographic double quote (`“`, `”` or `„`, on which PowerShell also ends a double-quoted string); for bash and sh a `'` inside it is written `'\''`, for PowerShell `''`, and each typographic single quote is doubled as well. The PATH line then reads `export PATH='DIR':"$PATH"` / `$env:Path = 'DIR;' + $env:Path`. Any other value is in double quotes. The word lines follow SMALL-21's rule: the `chmod 600` path (doctor's fix and `config list`'s warning; a POSIX line whatever the shell) and, under bash and sh, the source of `claude plugin marketplace add` are bare when every character is a letter or digit of any script or one of `/ . _ - + , : = @ %`, else in double quotes when they hold white space and none of `$`, a backtick, `"`, a backslash or `!`, else in single quotes with each `'` written `'\''`, so a `'`, `;`, `&`, `|`, `<`, `>`, `*` or `?` in the path does not break the line. Under PowerShell the plugin source is bare when every character is a letter or digit or one of `/ \ . _ - : + =`, in double quotes when it holds white space and none of `$`, a backtick, `"`, `“`, `”` or `„`, else in single quotes with `'` and the typographic single quotes doubled. cmd's lines, and the `setx` line under cmd and Git Bash (its value in double quotes), are written as before.
 
 `THOTH_LANG=zh-TW` prints the human output in Traditional Chinese; anything else (or unset) is English. It does not change `--json`.
 
@@ -732,8 +794,9 @@ rather than going hunting for a bug in the worker.
 
 **A worktree directory you deleted by hand.** `thoth` removes a task's clean
 worker worktree itself once the task is `pass` (a reviewer's PASS, or
-`review record`) or `cancelled` (`cancel`, `task close`); the review worktree
-goes at the next `task create`, `task close` or `thoth worktrees prune`.
+`review record`), `cancelled` (`cancel`, `task close`) or `accepted` (`task
+accept`); the review worktree goes at the next `task create`, `task close`,
+`task accept` or `thoth worktrees prune`.
 Worktrees of tasks in any other status are never touched (see "Worktree
 cleanup" in `docs/phase2/usage.md`). If you delete one manually, run
 `git worktree prune` in the repo before dispatching or resuming into the same
@@ -747,17 +810,25 @@ seconds old — its runner has probably died or lost the ability to write to the
 database. `thoth cancel <run>` escalates past the (now unreachable) runner
 and settles the row directly.
 
-(SMALL-11, behaviour change of `status`.) When the runner's recorded pid is
-also no running thoth process (no process has that pid, or it now runs another
-program), `thoth status` (with or without a task, and the MCP `thoth_status`)
-settles the run itself before it prints: `interrupted`, `interrupted_reason`
-`crash`, an `error_text` naming the runner pid, and a `status_change` event with
-`detail.settled_by` `status`. An implementer run's task becomes `interrupted`;
-a reviewer or spec reviewer run leaves its task as it is, so the review can be
-started again. A run whose runner is alive, or that has no recorded
-`runner_pid`, is never settled this way; `cancel` stays the way to stop it.
-`profile usage`'s `live_runs`, `recommend`'s live-run count and the live quota
-refresh no longer count such a run, even before `status` has settled it.
+(SMALL-11, behaviour change of `status`.) When the runner's recorded pid also
+no longer names its runner, `thoth status` (with or without a task, and the MCP
+`thoth_status`) settles the run itself before it prints: `interrupted`,
+`interrupted_reason` `crash`, an `error_text` naming the runner pid, and a
+`status_change` event with `detail.settled_by` `status`. For a runner pid
+recorded with its start (see "Cancelling" above) that means no process has the
+pid, or the process holding it now has another start (another process took the
+pid; the `error_text` then ends `pid PID now belongs to another process` and
+the event's `detail.runner_pid_reused` is true), whatever its image name; a
+process with the same start is the runner, however old its heartbeat. For a pid
+recorded without a start (a run an older thoth started), and one whose holder's
+start cannot be read, it means today's rule: no process has the pid, or it now
+runs a program that is not thoth (a process that cannot be asked about at all
+counts as alive). An implementer run's task becomes `interrupted`; a reviewer or
+spec reviewer run leaves its task as it is, so the review can be started again.
+A run whose runner is alive, or that has no recorded `runner_pid`, is never
+settled this way; `cancel` stays the way to stop it. `profile usage`'s
+`live_runs`, `recommend`'s live-run count and the live quota refresh no longer
+count such a run, even before `status` has settled it. `status` kills nothing.
 
 **`runner-error.log`.** A detached runner has no stderr a human will ever see,
 so anything it cannot otherwise report (a DB write that failed, a kill that did
@@ -770,7 +841,10 @@ interruptions" above) but likely to be interrupted immediately if the window
 has not actually reset yet — that is expected, not a bug in the warning.
 
 **`cancel` reports `failed` with "not killing" in `error_text` even though the
-worker looks dead to you.** Check whether the shell running `cancel` has the
+worker looks dead to you.** This can only happen for a run whose pids were
+recorded without a start (a run started by a thoth from before CANCEL-1, or one
+whose start could not be read): a pid recorded with its start is judged by that
+start, not by its image. Check whether the shell running `cancel` has the
 same `THOTH_CLAUDE_BIN` as the shell that ran `dispatch` for that run (see
 "Cancelling" above). A different value there makes `cancel` unable to confirm
 the pid's image matches the harness it expects, and it now refuses to call

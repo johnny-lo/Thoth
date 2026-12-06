@@ -789,3 +789,82 @@ fn dispatch_with_keeps_an_effort_its_caller_gives() {
     let r = run_of(&f, &task, &run);
     assert_eq!(r["effort_requested"], "high", "{r}");
 }
+
+// ---- SMALL-20
+
+/// SMALL-20 C3: the debug-only pause switch stops every heartbeat of the
+/// runner, the one in the wait before a retry included. Read through the CLI
+/// only; no THOTH_TEST_HEARTBEAT_MS, so `status` calls a heartbeat stale after
+/// 15 s while the retry wait beats every 5 s when it is not paused.
+#[test]
+fn a_paused_runner_writes_no_heartbeat_while_it_waits_to_retry() {
+    let f = setup();
+    f.add_profile("claude-b");
+    let (task, _) = f.create_task(Fixture::SPEC);
+    let attempts = f.home_path().join("attempts.txt");
+    let pause = f.home_path().join("runner-pause");
+    /// Removes the pause file when dropped, so a failed assertion does not
+    /// leave the runner paused.
+    struct Unpause(PathBuf);
+    impl Drop for Unpause {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let unpause = Unpause(pause.clone());
+    let d = dispatch_with(
+        &f,
+        &task,
+        "claude-b",
+        &[],
+        &[
+            ("FAKE_SCENARIO", OsStr::new("ok")),
+            ("FAKE_FIRST_SCENARIO", OsStr::new("overloaded")),
+            ("THOTH_RETRY_WAITS", OsStr::new("40,1")),
+            ("FAKE_ATTEMPTS_FILE", attempts.as_os_str()),
+            ("THOTH_TEST_RUNNER_PAUSE_FILE", pause.as_os_str()),
+        ],
+    );
+    let run = d["run_id"].as_str().unwrap().to_string();
+
+    // The first launch has started and its worker has ended ...
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while std::fs::read_to_string(&attempts).map(|t| t.trim().is_empty()).unwrap_or(true) {
+        assert!(Instant::now() < deadline, "the first launch never wrote its attempt line");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let worker = loop {
+        if let Some(pid) = f.run_of(&task, &run)["worker_pid"].as_u64() {
+            break pid as u32;
+        }
+        assert!(Instant::now() < deadline, "no worker_pid in status --json");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    while common::pid_alive(worker, env!("CARGO_BIN_EXE_fake-claude")) {
+        assert!(Instant::now() < deadline, "the first worker {worker} never ended");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // ... and the runner is in its 40 s wait.
+    std::thread::sleep(Duration::from_secs(3));
+    std::fs::write(&pause, "paused").unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let r = f.run_of(&task, &run);
+        assert_eq!(r["status"], "running", "{r}");
+        if r["heartbeat_stale"] == true {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the heartbeat of the paused runner never went stale: {r}");
+        std::thread::sleep(Duration::from_millis(250));
+    }
+
+    drop(unpause);
+    assert_eq!(f.wait_for(&task, "120s").1, "in_review");
+    let change = f
+        .events_json(&task)
+        .into_iter()
+        .rfind(|e| e["run_id"] == run.as_str() && e["type"] == "status_change")
+        .unwrap_or_else(|| panic!("no status_change event of run {run}"));
+    assert_eq!(change["detail"]["retries"], 1, "{change}");
+}

@@ -16,6 +16,12 @@ impl Lang {
         Lang::parse(Some(&crate::commands::settings::effective("language")))
     }
 
+    /// `THOTH_LANG` alone (DEMO-1): for a command that reads no state
+    /// directory's settings, such as `thoth demo`.
+    pub fn from_thoth_lang() -> Lang {
+        Lang::parse(std::env::var("THOTH_LANG").ok().as_deref())
+    }
+
     fn parse(v: Option<&str>) -> Lang {
         match v.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
             Some("zh-tw") | Some("zh_tw") => Lang::ZhTw,
@@ -366,6 +372,78 @@ const MESSAGES: &[(&str, &str, &str)] = &[
     ("setup.ny", "[y/N]", "[y/N]"),
     // recommend: a cross-table cell without a fact (CROSS-1)
     ("recommend.no_data", "no data", "無資料"),
+    // demo (DEMO-1): the step lines, the commands' lead-ins, the refusals
+    (
+        "demo.intro",
+        "Thoth demo: one whole round on this computer, played by a scripted worker and reviewer (no AI account, no network).",
+        "Thoth 示範：在這台電腦完整跑一輪，worker 和審查者照腳本演出（不用 AI 帳號、不連網路）。",
+    ),
+    ("demo.folder", "Folder: {0}", "資料夾：{0}"),
+    ("demo.step1", "1. Throwaway git repository: {0}", "1. 用完即丟的 git repo：{0}"),
+    ("demo.step2", "2. Task {0}: add a greeting ({1} acceptance criteria)", "2. 任務 {0}：add a greeting（{1} 條驗收條件）"),
+    (
+        "demo.step3",
+        "3. Attempt 1: the worker ran {0} commands; Thoth captured each with its exit code ({1})",
+        "3. 第 1 次：worker 跑了 {0} 個指令，Thoth 記下每一個和它的結束碼（{1}）",
+    ),
+    (
+        "demo.step4",
+        "4. Delivery check passed: every claim cites captured evidence",
+        "4. 交付檢查通過：每條宣稱都引用記下的證據",
+    ),
+    ("demo.step5", "5. Review 1: REJECT. {0}: {1} ({2})", "5. 第 1 次審查：REJECT。{0}：{1}（{2}）"),
+    (
+        "demo.step6",
+        "6. Attempt 2: the finding went into the worker's prompt; it ran the check first ({0}, exit {1}), fixed the line and ran it again ({2}, exit {3})",
+        "6. 第 2 次：審查意見放進 worker 的提示；它先跑檢查（{0}，結束碼 {1}），改好再跑一次（{2}，結束碼 {3}）",
+    ),
+    ("demo.step7", "7. Delivery check passed", "7. 交付檢查通過"),
+    (
+        "demo.step8",
+        "8. Review 2: PASS. Every criterion met, each citing evidence",
+        "8. 第 2 次審查：PASS。每條驗收條件都達成並引用證據",
+    ),
+    ("demo.step9", "9. Report page (in Traditional Chinese): {0}", "9. 報告頁：{0}"),
+    ("demo.opening", "Opening it in your browser.", "正在用瀏覽器打開它。"),
+    ("demo.removed", "Removed {0}.", "已刪除 {0}。"),
+    ("demo.done", "Done in {0} s.", "完成，用了 {0} 秒。"),
+    ("demo.look", "To look at the round with Thoth's own commands:", "要用 Thoth 自己的指令看這一輪："),
+    (
+        "demo.look_new_window",
+        "To look at the round with Thoth's own commands, open a new window (the variable stays set in it) and run:",
+        "要用 Thoth 自己的指令看這一輪，請開一個新視窗（變數會一直留在那個視窗）再執行：",
+    ),
+    ("demo.stays", "The folder stays until you delete it: {0}", "資料夾會留著，要刪時執行：{0}"),
+    (
+        "demo.refuse_run",
+        "demo refuses to run with THOTH_RUN_ID set: it is for a person at a terminal, not for a run",
+        "THOTH_RUN_ID 有設定時 demo 不執行：它是給終端機前的人用的，不是給 run 用的",
+    ),
+    (
+        "demo.refuse_git",
+        "thoth demo needs git on PATH and could not start it ({0}); install git and run thoth demo again",
+        "thoth demo 需要 PATH 上的 git，但啟動不了（{0}）；裝好 git 再執行 thoth demo",
+    ),
+    (
+        "demo.refuse_systemd",
+        "thoth demo needs a systemd user session on Linux (each run is a transient systemd-run --user service) and none answered ({0}); see Supported platforms in README.md",
+        "thoth demo 在 Linux 需要 systemd 使用者工作階段（每個 run 是 systemd-run --user 的暫時服務），但沒有回應（{0}）；請看 README.md 的支援平台",
+    ),
+    (
+        "demo.refuse_manager_env",
+        "the systemd user manager's environment holds {0}, which every run of thoth demo would get (each run is a systemd-run --user service, which starts from that environment); remove them with systemctl --user unset-environment {1} and run thoth demo again",
+        "systemd 使用者管理員的環境裡有 {0}，thoth demo 的每個 run 都會拿到（每個 run 是 systemd-run --user 的暫時服務，從那個環境開始）；用 systemctl --user unset-environment {1} 移除後，再執行 thoth demo",
+    ),
+    (
+        "demo.no_folder",
+        "thoth demo could not make its folder in {0} ({1})",
+        "thoth demo 無法在 {0} 建立它的資料夾（{1}）",
+    ),
+    (
+        "demo.stopped",
+        "the demo round stopped at step {0} ({1}): {2}; everything it made is kept in {3}",
+        "示範在第 {0} 步（{1}）停下：{2}；做出來的東西都留在 {3}",
+    ),
 ];
 
 /// The text of `key` in `lang`; the key itself when the table lacks it.
@@ -459,6 +537,36 @@ mod tests {
             Some(v) => std::env::set_var("THOTH_HOME", v),
             None => std::env::remove_var("THOTH_HOME"),
         }
+    }
+
+    /// The positional placeholders a text uses, sorted, without repeats.
+    fn placeholders(text: &str) -> Vec<usize> {
+        let mut found: Vec<usize> = text
+            .split('{')
+            .skip(1)
+            .filter_map(|rest| rest.split_once('}').and_then(|(n, _)| n.parse().ok()))
+            .collect();
+        found.sort();
+        found.dedup();
+        found
+    }
+
+    /// DEMO-1 (AC4): every `thoth demo` line is in the table, and its two
+    /// texts use the same placeholders, numbered from 0 without a gap.
+    #[test]
+    fn lang_demo_entries_use_the_same_placeholders_in_both_languages() {
+        for key in crate::commands::demo::MESSAGE_KEYS {
+            let entry = MESSAGES.iter().find(|(k, _, _)| k == key);
+            let (_, en, zh) = entry.unwrap_or_else(|| panic!("{key} is not in the message table"));
+            let used = placeholders(en);
+            assert_eq!(used, placeholders(zh), "{key}: {en:?} / {zh:?}");
+            assert_eq!(used, (0..used.len()).collect::<Vec<_>>(), "{key}: {en:?}");
+        }
+        assert_eq!(
+            fill(text(Lang::ZhTw, "demo.step6"), &["E006", "1", "E008", "0"]),
+            "6. 第 2 次：審查意見放進 worker 的提示；它先跑檢查（E006，結束碼 1），改好再跑一次（E008，結束碼 0）"
+        );
+        assert_eq!(fill(text(Lang::En, "demo.done"), &["8"]), "Done in 8 s.");
     }
 
     #[test]

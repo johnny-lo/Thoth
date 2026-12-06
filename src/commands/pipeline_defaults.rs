@@ -144,7 +144,7 @@ pub fn set(paths: &Paths, implementers: &[String], reviewers: &[String], reason:
         }
         let mut list = Vec::new();
         for (i, r) in raw.iter().enumerate() {
-            list.push(parse_entry(gconn.as_ref(), flag, i + 1, raw.len(), r)?);
+            list.push(parse_entry(gconn.as_ref(), &paths.home, flag, i + 1, raw.len(), r)?);
         }
         checked.push((name, list));
     }
@@ -197,13 +197,13 @@ fn read_only_global(paths: &Paths) -> std::result::Result<Option<Connection>, St
 
 /// Every stored entry of `list` that fails `pipeline start`'s entry check
 /// on this machine now.
-fn invalid(gconn: &std::result::Result<Option<Connection>, String>, list: &StoredList) -> Vec<Value> {
+fn invalid(gconn: &std::result::Result<Option<Connection>, String>, home: &Path, list: &StoredList) -> Vec<Value> {
     let mut out = Vec::new();
     for (i, e) in list.entries.iter().enumerate() {
         let text = e.text();
         let why = match gconn {
             Err(open) => Some(open.clone()),
-            Ok(conn) => match check_entry(conn.as_ref(), &text) {
+            Ok(conn) => match check_entry(conn.as_ref(), home, &text) {
                 Ok(Ok(_)) => None,
                 Ok(Err(why)) => Some(why),
                 Err(err) => Some(format!("{err:#}")),
@@ -259,7 +259,7 @@ pub fn show(paths: &Paths, json: bool) -> Result<i32> {
         match list {
             None => (Value::Null, Vec::new()),
             Some(l) => {
-                let bad = invalid(&gconn, l);
+                let bad = invalid(&gconn, &paths.home, l);
                 let mut v = list_json(list);
                 v["invalid"] = Value::Array(bad.clone());
                 (v, bad)

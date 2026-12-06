@@ -71,11 +71,49 @@ fn parse_failed(e: clap::Error) -> ! {
     std::process::exit(e.exit_code())
 }
 
+/// STACK-1: the stack of the thread every command runs on.
+const COMMAND_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+/// STACK-1: thoth runs its whole command, argument parsing included, on a
+/// thread whose stack it sets itself, so it does not depend on the platform's
+/// default for the main thread. Windows gives a program's main thread 1 MB
+/// (Linux 8 MB), and the debug build needs more than that before any command
+/// runs: every test that started thoth on Windows overflowed it. The main
+/// thread only starts that thread and waits. The command thread ends the
+/// process itself with `std::process::exit`, exactly as the main thread did
+/// before, so the exit codes and what is printed stay the same; it is named
+/// `main` so a panic message names the same thread as before, and a panic
+/// ends the process with 101 as a panic on the main thread does.
+///
+/// When the thread cannot be started (a process limit that allows no new
+/// thread, for example), the command runs on the main thread as it did
+/// before this change instead of failing: thoth worked that way everywhere
+/// whose main-thread stack is large enough, and a limit like that is what a
+/// test uses to prove a command starts no program (tests/demo.rs).
 fn main() {
+    let started = std::thread::Builder::new()
+        .name("main".to_string())
+        .stack_size(COMMAND_STACK_BYTES)
+        .spawn(|| -> std::convert::Infallible { run_command() });
+    match started {
+        Ok(command) => match command.join() {
+            Ok(never) => match never {},
+            // The panic message is already on stderr (the default hook).
+            Err(_) => std::process::exit(101),
+        },
+        Err(_) => run_command(),
+    }
+}
+
+/// The whole command: parse the arguments, run, and end the process with
+/// the command's exit code. Never returns.
+fn run_command() -> ! {
     let parsed = match cli::Cli::try_parse() {
         Ok(parsed) => parsed,
         Err(e) => parse_failed(e),
     };
+    #[cfg(debug_assertions)]
+    test_panic(&parsed.command);
     // Read the --json flag before `run` consumes `parsed`, so the top-level
     // error handler can honor it even when the error happens before `run`
     // reaches the point where it would otherwise know.
@@ -96,6 +134,8 @@ fn main() {
         cli::Command::Guide { json } => *json,
         cli::Command::Doctor { json, .. } => *json,
         cli::Command::Setup { .. } => false,
+        cli::Command::Demo { json, .. } => *json,
+        cli::Command::DemoAgent { .. } => false,
         cli::Command::Profile { action } => match action {
             cli::ProfileAction::Add { json, .. } => *json,
             cli::ProfileAction::List { json } => *json,
@@ -204,6 +244,22 @@ fn main() {
     std::process::exit(code);
 }
 
+/// Test seam (REVFIX-2), for tests/stack_limit.rs only; debug builds only, so
+/// a release build has no such switch. With `THOTH_TEST_PANIC` set to a
+/// non-empty value, every command but `thoth hook` (which must always exit 0
+/// and print nothing) panics once its arguments are parsed, before it reads
+/// or creates anything, so a test can see what a panic leaves on the command
+/// thread and on the main thread.
+#[cfg(debug_assertions)]
+fn test_panic(command: &cli::Command) {
+    if matches!(command, cli::Command::Hook { .. }) {
+        return;
+    }
+    if std::env::var_os("THOTH_TEST_PANIC").is_some_and(|v| !v.is_empty()) {
+        panic!("THOTH_TEST_PANIC is set: this command panics on purpose");
+    }
+}
+
 /// Hands back a state-changing command's own result unchanged after
 /// rewriting report.html (only if it already exists; errors ignored, nothing
 /// printed). Every such command has committed its writes by the time it
@@ -260,6 +316,19 @@ fn run(parsed: cli::Cli) -> anyhow::Result<i32> {
         cli::Command::Setup { shell } => {
             let cwd = std::env::current_dir()?;
             commands::setup::run(&cwd, shell.as_deref())
+        }
+        // No `Paths::from_env()`: the demo makes and uses its own state
+        // directory, and prints its own errors (masked with that directory,
+        // never with the user's).
+        cli::Command::Demo { no_open, remove, shell, json } => Ok(commands::demo::run(commands::demo::Options {
+            no_open,
+            remove,
+            shell: shell.as_deref(),
+            json,
+        })),
+        // A worker: no database, evidence only through `thoth evidence show`.
+        cli::Command::DemoAgent { session_id, resume, settings } => {
+            adapter::demo::agent::run(adapter::demo::agent::Args { session_id, resume, settings })
         }
         cli::Command::Profile { action } => match action {
             cli::ProfileAction::Add {
@@ -327,12 +396,19 @@ fn run(parsed: cli::Cli) -> anyhow::Result<i32> {
                 commands::usage::profile_usage(&paths, id.as_deref(), refresh, json)
             }
         },
-        cli::Command::Recommend { role, task, model, tables, json } => {
+        cli::Command::Recommend { role, task, model, tables, compact, json } => {
             let paths = config::Paths::from_env()?;
             // RJ-2: recommend reads the score caches, so like `report` it may
             // refresh them once a day.
             commands::models::with_auto_refresh(|| {
-                commands::usage::recommend(&paths, &role, task.as_deref(), model.as_deref(), tables, json)
+                commands::usage::recommend(
+                    &paths,
+                    &role,
+                    task.as_deref(),
+                    model.as_deref(),
+                    commands::usage::RecommendShape { tables, compact },
+                    json,
+                )
             })
         }
         cli::Command::Models { refresh, json } => {

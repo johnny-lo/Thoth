@@ -47,8 +47,14 @@ pub fn run(paths: &Paths, cwd: &Path, task: &str, timeout_seconds: u64, json: bo
             delivery.insert_keys(&mut v);
             let mut human = format!("{task_id} {}", t.status);
             if let Some(b) = &delivery.brief {
+                // SMALL-21: the hint names the run the brief came from, whose
+                // `task result --run` form shows it whole.
+                let full_text = match &run_id {
+                    Some(r) => format!("thoth task result {task_id} --run {r}"),
+                    None => format!("thoth task result {task_id}"),
+                };
                 human.push('\n');
-                human.push_str(&brief::human_lines(b, &format!("thoth task result {task_id}")));
+                human.push_str(&brief::human_lines(b, &full_text));
             }
             output::emit(json, &v, &human);
             return Ok(0);

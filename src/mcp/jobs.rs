@@ -85,6 +85,11 @@ fn start_with(
             .stdout(out)
             .stderr(err);
         crate::process::quiet(&mut c);
+        // SMALL-19: a process group of its own, so a signal to the server's
+        // group (Ctrl-C in the terminal running `thoth mcp`, or a client
+        // ending that group) does not reach the job.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut c, 0);
         // Windows hands every inheritable handle to the child, so the
         // client's pipes would stay open until the whole verify tree ends.
         #[cfg(windows)]

@@ -54,6 +54,16 @@ pub(super) fn conclude_run(
         ingested;
 
     let mut outcome = classify_outcome(&tally, exit_code, &ingest_outcome, kill);
+    // AGYOUT-1: a reviewer's or spec reviewer's refused document is named in
+    // the note; it never read result.json.
+    if is_review || is_spec_review {
+        if let crate::ingest::IngestOutcome::Invalid { reason } = &ingest_outcome {
+            if outcome.note == format!("result.json rejected: {reason}") {
+                let file = if is_spec_review { "spec-review.json" } else { "review.json" };
+                outcome.note = format!("{file} rejected: {reason}");
+            }
+        }
+    }
     if let Some(line) = agy_print_timeout {
         outcome.note = format!(
             "{line} (agy's own print timeout, not thoth's wall-clock limit; agy below 1.2.6 stops after 5 minutes by default)"

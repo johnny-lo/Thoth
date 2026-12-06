@@ -535,6 +535,7 @@ mod tests {
             timeout_seconds: 1800,
             effort: None,
             research: false,
+            reviewer: false,
         }
     }
 

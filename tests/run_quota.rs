@@ -170,6 +170,59 @@ fn a_codex_run_with_a_rollout_records_three_points_and_models_counts_them() {
     assert_eq!(breakdown[0]["quota_runs"], 1, "{model}");
 }
 
+// SMALL-19 AC1: readings outside 0-100 are held at the bounds ---------------
+
+#[test]
+fn a_codex_rollout_outside_0_to_100_is_held_at_the_bounds_and_models_counts_it() {
+    let (f, _cfg, task_id) = codex_setup();
+    let run_id = dispatch_codex(&f, &task_id, Some("over"));
+    assert_eq!(f.wait_for(&task_id, "120s").1, "in_review", "{}", f.explain_run(&run_id));
+
+    let quota: Vec<Value> = f
+        .events_json(&task_id)
+        .into_iter()
+        .filter(|e| e["type"] == "run_quota" && e["run_id"] == run_id.as_str())
+        .collect();
+    assert_eq!(quota.len(), 1, "exactly one run_quota event: {quota:?}");
+    let q = &quota[0]["detail"];
+    // five-hour 98 then 104: the 104 counts as 100
+    assert_float(&q["start_percent"], 98.0, "start_percent");
+    assert_float(&q["end_percent"], 100.0, "end_percent");
+    assert_float(&q["points"], 2.0, "points");
+    // weekly -1 then 2: the -1 counts as 0
+    assert_float(&q["seven_day"]["start_percent"], 0.0, "seven_day.start_percent");
+    assert_float(&q["seven_day"]["end_percent"], 2.0, "seven_day.end_percent");
+    assert_float(&q["seven_day"]["points"], 2.0, "seven_day.points");
+    assert_eq!(q["source"], "codex_rollout", "{q}");
+    assert_eq!(q["window"], "five_hour", "{q}");
+
+    let out = f
+        .cmd()
+        .args(["models", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v = json(&out);
+    let profile = v["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["profile_id"] == "codex-a")
+        .unwrap_or_else(|| panic!("no codex-a in {v}"));
+    let model = profile["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["model"] == CODEX_MODEL)
+        .unwrap_or_else(|| panic!("no {CODEX_MODEL} in {profile}"));
+    let breakdown = model["thoth_breakdown"].as_array().expect("thoth_breakdown");
+    assert_eq!(breakdown.len(), 1, "{model}");
+    assert_float(&breakdown[0]["quota_points"], 2.0, "quota_points");
+    assert_eq!(breakdown[0]["quota_runs"], 1, "{model}");
+}
+
 // AC4 (b): the deliberately wrong example -------------------------------
 
 #[test]

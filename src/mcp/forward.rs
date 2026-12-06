@@ -17,8 +17,8 @@
 
 use super::exe_watch::{ExeWatch, Stamp};
 use super::{
-    decorate, error, generation, handle, jobs, replaced_line, result, tool_error, tools,
-    write_response, Options,
+    decorate, error, generation, handle, jobs, literal, replaced_line, request_cap_note, result,
+    tool_error, tools, write_response, Options,
 };
 use serde_json::{json, Value};
 use std::ffi::OsString;
@@ -71,6 +71,7 @@ struct Pending {
     id: Value,
     call: bool,
     handshake: bool,
+    cap: Option<String>,
 }
 
 #[derive(Default)]
@@ -152,7 +153,7 @@ pub fn serve(options: &Options, own: &Path) -> anyhow::Result<i32> {
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let parsed: Value = match serde_json::from_slice(&line) {
+        let parsed: Value = match literal::parse(&line) {
             Ok(v) => v,
             Err(_) => {
                 write_value(error(Value::Null, -32700, "Parse error", None))?;
@@ -217,7 +218,11 @@ impl Server<'_> {
         }
         let sent = match &mut self.state {
             State::Forward(_) if own_job(&self.jobs, method, params) => None,
-            State::Forward(live) => Some(send(live, line, &id, method == "tools/call")),
+            State::Forward(live) => {
+                let call = method == "tools/call";
+                let cap = call.then(|| request_cap_note(params, line, self.options)).flatten();
+                Some(send(live, line, &id, call, cap))
+            }
             _ => None,
         };
         let mut local = sent.is_none();
@@ -253,6 +258,7 @@ impl Server<'_> {
                 id,
                 method,
                 params,
+                line,
                 self.options,
                 self.own,
                 &mut self.jobs,
@@ -501,7 +507,7 @@ impl Live {
     /// One handshake request; its answer never reaches the client.
     fn ask(&mut self, id: &str, method: &str, params: Value, deadline: Instant) -> Result<Value, String> {
         let id = json!(id);
-        self.register(Some(Pending { id: id.clone(), call: false, handshake: true }));
+        self.register(Some(Pending { id: id.clone(), call: false, handshake: true, cap: None }));
         let request = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
         if let Err(e) = self.write(request.to_string().as_bytes()) {
             self.register(None);
@@ -541,7 +547,7 @@ impl Live {
 
 /// Writes one client request to the child and waits, without a time limit,
 /// for the reader thread to say its answer went out.
-fn send(live: &mut Live, line: &[u8], id: &Value, call: bool) -> Sent {
+fn send(live: &mut Live, line: &[u8], id: &Value, call: bool, cap: Option<String>) -> Sent {
     live.drain();
     if live.eof {
         return Sent::Unsent("the new executable closed its output".into());
@@ -549,7 +555,7 @@ fn send(live: &mut Live, line: &[u8], id: &Value, call: bool) -> Sent {
     if let Some(e) = &live.write_failed {
         return Sent::Unsent(e.clone());
     }
-    live.register(Some(Pending { id: id.clone(), call, handshake: false }));
+    live.register(Some(Pending { id: id.clone(), call, handshake: false, cap }));
     if let Err(e) = live.write(line) {
         live.register(None);
         return Sent::Lost(format!("writing to the new executable failed: {e}"));
@@ -669,7 +675,9 @@ fn relay_line(line: &[u8], shared: &Mutex<Shared>) -> Option<Value> {
     match (p.call, content, s.notice.as_ref()) {
         (true, Some(content), Some(_)) => {
             let notice = s.notice.take().expect("checked");
-            content.insert(0, json!({"type":"text","text":notice}));
+            let first = content.first().and_then(|c| c.get("text")).and_then(Value::as_str);
+            let after_cap = p.cap.is_some() && first == p.cap.as_deref();
+            content.insert(usize::from(after_cap), json!({"type":"text","text":notice}));
             let _ = write_line(v.to_string().as_bytes());
         }
         _ => {

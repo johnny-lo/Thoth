@@ -18,7 +18,7 @@ use crate::checks::{self, Check};
 use crate::commands::checks::{add_check, approve_checks, AddArgs};
 use crate::commands::doctor::{
     checks_item, cli_item, config_item, first_line, open_read_only, path_fix_lines,
-    plugin_item, plugin_marketplace_source, plugin_version_matches, profile_item, profiles_item,
+    plugin_item, plugin_marketplace_source, plugin_version_matches, profile_item, profile_use, profiles_item,
     read_profiles, render_item, repo_item, repo_root_of, run_cli, state_dir_item, Cli, Ctx, Item,
     Profiles, RepoState, Status,
 };
@@ -199,11 +199,7 @@ fn step_clis(s: &mut Session, paths: &Paths) -> Vec<&'static str> {
     let profiles = read_profiles(paths);
     let mut ok = Vec::new();
     for (cli, harness, _) in HARNESSES {
-        let used = match &profiles {
-            Profiles::Listed(list) => list.iter().any(|p| p.harness == harness),
-            _ => false,
-        };
-        let item = cli_item(&s.c, cli, used, "setup.fix.rerun");
+        let item = cli_item(&s.c, cli, profile_use(&profiles, harness), "setup.fix.rerun");
         if item.status == Status::Ok {
             ok.push(harness);
         }
@@ -569,7 +565,7 @@ fn step_plugin(s: &mut Session, repo_root: Option<&Path>) {
             return;
         }
         let source = plugin_marketplace_source(repo_root);
-        let add = super::doctor::marketplace_add_command(&source);
+        let add = super::doctor::marketplace_add_command_for(s.c.shell, &source);
         let install = format!("claude plugin install {PLUGIN_ID}");
         // The marketplace may already be there; only the install decides.
         let _ = claude_plugin(&["plugin", "marketplace", "add", &source]);

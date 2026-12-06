@@ -19,10 +19,13 @@
 //! marks a leftover, removed with its git registration while the sweep holds
 //! that lock (`remove_failed` when it stays), unless the checkout is already
 //! gone once the lock is taken (its command removed it after the folder was
-//! read), which is reported nowhere; no record keeps it untouched, as
-//! `no_owner_record` when its name has Thoth's shape and git lists it, and as
-//! `not_thoth_checkout` otherwise. Hold files with no checkout are deleted
-//! when nobody holds their lock.
+//! read), which is reported nowhere; a checkout the sweep cannot look at
+//! once the lock is taken is `remove_failed` too, its record kept (SMALL-20);
+//! no record keeps it untouched, as
+//! `no_owner_record` when its name has Thoth's shape and git lists it (or,
+//! REVFIX-2, when it cannot be looked at, with the reading error as its
+//! detail), and as `not_thoth_checkout` otherwise. Hold files whose checkout
+//! is not found are deleted when nobody holds their lock.
 
 use crate::config::Paths;
 use std::fs::{File, OpenOptions, TryLockError};
@@ -59,10 +62,13 @@ impl Hold {
     /// Lets go of the lock, and deletes the record only when `checkout` is
     /// gone: a checkout the command could not remove keeps its (now
     /// unlocked) record, so the next sweep sees a leftover and tries again.
+    /// REVFIX-3: only "not found" means gone, as in the sweep (SMALL-20); a
+    /// checkout that cannot be looked at (its folder without the search bit)
+    /// keeps its record too.
     pub(crate) fn release(mut self, checkout: &Path) {
         // The handle first: Windows cannot delete a file that is open.
         self.file.take();
-        if std::fs::symlink_metadata(checkout).is_err() {
+        if std::fs::symlink_metadata(checkout).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
             let _ = std::fs::remove_file(&self.path);
         }
     }
@@ -129,7 +135,8 @@ pub(crate) struct Removed {
 pub(crate) struct Kept {
     pub path: String,
     pub reason: &'static str,
-    /// Only for `remove_failed`: the error.
+    /// For `remove_failed`: the error. REVFIX-2: for `no_owner_record` when
+    /// the checkout could not be looked at: `reading PATH failed: ERROR`.
     pub detail: Option<String>,
 }
 
@@ -189,9 +196,13 @@ impl Sweep {
             lines.push(format!("  removed  baseline  {}  (left by {by})", r.path));
         }
         for k in &self.kept {
-            let tail = match k.reason {
-                REMOVE_FAILED => format!(" - {}", one_line(k.detail.as_deref().unwrap_or(""))),
-                NO_OWNER_RECORD => format!(
+            let tail = match (k.reason, k.detail.as_deref()) {
+                (REMOVE_FAILED, detail) => format!(" - {}", one_line(detail.unwrap_or(""))),
+                // REVFIX-2: a checkout that could not be looked at gets the
+                // error instead of the removal advice, which cannot be
+                // followed while the folder cannot be looked at.
+                (NO_OWNER_RECORD, Some(detail)) => format!(" - {}", one_line(detail)),
+                (NO_OWNER_RECORD, None) => format!(
                     " - remove it with git worktree remove --force {} once no thoth older than this version is running",
                     k.path
                 ),
@@ -319,7 +330,19 @@ pub(crate) fn sweep(paths: &Paths, repo_id: &str, repo_root: &Path) -> Sweep {
             Lock::Held => out.kept.push(Kept { path: shown, reason: IN_USE, detail: None }),
             Lock::Missing => {
                 // Gone meanwhile (its command just ended): nothing to report.
-                let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+                // REVFIX-2: as in the other arm (SMALL-20), only "not found"
+                // means gone. Any other failed look keeps the entry as
+                // `no_owner_record` with the reading error: nothing is
+                // deleted and no record is written.
+                let meta = match std::fs::symlink_metadata(&path) {
+                    Ok(meta) => meta,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        let detail = format!("reading {shown} failed: {e}");
+                        out.kept.push(Kept { path: shown, reason: NO_OWNER_RECORD, detail: Some(detail) });
+                        continue;
+                    }
+                };
                 let list = listed.get_or_insert_with(|| crate::worktree::list_worktrees(repo_root).ok());
                 let thoth_made = meta.is_dir()
                     && match list {
@@ -336,10 +359,23 @@ pub(crate) fn sweep(paths: &Paths, repo_id: &str, repo_root: &Path) -> Sweep {
                 // own cleanup may have removed the checkout after the folder
                 // was read and before it let go of its lock. Nothing to report
                 // then; its record without a checkout goes as a stale hold.
-                if std::fs::symlink_metadata(&path).is_err() {
-                    drop(file);
-                    let _ = std::fs::remove_file(holds.join(format!("{name}.{HOLD_EXT}")));
-                    continue;
+                // SMALL-20: only "not found" means gone. Any other failed look
+                // (a folder without its search bit, say) keeps the entry as
+                // `remove_failed` with its record, so a later sweep that can
+                // look removes it as a leftover.
+                match std::fs::symlink_metadata(&path) {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        drop(file);
+                        let _ = std::fs::remove_file(holds.join(format!("{name}.{HOLD_EXT}")));
+                        continue;
+                    }
+                    Err(e) => {
+                        drop(file);
+                        let detail = format!("reading {shown} failed: {e}");
+                        out.kept.push(Kept { path: shown, reason: REMOVE_FAILED, detail: Some(detail) });
+                        continue;
+                    }
                 }
                 match remove_checkout(repo_root, &path) {
                     Ok(()) => {
@@ -384,7 +420,8 @@ fn test_sweep_pause() {
 #[cfg(not(debug_assertions))]
 fn test_sweep_pause() {}
 
-/// Deletes the hold files with no checkout (`NAME.hold` with no `NAME`) and
+/// Deletes the hold files with no checkout (`NAME.hold` with `NAME` not
+/// found; SMALL-20: a `NAME` that cannot be looked at keeps its record) and
 /// every `.pending` file whose lock nobody holds. Locked ones stay. Silent.
 fn sweep_stale_holds(dir: &Path, holds: &Path) {
     let Ok(rd) = std::fs::read_dir(holds) else { return };
@@ -392,7 +429,7 @@ fn sweep_stale_holds(dir: &Path, holds: &Path) {
         let name = entry.file_name().to_string_lossy().into_owned();
         let path = entry.path();
         let stale_candidate = if let Some(stem) = name.strip_suffix(&format!(".{HOLD_EXT}")) {
-            std::fs::symlink_metadata(dir.join(stem)).is_err()
+            std::fs::symlink_metadata(dir.join(stem)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
         } else {
             name.ends_with(&format!(".{PENDING_EXT}"))
         };

@@ -18,11 +18,13 @@ pub fn live_run_refusal(what: &str, task_id: &str, live: &Run) -> String {
 
 pub mod arena;
 pub mod auto_pick;
+pub mod bounded_output;
 pub mod cancel;
 pub mod checks;
 pub mod cross;
 pub mod decision;
 pub mod decision_table;
+pub mod demo;
 pub mod dispatch;
 pub mod doctor;
 pub mod evidence;
@@ -31,6 +33,7 @@ pub mod events;
 pub mod hook;
 pub mod init;
 pub mod live_quota;
+pub mod model_list_refresh;
 pub mod models;
 pub mod own_usage;
 pub mod pipeline;

@@ -72,21 +72,42 @@ pub fn insert_keys(v: &mut Value, brief: Option<&Brief>) {
 /// not blank, otherwise its summary; trimmed either way. A `brief` that is
 /// not a string counts as absent.
 pub fn for_delivery(masker: &Masker, result_json: &Value, summary: &str) -> Brief {
+    let (text, source) = delivery_source(result_json, summary);
+    Brief::from_text(masker, text, source)
+}
+
+/// The text a delivery's brief is taken from, trimmed, and its source.
+fn delivery_source<'a>(result_json: &'a Value, summary: &'a str) -> (&'a str, &'static str) {
     match result_json.get("brief").and_then(Value::as_str).map(str::trim) {
-        Some(b) if !b.is_empty() => Brief::from_text(masker, b, SOURCE_WORKER),
-        _ => Brief::from_text(masker, summary.trim(), SOURCE_SUMMARY),
+        Some(b) if !b.is_empty() => (b, SOURCE_WORKER),
+        _ => (summary.trim(), SOURCE_SUMMARY),
     }
 }
 
-/// The brief of one `result_ingested` event's detail, from the document it
-/// kept; the same rule whether or not the event carries the brief keys.
-pub fn for_result_event(masker: &Masker, detail: &Value) -> Brief {
+/// The document and summary one `result_ingested` event's detail kept.
+fn event_source(detail: &Value) -> (&Value, &str) {
     let doc = &detail["result_json"];
     let summary = detail["summary"]
         .as_str()
         .or_else(|| doc["summary"].as_str())
         .unwrap_or("");
+    (doc, summary)
+}
+
+/// The brief of one `result_ingested` event's detail, from the document it
+/// kept; the same rule whether or not the event carries the brief keys.
+pub fn for_result_event(masker: &Masker, detail: &Value) -> Brief {
+    let (doc, summary) = event_source(detail);
     for_delivery(masker, doc, summary)
+}
+
+/// SMALL-21: the same brief as `for_result_event`, masked whole and never
+/// cut: what `task result TASK --run RUN`, the command every cut hint
+/// names, shows.
+pub fn whole_for_result_event(masker: &Masker, detail: &Value) -> Brief {
+    let (doc, summary) = event_source(detail);
+    let (text, source) = delivery_source(doc, summary);
+    Brief { text: masker.mask_text(text).0, source, truncated: false }
 }
 
 /// A note or location as it appears inside a judgement brief: trimmed,

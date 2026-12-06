@@ -809,3 +809,156 @@ fn mcp_config_list_shows_a_stored_key_as_set_and_offers_no_secret_tool() {
     drop(s);
     assert_absent_everywhere(&f, dummy);
 }
+
+/// SMALL-19 AC2 (e): the chmod fix names a state directory whose name holds
+/// `$HOME`, a command substitution and a `'` so that the shell takes it
+/// literally.
+#[cfg(unix)]
+#[test]
+fn the_chmod_fix_for_an_exposed_secrets_file_in_a_folder_with_shell_characters_works() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = common::fixture();
+    let top = tempfile::tempdir().unwrap();
+    let home = top.path().join("v$HOME`touch MARK`'q");
+    fs::create_dir(&home).unwrap();
+    let out = set_secret(&f, ASL, "dummy-asl-v\n", true, &[("THOTH_HOME", home.to_str().unwrap())]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    let path = home.join("secrets.json");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let out = doctor_cmd(&f).env("THOTH_HOME", &home).args(["doctor", "--json", "--shell", "bash"]).output().unwrap();
+    assert_quiet(&out, &["dummy-asl-v"]);
+    let d = json_of(&out);
+    let c = item(&d, "config");
+    assert_eq!(c["status"], "warn", "{d:#}");
+    let fix = c["fix"].as_str().unwrap();
+    let at = fix.find("chmod 600 ").unwrap_or_else(|| panic!("{c}"));
+    let line = fix[at..].lines().next().unwrap();
+    let empty = tempfile::tempdir().unwrap();
+    let ran = Command::new("sh").arg("-c").arg(line).current_dir(empty.path()).output().unwrap();
+    assert!(ran.status.success(), "{line}: {}", stderr_of(&ran));
+    assert_eq!(mode_of(&path), 0o600, "{line}");
+    assert!(!empty.path().join("MARK").exists(), "{line} ran the backticks");
+}
+
+/// SMALL-20 C2: the `chmod 600` command of `config list`'s warning writes the
+/// path of secrets.json by doctor's rule, so `sh` runs it as written for a
+/// state directory whose name holds white space, or `$HOME`, a command
+/// substitution and a `'`.
+#[cfg(unix)]
+#[test]
+fn the_chmod_command_config_list_prints_works_for_a_folder_with_white_space_or_shell_characters() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = common::fixture();
+    let top = tempfile::tempdir().unwrap();
+    for folder in ["with space", "v $HOME`touch MARK`'q"] {
+        let home = top.path().join(folder);
+        fs::create_dir(&home).unwrap();
+        let out = set_secret(&f, ASL, "dummy-asl-l\n", true, &[("THOTH_HOME", home.to_str().unwrap())]);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+        let path = home.join("secrets.json");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let out = f.cmd().env("THOTH_HOME", &home).args(["config", "list"]).output().unwrap();
+        assert_quiet(&out, &["dummy-asl-l"]);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+        let text = stdout_of(&out);
+        let at = text.find("chmod 600 ").unwrap_or_else(|| panic!("no chmod command for {folder}: {text}"));
+        let line = text[at..].lines().next().unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        let ran = Command::new("sh").arg("-c").arg(line).current_dir(empty.path()).output().unwrap();
+        assert!(ran.status.success(), "{line}: {}", stderr_of(&ran));
+        assert_eq!(mode_of(&path), 0o600, "{line}");
+        assert!(!empty.path().join("MARK").exists(), "{line} ran the backticks");
+    }
+}
+
+/// SMALL-21 (AC2): the `chmod 600` command of `config list`'s warning and of
+/// doctor's config fix quotes a path holding a `'` or a character a shell acts
+/// on, so `sh` runs it as written; a path of only letters, digits and
+/// `/ . _ - + , : = @ %` stays bare.
+#[cfg(unix)]
+#[test]
+fn the_chmod_commands_quote_a_path_with_a_single_quote_or_shell_characters() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = common::fixture();
+    let top = tempfile::tempdir().unwrap();
+    let h = top.path().display().to_string();
+    let wanted = |folder: &str| -> Option<String> {
+        match folder {
+            "it's" => Some(format!("chmod 600 '{h}/it'\\''s/secrets.json'")),
+            "sp ace;x" => Some(format!("chmod 600 \"{h}/sp ace;x/secrets.json\"")),
+            "plain_中文-1.2+x,y=z@w%v:u" => Some(format!("chmod 600 {h}/plain_中文-1.2+x,y=z@w%v:u/secrets.json")),
+            _ => None,
+        }
+    };
+    for folder in ["it's", "a;b", "a&b(c)", "a|b<c>d", "x*y?z", "sp ace;x", "plain_中文-1.2+x,y=z@w%v:u"] {
+        let home = top.path().join(folder);
+        fs::create_dir(&home).unwrap();
+        let out = set_secret(&f, ASL, "dummy-asl-q\n", true, &[("THOTH_HOME", home.to_str().unwrap())]);
+        assert_eq!(out.status.code(), Some(0), "{folder}: {}", stderr_of(&out));
+        let path = home.join("secrets.json");
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let out = f.cmd().env("THOTH_HOME", &home).args(["config", "list"]).output().unwrap();
+        assert_quiet(&out, &["dummy-asl-q"]);
+        assert_eq!(out.status.code(), Some(0), "{folder}: {}", stderr_of(&out));
+        let text = stdout_of(&out);
+        let at = text.find("chmod 600 ").unwrap_or_else(|| panic!("no chmod command for {folder}: {text}"));
+        let listed = text[at..].lines().next().unwrap().to_string();
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let out = doctor_cmd(&f).env("THOTH_HOME", &home).args(["doctor", "--json", "--shell", "bash"]).output().unwrap();
+        assert_quiet(&out, &["dummy-asl-q"]);
+        let d = json_of(&out);
+        let c = item(&d, "config");
+        assert_eq!(c["status"], "warn", "{folder}: {d:#}");
+        let fix = c["fix"].as_str().unwrap_or_else(|| panic!("{folder}: no fix: {c}"));
+        let at = fix.find("chmod 600 ").unwrap_or_else(|| panic!("{folder}: {c}"));
+        let fixed = fix[at..].lines().next().unwrap().to_string();
+
+        for (what, line) in [("config list", &listed), ("doctor", &fixed)] {
+            if let Some(want) = wanted(folder) {
+                assert_eq!(line, &want, "{what}: {folder}");
+            }
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            let empty = tempfile::tempdir().unwrap();
+            let ran = Command::new("sh").arg("-c").arg(line).current_dir(empty.path()).output().unwrap();
+            assert!(ran.status.success(), "{what}: {line}: {}", stderr_of(&ran));
+            assert_eq!(mode_of(&path), 0o600, "{what}: {line}");
+            let made: Vec<_> = fs::read_dir(empty.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+            assert!(made.is_empty(), "{what}: {line} made {made:?}");
+        }
+    }
+}
+
+/// SMALL-20 T1 (d): for a state directory whose name holds white space (and
+/// none of `$`, a backtick or `"`), doctor's `chmod 600` fix double-quotes
+/// the path, and `sh` runs it as written.
+#[cfg(unix)]
+#[test]
+fn the_doctor_chmod_fix_for_a_folder_with_white_space_double_quotes_the_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = common::fixture();
+    let top = tempfile::tempdir().unwrap();
+    let home = top.path().join("with space");
+    fs::create_dir(&home).unwrap();
+    let out = set_secret(&f, ASL, "dummy-asl-w\n", true, &[("THOTH_HOME", home.to_str().unwrap())]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    let path = home.join("secrets.json");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let out = doctor_cmd(&f).env("THOTH_HOME", &home).args(["doctor", "--json", "--shell", "bash"]).output().unwrap();
+    assert_quiet(&out, &["dummy-asl-w"]);
+    let d = json_of(&out);
+    let c = item(&d, "config");
+    assert_eq!(c["status"], "warn", "{d:#}");
+    let fix = c["fix"].as_str().unwrap_or_else(|| panic!("no fix: {c}"));
+    let at = fix.find("chmod 600 ").unwrap_or_else(|| panic!("{c}"));
+    let line = fix[at..].lines().next().unwrap();
+    assert_eq!(line, format!("chmod 600 \"{}\"", path.display()), "{c}");
+    let empty = tempfile::tempdir().unwrap();
+    let ran = Command::new("sh").arg("-c").arg(line).current_dir(empty.path()).output().unwrap();
+    assert!(ran.status.success(), "{line}: {}", stderr_of(&ran));
+    assert_eq!(mode_of(&path), 0o600, "{line}");
+}

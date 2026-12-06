@@ -75,6 +75,42 @@ pub enum Command {
         #[arg(long, value_parser = ["powershell", "cmd", "bash", "sh"])]
         shell: Option<String>,
     },
+    /// Watch one whole round with a scripted worker and reviewer; no AI account or network needed.
+    ///
+    /// Makes a new folder thoth-demo-XXXXXX in the system temporary folder (a
+    /// throwaway git repository, its own state directory and two scripted
+    /// accounts), runs one task there through dispatch, evidence, the
+    /// delivery check, a REJECT, the rework and a PASS, and writes the report
+    /// page. Your own state directory, settings and repositories are not read
+    /// or changed.
+    Demo {
+        /// Do not open the report page in the browser.
+        #[arg(long = "no-open")]
+        no_open: bool,
+        /// Delete the folder once the round passed (the page is never opened).
+        #[arg(long)]
+        remove: bool,
+        /// Write the follow-up commands for this shell instead of the detected one.
+        #[arg(long, value_parser = ["powershell", "cmd", "bash", "sh"])]
+        shell: Option<String>,
+        /// Print one JSON document at the end instead of the step lines.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Internal: the scripted worker and reviewer of `thoth demo`'s runs. Not
+    /// part of the public surface.
+    #[command(hide = true, name = "demo-agent")]
+    DemoAgent {
+        /// The session a fresh run names, as Claude Code's `--session-id`.
+        #[arg(long = "session-id")]
+        session_id: Option<String>,
+        /// The session a resumed run continues, as Claude Code's `--resume`.
+        #[arg(long)]
+        resume: Option<String>,
+        /// The run's hook settings (hooks-settings.json), as Claude Code's `--settings`.
+        #[arg(long)]
+        settings: Option<std::path::PathBuf>,
+    },
     /// Manage harness account profiles (stored in global.db).
     Profile {
         #[command(subcommand)]
@@ -98,6 +134,10 @@ pub enum Command {
         /// Also send the three full filtered tables in --json.
         #[arg(long)]
         tables: bool,
+        /// With --json, a smaller document: each model keeps only model,
+        /// names and no_effort, usage_other_models is empty (not with --tables).
+        #[arg(long)]
+        compact: bool,
         #[arg(long)]
         json: bool,
     },

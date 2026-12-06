@@ -28,9 +28,10 @@ commander guide. `thoth --help` does not list `submit`, `decision`, `transcript`
   worktree as `.agent/evidence-index.json`. The worker reads it to cite codes and
   never edits it. When it creates a worktree, thoth adds `.agent/` to the
   repository's `.git/info/exclude`, so these files never show as untracked.
-- **`state.db` is at schema version 2**: `tasks.attempt_cap`, `runs.harness_bin`,
-  and unique `(task_id, code)` on `evidence`. A Phase 1 database migrates in
-  place the first time any command opens it.
+- **Phase 2 brought `state.db` to schema version 2**: `tasks.attempt_cap`,
+  `runs.harness_bin`, and unique `(task_id, code)` on `evidence`. Later versions
+  raised it, and it is now 6. An older database migrates in place the first
+  time any command opens it.
 - **Blobs** live in `%THOTH_HOME%\repos\<repo_id>\blobs\<sha256>`
   (`$THOTH_HOME/repos/<repo_id>/blobs/<sha256>` on Linux; paths in this
   guide are written the Windows way, and Linux has the same layout with `/`),
@@ -49,14 +50,198 @@ repos\<repo_id>\runs\<run_id>\
   inbox\.offset           the tailer's persisted byte offset (survives a resume)
 ```
 
+## Trying Thoth without an account: thoth demo
+
+```
+thoth demo [--no-open] [--remove] [--shell powershell|cmd|bash|sh] [--json]
+```
+
+`thoth demo` plays one whole round of the loop below on this computer, with a
+scripted worker and a scripted reviewer built into `thoth` itself. It needs no
+AI account, no network and no worker CLI: only `git` on PATH and, on Linux, a
+systemd user session (each run is a transient `systemd-run --user` service, as
+for every other run).
+
+**The folder.** It ignores the directory it is started in and makes one new
+folder `thoth-demo-XXXXXX` (six random characters) in the system temporary
+folder (`TMPDIR` on Linux; `TMP`, then `TEMP` on Windows):
+
+```
+thoth-demo-XXXXXX\
+  repo\                   the throwaway repository: branch main, one commit with README.md
+  git-hooks\              empty; the repository's core.hooksPath, so no hook of yours runs
+  gitconfig               git's settings for the round (GIT_CONFIG_GLOBAL) (DEMO-2)
+  git-empty               empty; the round's ignore and attributes file (DEMO-2)
+  state\                  the demo's own THOTH_HOME; demo.json is written first
+  accounts\demo-worker\   the scripted worker's account folder
+  accounts\demo-reviewer\ the scripted reviewer's account folder
+  task.json               the task's spec
+```
+
+The repository has its own `user.name` (`thoth demo`), `user.email`
+(`demo@thoth.invalid`), `commit.gpgsign false` and `core.autocrlf false`. The
+two profiles are `demo-worker` and `demo-reviewer`, provider `thoth-demo`,
+harness `demo`, model `scripted`, no effort.
+
+**The round.** Every step is the ordinary command, run against the demo's
+state directory: `thoth init`, `profile add`, `task create` (the task `add a
+greeting`, risk normal, two acceptance criteria: greeting.txt holds exactly one
+line `Hello, Thoth!`, and the worker's own check of that line is captured with
+its exit code), `dispatch`, `wait --run`, `review start --no-edit` and
+`report`, each dispatch and review start with `--timeout 5m` and `--reason
+"thoth demo"`. Attempt 1's worker writes `Hello Thoth!`, runs `git add
+greeting.txt`, `git grep -n Hello -- greeting.txt` (exit 0) and `git commit`,
+each through `thoth hook` like a Claude Code worker, waits for the evidence
+index to list them and writes `.agent/result.json` citing them. The delivery
+check passes. Review 1 opens what it cites with `thoth evidence show`, reads
+greeting.txt in its checkout and REJECTs: AC1 unmet (`greeting.txt says Hello
+Thoth! without the comma that AC1 asks for (Hello, Thoth!)`, category
+spec_mismatch, fix_size S). Attempt 2 is the rework dispatch, which folds that
+finding into the worker's prompt; the worker runs the exact-line check `git
+grep -q "^Hello, Thoth!$" -- greeting.txt` first (exit 1), fixes the line, runs
+it again (exit 0) and commits. Review 2 PASSes and marks the first finding
+fixed (`prior_rejection` yes). The reviewer decides from its checkout and the
+evidence, never from the attempt number. *(Implementation change: the spec
+named `git grep -q -F -x "Hello, Thoth!"`, but git grep has no `-x` switch and
+exits 129 on it; the anchored pattern is the same check of the whole line.)*
+
+**Output.** One line per step, in English or, with `THOTH_LANG=zh-TW`, in
+Traditional Chinese (`THOTH_LANG` alone decides: the stored `language` setting
+is in a state directory the demo does not read). The step lines show the
+evidence codes and exit codes the round recorded, the reviewer's note and the
+path of the report page (`state\report.html`, always written). By default the
+page is then opened in the browser, as `thoth report --open` does; a failed
+open is a warning. Last come the commands that look at the round with Thoth's
+own commands (`thoth status TASK`, `thoth evidence list TASK`, `thoth review
+show TASK`, `thoth events --since 0`, with THOTH_HOME at the demo's state
+folder) for your shell, detected as `thoth doctor` does or chosen with
+`--shell`, and the command that deletes the folder. `--no-open` does not open
+the page. `--remove` waits for the round's runners to exit, then deletes the
+whole folder, page included, prints `Removed FOLDER.` and never opens the page
+(with or without `--no-open`); it prints no follow-up commands. Warnings go to
+stderr.
+
+**--json** prints no step lines and, at the end, one document:
+
+```json
+{"ok": true, "folder": "...", "repo": "...", "state_dir": "...", "report": "...",
+ "opened": false, "removed": false, "task_id": "01...", "status": "pass", "seconds": 8,
+ "attempts": [{"attempt": 1, "run_id": "01...",
+               "evidence": [{"code": "E002", "label": "git grep -n Hello -- greeting.txt", "exit_code": 0}],
+               "review_id": "01...", "verdict": "REJECT",
+               "findings": [{"id": "AC1", "category": "spec_mismatch", "note": "..."}]}],
+ "commands": ["..."], "warnings": []}
+```
+
+`evidence` is the attempt's command rows; `findings` its review's unmet
+criteria and extra findings (empty for the PASS); `opened` whether the page was
+opened (always false with `--no-open` or `--remove`); `removed` whether
+`--remove` deleted the folder; `commands` the printed commands for the shell,
+the folder's removal last (empty with `--remove`).
+
+**Exit codes.** 0: the round passed (a failed open or removal is only a
+warning). 1: refused or stopped, with `error: ...` on stderr
+(`{"ok":false,"error":"..."}` with `--json`). A refusal, and any failure with
+`--json`, prints nothing on stdout; a round that stopped mid-way without
+`--json` keeps the step lines it printed. 2: a usage error.
+
+**Refusals**, in this order, before anything is created: THOTH_RUN_ID is set
+(`thoth demo` is for a person at a terminal, not for a run); `git` cannot be
+started; on Linux, `systemctl --user show-environment` fails or systemctl is
+missing; (REVFIX-2) on Linux, that command's output names a variable the demo
+drops (the names compared in upper case, see Isolation) that is not, spelled
+exactly, THOTH_HOME or one of the names its units are started without: any
+other `THOTH_` variable, a GIT_CONFIG_KEY_n or GIT_CONFIG_VALUE_n, or a
+differently spelled form of THOTH_HOME or of one of those names
+(`thoth_records_dir`, `Thoth_Home`), because UnsetEnvironment= and --setenv
+match a name exactly. That refusal is `error: the systemd user manager's
+environment holds NAMES, which every run of thoth demo would get (each run is
+a systemd-run --user service, which starts from that environment); remove
+them with systemctl --user unset-environment WORDS and run thoth demo again`,
+NAMES the names as the manager spells them, sorted and joined by `, `, WORDS
+the same joined by spaces, never a value. A round that stops mid-way (a step refused, a run not ending as
+scripted, or a wait over 5 minutes, which cancels that run) says at which step
+and why, and keeps everything it made in the folder, even with `--remove`.
+
+**Isolation.** The demo never reads or writes your state directory (THOTH_HOME
+set or not; with only `~/.agentctl` in your home it neither refuses nor creates
+`~/.thoth`), your settings, secrets, profiles, checks or records folder, and
+never touches the repository it is started in or one GIT_DIR points at. Every
+command of the round (its git commands, the thoth commands, the runners and
+the scripted worker and reviewer they start) gets your environment without
+AGENTCTL_HOME, CLAUDE_CONFIG_DIR, CODEX_HOME, the two score key variables,
+GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, GIT_COMMON_DIR, GIT_OBJECT_DIRECTORY,
+GIT_ALTERNATE_OBJECT_DIRECTORIES, GIT_NAMESPACE, GIT_CONFIG,
+GIT_CONFIG_SYSTEM, the GIT_CONFIG_KEY_n and GIT_CONFIG_VALUE_n variables,
+GIT_TEMPLATE_DIR and every `THOTH_` variable but THOTH_LANG, with THOTH_HOME
+at the demo's state folder, GIT_CONFIG_GLOBAL at the folder's gitconfig,
+GIT_CONFIG_NOSYSTEM and GIT_ATTR_NOSYSTEM at 1, GIT_CONFIG_COUNT at 0 and
+GIT_CONFIG_PARAMETERS empty, so no git setting, ignore file or attributes file
+of yours changes the round. (REVFIX-2) On Linux a run's runner is a systemd
+user unit, which does not start from the demo's environment but from the
+systemd user manager's, with the dispatching thoth's variables on top; a
+desktop login may have copied your shell's variables there. So every unit
+thoth starts while its state directory is one `thoth demo` made (it holds
+`demo.json`; dispatch, review start or any other) is started with
+UnsetEnvironment= naming AGENTCTL_HOME, CLAUDE_CONFIG_DIR, CODEX_HOME,
+GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, GIT_COMMON_DIR,
+GIT_OBJECT_DIRECTORY, GIT_ALTERNATE_OBJECT_DIRECTORIES, GIT_NAMESPACE,
+GIT_CONFIG, GIT_CONFIG_SYSTEM, GIT_TEMPLATE_DIR and the environment variable
+of every setting that has one but THOTH_LANG and THOTH_HOME (THOTH_CLAUDE_BIN,
+THOTH_CODEX_BIN, THOTH_AGY_BIN, THOTH_LIVE_QUOTA_TIMEOUT_MS, THOTH_SCORES_URL,
+THOTH_AA_URL, THOTH_ARENA_URL, THOTH_MACHINE_NAME, THOTH_RECORDS_DIR,
+AISTUPIDLEVEL_API_KEY, ARTIFICIALANALYSIS_API_KEY). systemd applies it last,
+after the manager's environment and every --setenv, so a records folder, an
+account folder or a git repository the manager holds never reaches a run of
+the round, while what thoth forwards (THOTH_HOME and the git settings above)
+stays. The other dropped names are refused instead (see Refusals). A unit
+for any other state directory is started exactly as before: an ordinary
+runner still gets what the user manager holds. On Windows a runner inherits
+its dispatcher's environment, which the demo has already cleaned. The
+program that opens the report page (xdg-open,
+or explorer on Windows) is not part of the round: it gets your own
+environment, as with thoth report --open, because the browser or other
+program it starts may keep running after the demo and must not keep the
+demo's state folder or git settings. (DEMO-2) No claude, codex or agy is
+needed and nothing connects to the network. Everything it prints is
+masked with its own state directory (with the environment only, for a refusal
+made before that exists).
+
+**The `demo` harness.** The scripted roles are a built-in harness, `demo`,
+accepted only in a state directory holding the `demo.json` that `thoth demo`
+writes. Anywhere else `thoth profile add ID --harness demo` is refused like any
+unknown harness (`--harness uses harness 'demo', but only claude-code, codex,
+antigravity are supported`), `profile login --harness demo` is a usage error,
+and a demo profile is refused by every command that starts a run, as soon as
+the command knows the profile and before it reads the task's or the run's
+status: `dispatch`, `resume` (the run's profile), `review start`, `review
+confirm`, `spec review start`, `spec review confirm`, and each
+`PROFILE:MODEL[:EFFORT]` entry of `pipeline new`, `pipeline start` and
+`pipeline defaults set` (`pipeline defaults show` lists such an entry under
+invalid). The message is `profile ID uses harness demo, which runs only in a
+folder made by thoth demo` (exit 1). In the demo's state directory `thoth
+profile check demo-worker` reports logged in and starts no program.
+
+**`thoth demo-agent` (internal).** The runner starts a demo run as a separate
+process running the hidden subcommand `thoth demo-agent` (with
+`--session-id`/`--resume` and, for a worker, `--settings`, the prompt on stdin,
+as Claude Code gets them). From its stdout on, the run is handled exactly as a
+claude-code run: stream-json on stdout, the worker's commands through `thoth
+hook` from the run's hook settings, the reviewer's verdict in
+`.agent/review.json`. It opens no database and reads evidence only through
+`thoth evidence show`. It is not listed in `thoth --help` (`thoth help
+demo-agent` prints only an internal note); started by hand (THOTH_RUN_ID
+unset, or a THOTH_HOME without `demo.json`) it exits 1 with `demo-agent is
+started only by the runs of thoth demo; run thoth demo` and writes nothing.
+
 ## The loop, end to end
 
 ```
 thoth task create -f spec.json --title "uploader retry"
-thoth dispatch 01J... --profile claude-b --model sonnet
+thoth dispatch 01J... --profile claude-b --model sonnet --effort high
 thoth wait 01J... --timeout 30m           # returns on in_review
 thoth evidence list 01J...
-thoth review start 01J... --profile claude-a --model opus --json
+thoth review start 01J... --profile claude-a --model opus --effort high --json
 thoth wait --run 01K... --timeout 30m     # the reviewer run id from that --json
 thoth review show 01J...
 ```
@@ -422,7 +607,10 @@ only when it has no quota use a stronger model or higher effort on the same
 provider and explain that step in `--reason`. The existing `require-reason`
 switch applies to all reviews; research has no additional same-provider gate.
 
-Claude receives `Bash,Read,Glob,Grep,WebFetch,WebSearch`, with no Write or Edit.
+Claude receives the Claude reviewer lists (see "Claude reviewer write scope"
+below) with `WebFetch,WebSearch` added to both: `--tools` is
+`Read,Glob,Grep,Bash,Write,Edit,WebFetch,WebSearch`, and `--allowedTools` ends
+in `,WebFetch,WebSearch`. It can write only under `.agent/`.
 Antigravity receives its normal reviewer tools plus `search_web,read_url_content`,
 with no shell or writing tools. Codex keeps the recorded tool string and
 `-s read-only`, adding only `-c web_search="live"` immediately after the sandbox
@@ -432,7 +620,7 @@ Spec reviews never receive these web additions, even for research tasks.
 The prompt lists every research source as `S1`, `S2`, … in claim and source
 order and asks the checker to open each URL and compare its quote with the
 claim. Local `file://` pages use the harness's reading tools. The report is
-`.agent/review.json` (Claude: shell redirect; codex: schema-constrained final
+`.agent/review.json` (Claude: its Write tool; codex: schema-constrained final
 message; agy: `structured_output`), with this shape:
 
 ```json
@@ -490,9 +678,11 @@ on its way out. It then:
    `cleared_stale_report`. Once the task is finished, the review worktree is
    removed by the next `task create`, `task close` or `thoth worktrees prune`
    (see "Worktree cleanup");
-2. launches a run with `role = reviewer` and `--allowedTools Bash,Read,Glob,Grep`
-   (also passed as `--tools`, see "Worker tool lock" below) — no `Write`, no
-   `Edit`, no `NotebookEdit` (a codex profile runs in codex's read-only
+2. launches a run with `role = reviewer`; a Claude Code profile gets the
+   Claude reviewer lists, `--permission-mode dontAsk` and `--setting-sources=`,
+   so it can write only under `.agent/` and run no shell command but the
+   `thoth evidence show` command its prompt gives (see "Claude reviewer write
+   scope" below; no `NotebookEdit`) (a codex profile runs in codex's read-only
    sandbox instead and gets its input as files; see "Codex reviewers" under
    "Codex workers" below; an antigravity profile gets the same files, reading
    tools only and no shell; see "Antigravity reviewers" under "Antigravity
@@ -503,6 +693,44 @@ on its way out. It then:
    never moves `tasks.status` except through its own verdict, so a review that
    crashes or times out leaves the task exactly where `review start` can be
    run again.
+
+**Claude reviewer write scope** (IMP-C1). Every Claude Code reviewer and spec
+reviewer launch — `review start` in both modes, `review confirm`, a research
+task's source check, `spec review start` and the spec author check — runs
+with:
+
+- `--tools Read,Glob,Grep,Bash,Write,Edit` (plain tool names; a source check
+  adds `WebFetch,WebSearch`). It is a fixed list, not worked out from the
+  rules below, so a thoth path with parentheses or commas cannot change it;
+- `--allowedTools Read,Glob,Grep,Bash("<thoth>" evidence show *),Write(./.agent/**),Edit(./.agent/**)`,
+  where `<thoth>` is the absolute path of the thoth executable, exactly as the
+  code review prompt writes its `"<thoth>" evidence show ...` commands (a source
+  check adds `,WebFetch,WebSearch`). Bash is pre-approved only for that one
+  command; Write and Edit only for paths under `.agent/` of the run's worktree
+  (the reviewer's working directory). There is no bare `Bash`, `Write` or
+  `Edit` entry;
+- `--permission-mode dontAsk`: Claude Code denies every tool use no rule
+  pre-approves, so any other shell command and any write outside `.agent/`,
+  by any tool including Bash, is refused;
+- `--setting-sources=` (an empty list of setting sources): Claude Code loads
+  neither the profile's own settings file nor the worktree's project and local
+  settings files (`.claude/settings.json`, `.claude/settings.local.json`), so
+  no allow rule or default mode there can widen the lists above; only
+  machine-wide managed settings still apply. The same switch keeps the
+  profile's hooks, plugins, settings `env` and the CLAUDE.md files out of a
+  reviewer session. No `--settings` is passed (reviewers are not hooked).
+
+`runs.allowed_tools`, `review start --json` and `spec review start --json`
+report the `--allowedTools` value. The prompt tells the reviewer that its
+report (`.agent/review.json`, or `.agent/spec-review.json` for a spec review
+and an author check) is the only file it writes, to write it with the Write
+tool, to read files with Read, Glob and Grep, and that any write outside
+`.agent/` is refused; none of these prompts says to modify no file at all
+without naming that one exception. The code review prompt also says Bash is
+only for the `evidence show` command it gives. A Claude
+reviewer can run no other shell command (git, a test, a build): it reads the
+diff through `thoth evidence show`, and the whole-suite evidence is the
+control plane's verify. Codex and antigravity reviewers are unchanged.
 
 **Same-provider reviewer.** Breaking change (RJ-1): Thoth no longer raises a
 same-provider reviewer's model one tier above the implementer's, and there is
@@ -625,8 +853,10 @@ review) and stores the result next to the marks as
 reason (`missing`, `duplicate_ref`, `bad_shape`, `wrong_review_id`,
 `bad_value`, `no_support`, `foreign_evidence`, `bad_diff_at`,
 `diff_at_not_in_diff`). `review show` prints `prior rejection REVIEW: yes Y,
-no N, not_fixed F, unmarked U` and one `unmarked REF: REASON` line each; both
-keys are in `review show --json` and `review packet` under `findings`, and
+no N, not_fixed F, unmarked U` and one `unmarked REF: REASON` line each; in
+`review show --json` and `review packet`, `findings.prior_rejection_check` is
+always there for a review that had something to mark, and
+`findings.prior_rejection` is there when the reviewer wrote it; and
 the `verdict` event has a `prior_rejection` summary. A confirm's record
 copies the edit review's marks. `thoth review record` is checked the same way.
 
@@ -642,9 +872,9 @@ was refused (for example not approved), failed to run, timed out, had no
 exit code or left incomplete output. What the worker ran itself does not
 count. The reviewer writes one extra finding with category `check_not_run`
 per such check (check id and reason in the note) and gives REJECT; the
-prompt's `## Rules` says so and the prompt ends with `## Required checks not
-run`, the list Thoth worked out when the reviewer started (or a line saying
-there is none). Unlike REV-1's categories, Thoth enforces this one when the
+prompt's `## Rules` says so and the prompt has a section `## Required checks
+not run` near its end (before `## Previous rejection to mark`), the list Thoth
+worked out when the reviewer started (or a line saying there is none). Unlike REV-1's categories, Thoth enforces this one when the
 report arrives, working the list out again: a report is refused (stage
 `required_checks`) when it has a `check_not_run` finding without a REJECT,
 or when checks did not run and it is not a REJECT or has no `check_not_run`
@@ -706,7 +936,10 @@ What makes a `review.json` invalid:
   criterion id or `extra_findings[i]`, counted from 0).
 
 If any of that fails, the task lands `unverified` with a `review_invalid`
-event naming the stage — never `pass`.
+event naming the stage — never `pass`. The reviewer run's `status_change`
+note then reads `review verdict UNVERIFIED: review.json rejected: REASON`
+(AGYOUT-1; `result.json rejected:` before; a `review confirm` run, which has
+no verdict, has no prefix).
 
 Verdicts map to task statuses directly: `PASS` → `pass`, `REJECT` → `reject`,
 `UNVERIFIED` → `unverified`.
@@ -813,7 +1046,9 @@ approved), so that verify is not green and the fix is not adopted. To have a
 docs or review task's fix checked by its document checks only, list those
 ids in its spec's `checks`.
 
-The reviewer stays read-only. It answers with the usual review document plus
+The reviewer still changes no project file itself (a Claude reviewer's only
+write is its report, `.agent/review.json`; see "Claude reviewer write scope";
+codex and antigravity stay read-only). It answers with the usual review document plus
 `edits`, each `{"path","old","new","criterion","reason"}`: `old` is text that
 occurs exactly once in the file as the earlier edits left it (`""` creates a
 new file), `criterion` names an unmet criterion or `extra_findings[i]`. Thoth
@@ -1288,7 +1523,8 @@ Warnings:
 | `line_number` | `src/a.rs:12`, `` `name`:12 ``, `第 12 行` (not `10:30`, `host:8888` or `第 3 節`) |
 | `two_dot_diff` | `git diff master..HEAD`: compares the two tips, so use `master...HEAD` (SMALL-17: only `diff` as a whole word, so not `record_diff` or `different`; and Rust's `(..` or `..,` is no range) |
 | `powershell_in_bash` | `` `$env:FOO = 1` `` or `` `Get-ChildItem` `` in a field that never says PowerShell or pwsh |
-| `no_checks_for_document_task` (SMALL-11, additive; `WHERE` is `checks`) | a spec with `task_type` `docs` or `research` and no `checks` (absent or `[]`) while the repository's check catalogue is not empty: `verify` will then run every approved check of the repository, so list the checks the task needs. A warning only: `ok` stays true, the exit code is `0`, and `task create`, `dispatch` and `pipeline new` show it in their `warnings` |
+| `no_checks_for_document_task` (SMALL-11, additive; `WHERE` is `checks`) | a spec with `task_type` `docs` or `research` and no `checks` (absent or `[]`) while the repository's check catalogue is not empty: `verify` will then run every approved check of the repository, so list the checks the task needs. A warning only: `ok` stays true, the exit code is `0`, and `task create`, `task update-spec` and `pipeline new` show it in their `warnings` (dispatch does not lint) |
+| `plugin_checks_missing` (SMALL-21, additive; `WHERE` is the first field that changes a plugin file) | a spec whose `checks` is not empty and holds none of the plugin checks (`plugin-validate`, `plugin-test`) that the repository's catalogue holds, while its goal, an acceptance criterion or a constraint changes a plugin file: `Edit plugins/thoth/hooks/hooks.json to add a matcher` with `"checks": ["test"]`. `verify` runs only the checks a spec lists, so add them to `checks`. A field changes a plugin file when one of its clauses (split as for `claude_write`; never inside backticks) names a plugin path (a word, inside or outside backticks, that starts with `plugins/` or `./plugins/` and has more after it) and has a write word and no negation outside backticks, with `claude_write`'s word lists, its trailing negation clause and the negation a parenthetical aside shares; its continuation, quoted-ban, list-entry and folder-first rules are not applied. The message names the first plugin path of the first such clause and the catalogue's plugin checks, sorted. Not reported for `Read plugins/thoth/hooks/hooks.json, then edit src/brief.rs`, `Do not change plugins/thoth/hooks/hooks.json`, a spec with `"checks": []` (verify then runs every approved check), a catalogue with neither plugin check, or a write named only in `non_goals`. Known limit: a folder named in one clause and written in a later one (`In plugins/thoth/hooks/hooks.json, add a matcher`) is not seen. A warning only: `ok`, the exit code and the `--json` keys are unchanged, and `task create`, `task update-spec` and `spec review start` show it in their `warnings` as `spec lint: ...` |
 
 **Why `large` depends on the risk (LEAN-1).** `low` and `normal` tasks already
 skip the mandatory spec review before their first dispatch (only `important`
@@ -1321,7 +1557,7 @@ the absolute path of a file as `file`).
 ## Spec review before the first dispatch
 
 ```
-thoth spec review start <task> --profile <id> --model M [--effort E] [--reason R] [--timeout T] [--json]
+thoth spec review start <task> --profile <id> --model M --effort E [--reason R] [--timeout T] [--json]
 thoth spec review record <task> -f spec-review.json [--json]
 thoth spec review show <task> [--json]
 ```
@@ -1356,8 +1592,10 @@ outside (a commander's subagent, or a human). The document:
   text itself); and a `note`. A remark about a constraint or a non-goal goes
   on the criterion it affects most, with location `spec`.
 
-**Thoth's own spec reviewer.** `spec review start` launches a read-only run
-(`role` `spec_reviewer`) in `worktrees/TASK_ID-spec-review`, a detached
+**Thoth's own spec reviewer.** `spec review start` launches a run that
+changes no project file (`role` `spec_reviewer`; codex and antigravity are
+read-only, a Claude Code one writes only its report under `.agent/`, see
+below) in `worktrees/TASK_ID-spec-review`, a detached
 checkout of the HEAD of the worktree the command runs in when that HEAD
 contains the task's base commit, otherwise of the base commit itself
 (`reviewed_commit`), moved there again on every start: the worker merges the
@@ -1366,8 +1604,9 @@ will see. Its input is `.agent/spec-review-input/spec.json` (the stored spec byt
 masked when the spec holds a secret, see "Secret masking")
 and a prompt that lists the four checks and the rules: read the body of every
 function the spec names, list the edge cases considered, check that every
-action the spec asks for is possible in the current code, change nothing and
-run nothing, and (TESTS-1) treat a spec that tells the worker to run the whole
+action the spec asks for is possible in the current code, change nothing but
+the report (Claude Code; codex and antigravity: change nothing) and run
+nothing, and (TESTS-1) treat a spec that tells the worker to run the whole
 test suite in one foreground command, or to prove the whole suite itself, as
 a finding: the whole suite is the control plane's verify, so the spec should
 name the tests to run and say that the whole-suite evidence is the
@@ -1376,14 +1615,24 @@ commander's verify (with and without `--edit`; the author check of
 the criterion ids; the criteria themselves are in the file. Its report is
 `.agent/spec-review.json`: codex answers with `--output-schema`/`-o` in a
 read-only sandbox, antigravity with `--json-schema`/`structured_output`, Claude
-Code writes the file with a shell redirect. The runner validates it exactly as
+Code writes the file with its Write tool, under the same lists, `--permission-mode
+dontAsk` and empty `--setting-sources=` as a Claude code reviewer (see "Claude
+reviewer write scope"), so it can write nothing outside `.agent/`. AGYOUT-1: an antigravity result
+without `structured_output` (missing or null) has its document taken from the
+last JSON object of its response text, as for an antigravity reviewer (see
+"Antigravity reviewers": the rule, the log line, and the reason
+`agy's result carried no structured_output and its response held no JSON object; no spec-review.json was written`
+when there is none); the same for the author check of `spec review confirm`.
+The runner validates it exactly as
 `record` does and writes one `spec_review` event with `source` `reviewer_run`
 and `reviewer_run_id` (the event's `run_id` is the run too). The task's status
 never changes, whatever the run's outcome. `thoth wait --run RUN_ID` reports
 the verdict in `verdict`. An invalid report writes one `spec_review_invalid`
 event (stages `read`, `schema`, `spec`, `coverage`, `started`, `spec_changed`,
 `write`); a spec changed by `update-spec` while the reviewer runs is refused
-the same way (`spec_changed`). Breaking change (RJ-1): you give the profile,
+the same way (`spec_changed`), and the run's `status_change` note reads
+`spec-review.json rejected: REASON` (AGYOUT-1; it said `result.json rejected:`
+before). Breaking change (RJ-1): you give the profile,
 `--model` and `--effort` every time (a spec review continues no attempt, so
 nothing is kept from an earlier one; `--effort` can be left out only for a
 model without an effort setting, such as haiku, or (AGY-1) an agy model whose
@@ -1393,7 +1642,7 @@ write the spec. A crashed or
 cancelled spec reviewer leaves the task where it was, and `spec review start`
 can be run again (the worktree is reused); `resume` refuses a spec reviewer
 run. `start` refuses, writing no run and no event, when `THOTH_RUN_ID` is set,
-when the task is `running`, `pass` or `cancelled`, when any run of the task is
+when the task is `running`, `pass`, `cancelled` or `accepted`, when any run of the task is
 live, when the spec changes while it starts, when `--model` or a needed
 `--effort` is missing, and when `require-reason` is on and no `--reason` is
 given. Its `--json` keys are `ok`,
@@ -1401,7 +1650,9 @@ given. Its `--json` keys are `ok`,
 `risk`, `task_status`, `required_before_dispatch`, `profile`, `model`,
 `worktree`, `worktree_reused`,
 `worktree_moved`, `cleared_stale_report`, `allowed_tools`, `runner_pid`,
-`run_dir`, `effort_requested`, `effort`, `effort_note`, `warnings`
+`run_dir`, `effort_requested`, `effort`, `effort_note`, `mode` (`review`, or
+`edit` with `--edit`), `warnings`; `spec review confirm --json` has `mode`
+`confirm` and adds `confirms_spec_review_id` and `proposed_sha256`
 (Breaking change (RJ-1): `auto`, `auto_reasons` and `live_quota_refresh` are
 gone).
 
@@ -1419,7 +1670,7 @@ The rules:
 
 Preconditions, which refuse and write nothing: `THOTH_RUN_ID` must not be set
 (a run does not review its own spec), and the task must not be `running`,
-`pass` or `cancelled`. A file with a UTF-8 BOM is accepted and a UTF-16 one is
+`pass`, `cancelled` or `accepted`. A file with a UTF-8 BOM is accepted and a UTF-16 one is
 refused, the same as `review record`. If the task's spec changes between the
 read the document was validated against and the write (an `update-spec` in
 between), the record is refused the same way: the review judged the old spec.
@@ -1481,7 +1732,8 @@ name, a missing step, a scope line that was forgotten) costs a whole new
 round. SR-3 lets the reviewer fix those itself and the author of the spec
 confirm the fixes, instead of re-reviewing everything:
 
-1. `spec review start --edit` runs the same read-only reviewer, with one more
+1. `spec review start --edit` runs the same reviewer (it changes no project
+   file and never the spec; a Claude Code one writes only its report), with one more
    section in its prompt: besides judging every criterion it may list
    `edits`, each one `field` (goal, acceptance_criteria, constraints,
    non_goals or excluded_alternatives), `op` (replace, insert or delete; the
@@ -1545,7 +1797,8 @@ confirm the fixes, instead of re-reviewing everything:
    commander can read it, or edit it by hand and `task update-spec` it.
    `dispatch` of a gated task says the edits await the author check.
 3. `spec review confirm` launches the author (use the profile and model that
-   wrote the spec) as another read-only run of the same role, in the same
+   wrote the spec) as another run of the same role that changes no project
+   file (a Claude Code author writes only `.agent/spec-review.json`), in the same
    worktree, with `spec.json`, `proposed.json` and `edits.json` in
    `.agent/spec-review-input/`; `edits.json` holds only the applied edits,
    under their original indices, and the author answers exactly those (a
@@ -1821,7 +2074,13 @@ If the pipeline's process dies (a reboot, a kill), its heartbeat stops and
 `show` reports `stale` after 15 seconds. Start it again with the same
 command: the old one is recorded as stopped (`stale`) and the new one
 attaches to the live run or continues from `in_review`. `pipeline stop` on a
-stale pipeline settles it at once.
+stale pipeline settles it at once. A pipeline's pid is recorded together
+with the process's start as the operating system reports it, so once the
+operating system has handed that pid to another process (another thoth
+command, say), the pipeline still counts as dead: the stop's summary then
+says the pid now belongs to another process. A pipeline recorded by a thoth
+from before this change has no start and keeps the old rule: it counts as
+alive while its pid runs this thoth's program.
 
 While a pipeline runs, it owns its task: `dispatch`, `review start`,
 `review confirm`, `review record`, `resume`, `task update-spec`,
@@ -1952,7 +2211,7 @@ guards), and when `--reason` is empty. `--json` prints
 `{"ok": true, "task_id", "previous_status", "status": "cancelled", "reason"}`.
 
 `task close` then removes the clean worktrees of this task and of every other
-`pass` or `cancelled` task (see "Worktree cleanup"); the branches stay until
+`pass`, `cancelled` or `accepted` task (see "Worktree cleanup"); the branches stay until
 the next `task create` or `worktrees prune` deletes the merged ones. A
 worktree with uncommitted changes is kept, listed in the output (`--json`:
 `worktrees.kept`) and recorded in a `worktree_kept` event. `cancel` stays a
@@ -1994,7 +2253,13 @@ It also leads with the delivery's brief (BRIEF-1): `--json` adds `brief`,
 `brief_source` (`worker` when the worker's result.json has a non-blank string
 `brief`, otherwise `summary`) and `brief_truncated`; the human output prints
 `brief: ...` above `summary:`, and when the brief was cut at 1,000 characters,
-a line naming this command for the full text. Ask a document task's worker
+a line saying so (`(cut at 1000 chars; full text: thoth task result TASK --run
+RUN)`). (SMALL-21) That `--run` form, the command every such line names,
+shows the whole brief of that run's newest delivery, masked and never cut
+(`--json` has all of it and `brief_truncated: false`), read from the
+`result_ingested` event, so it stays readable after `task accept` and after
+the worktree is gone. The form without `--run` still cuts the brief at 1,000
+characters (`brief_truncated: true` when cut). Ask a document task's worker
 for a brief that names the documents it wrote; the summary and claims are
 still shown whole, before and after `task accept`.
 
@@ -2066,7 +2331,26 @@ or `accepted` task). Each candidate is a
 - some local branch contains its `HEAD` (`unreachable_head` otherwise - a
   commit only that directory reaches would be lost with it).
 
-A git command that fails on the directory keeps it as `git_error`. When all
+A git command that fails on the directory keeps it as `git_error`.
+(WTLEFT-1) Before the other checks (SMALL-21) (right after the worktrees-directory
+and running-verify checks) the sweep reads git's list of worktrees (`git
+worktree list --porcelain -z` in the main tree; an entry counts when it names
+the same folder once both are resolved by the file system). (REVFIX-3) The
+list is read NUL-delimited, each path byte for byte, so a worktree whose path
+holds a newline is found like any other; a git older than 2.36 refuses `-z`
+(exit 129), and then the line listing is read as before, where such a path
+stays unmatched. The same reading serves the baseline sweep, the `--exe-pin
+path` refusal of `checks add` and `checks approve`, and the branch cleanup's
+check for checked-out branches. A folder that
+list does not have is never handed to git, which removes only a worktree it
+lists, and, unless it is the leftover of a failed removal described below, it
+is kept as `git_error` and left untouched: the sweep runs only `git status
+--porcelain` in it, to choose the detail, which is git's message when that
+fails (git cannot read the folder, for example because its registration was
+deleted by hand) or `git does not list it as a worktree of this repository`
+when it works (a repository of its own, such as a clone put there; changes
+in it do not matter). When the list cannot be read, everything goes on as
+before WTLEFT-1 and Thoth deletes nothing itself. When all
 three hold, Thoth first removes every directory symlink or junction inside it
 (a `node_modules` junction, for example), as a link entry and without
 following it, so what the link points to is never touched: on 2026-10-14 a
@@ -2080,8 +2364,31 @@ entry cannot be read, inspected or removed, the directory is kept as
 `link_unremovable` (the detail names the entry and the error), that entry
 stays, and nothing else is done to the directory - no git, no recursive
 delete. Then
-Thoth runs `git worktree remove --force`: it never deletes a directory
-itself, never deletes a commit, and never runs `git gc`. Removing a
+Thoth runs `git worktree remove --force`: a worktree git still lists is
+removed only by git, and Thoth never deletes a commit and never runs `git
+gc`. (WTLEFT-1) Thoth deletes a folder itself only once git has dropped it
+as a worktree. In the same sweep, when all three hold: the list read when
+the sweep met the folder had it, `git worktree remove --force` then failed
+with the folder still there, and the list read again right after the failure
+no longer has it (git stopped part way and had already taken the worktree off
+its list and deleted its administration, so git can no longer remove what is
+left). Thoth then removes the directory links inside again, the same way, and
+deletes the folder; that is reported as a normal removal. In a later sweep,
+for a folder the list does not have, on the newest `remove_failed` record of
+that folder (with no `worktree_removed` after it; other kept reasons in
+between do not matter), which must be one of two: one that says git had
+dropped it (`git_dropped` true), while the folder holds no repository of its
+own (no `.git`, or a `.git` file naming a folder that does not exist); or one
+written by a thoth before WTLEFT-1 (no `git_dropped`), while the folder's
+`.git` is a file naming a folder that does not exist directly in this
+repository's worktree administration (`.git/worktrees`), the shape a part-way
+removal leaves. Such a sweep runs no git command on the folder: it removes
+the directory links inside and deletes it, reported as a removal whose
+`head` and `branch` come from the record (both null when the record has none;
+the human line then ends `(task T, head unknown)`). A record with
+`git_dropped` false (git still listed the folder after the failure, as for a
+locked worktree, or could not be asked) never lets a sweep delete it, even
+once its registration has been removed by hand. Removing a
 directory never deletes its branch (merged branches go separately, see
 "Branch cleanup" below). A directory that no longer exists is skipped without
 an event; every sweep runs `git worktree prune`, so git forgets it.
@@ -2167,15 +2474,32 @@ reason, or remove it:
   held open on Windows, a directory the user cannot delete from); `detail`
   says why. Its record stays, so the next sweep tries again. The human line
   of `worktrees prune` carries the whole `detail` after ` - `, each line
-  break (with the white space around it) written as `; `.
+  break (with the white space around it) written as `; `. (SMALL-20) A
+  checkout the sweep cannot look at once it has taken the lock (for
+  example, `baseline-worktrees` without the permission to look inside) is
+  kept this way too, with `detail` `reading PATH failed: ERROR`: nothing is
+  deleted, its record stays, and a later sweep that can look at it removes
+  it as a leftover. Only a checkout that is not there counts as gone.
 - `no_owner_record`: a Thoth-shaped checkout git lists that has no record,
   made by a Thoth before SWEEP-1 (or one whose record could not be made).
   Never touched: an older thoth may still be running in it. Once none is, run
-  `git worktree remove --force PATH` yourself.
+  `git worktree remove --force PATH` yourself. (REVFIX-2) A Thoth-shaped
+  checkout without a record that the sweep cannot look at (only one that is
+  not there counts as gone) is kept this way too, with `detail` `reading PATH
+  failed: ERROR` in place of the removal advice on the human line: nothing is
+  deleted and no record is written.
 - `not_thoth_checkout`: anything else in the folder (a file, a directory
   Thoth did not make). Never touched.
 
-Records left with no checkout are deleted when nobody holds them. No event is
+Records left with no checkout are deleted when nobody holds them (SMALL-20:
+only when the checkout is not found; one that cannot be looked at keeps its
+record). (REVFIX-3) The command's own cleanup follows the same rule: when it
+ends (or making its checkout fails) it deletes its record only when the
+checkout is not found. A checkout it cannot look at (its check took the
+search bit off `baseline-worktrees`, say) keeps its record, unlocked, so the
+next sweep that can look at it removes it as a leftover; it used to lose its
+record and stay for good as `no_owner_record`. The command's output, exit
+code and `kept the temporary worktree` warning are unchanged. No event is
 written for any of this.
 
 (SMALL-11, additive.) A worktree that a running `thoth verify RUN` (not
@@ -2190,10 +2514,26 @@ not change. A verify that was killed holds nothing (the hold is a file lock the
 system releases with the process), so the next sweep removes the worktree.
 On Windows the check the killed verify started is not ended with it and can
 still be running with the worktree as its working directory, and Windows does
-not delete such a folder: that sweep keeps it as `remove_failed`, after git
-has already emptied it and dropped it from its worktree list, so later sweeps
-keep the empty folder as `git_error` until you delete it yourself (see
-"Windows file locks").
+not delete such a folder: that sweep keeps it as `remove_failed` (git has
+already emptied it and dropped it from its worktree list, and Thoth's own
+delete fails too), and the first sweep after the check has ended deletes it
+(WTLEFT-1; see "Windows file locks").
+
+(REVFIX-3, behaviour change.) A sweep looks at the verify holds before its
+checks; a verify that took its hold after that look used to lose its worktree
+under its checks. Now each worktree has one lock, an empty file ending in
+`.sweep` in the repository's `verify-holds/` folder (never counted as a hold),
+held with a file lock the system releases with the process. Every sweep keeps
+its first look and its checks; only when they say the worktree may go does it
+take the lock (waiting at most 5 seconds), look at the holds again, and remove
+the worktree (or delete a leftover, as above) while it holds the lock. A hold
+it sees then keeps the worktree as `verify_running` as before; a lock a verify
+kept for 5 seconds keeps it as `verify_running` with the detail `a thoth
+verify is taking its hold on this worktree`, and a lock that cannot be made
+with `could not take the worktree's lock: ERROR`. A `thoth verify RUN` takes
+the same lock while it takes its hold, and refuses when a sweep is removing
+the worktree (see "Selective verification"). A sweep or verify that was killed
+holds nothing.
 
 None of these sweeps runs when `THOTH_RUN_ID` is set (a worker or reviewer
 must not remove other tasks' worktrees; `worktrees prune` refuses), or when
@@ -2206,15 +2546,33 @@ directory kept for the same reason again (every `task create` looks at it)
 adds no new event. Branches work the same way: each deletion writes
 `branch_deleted`, each kept branch `branch_kept`, once per branch and reason.
 `thoth events --task TASK` or `thoth worktrees prune --json`'s `kept` and
-`kept_branches` show what is waiting for you.
+`kept_branches` show what is waiting for you. (WTLEFT-1) A `remove_failed`
+event also records `git_dropped` (true when git had dropped the folder from
+its worktree list after the failed removal), and the `head` and `branch` the
+folder had. That `git_dropped` (for an event of a thoth before WTLEFT-1, which
+has none, the folder's shape) is what lets a later sweep finish the removal.
+A `remove_failed` is written again when its `git_dropped` differs from the
+newest record's, so a `git_dropped` true is never hidden behind an older one.
 
-**Windows file locks.** A file still held open (an editor, a dying process)
-makes `git worktree remove --force` fail: the directory is kept as
-`remove_failed`, and the next sweep tries again. If git managed to delete
-part of the directory first, the next sweep sees the missing files as deleted
-and keeps it as `uncommitted_changes`. Either way, close whatever holds the
-files and run `git worktree remove --force PATH` yourself, then
-`thoth worktrees prune` (or `git worktree prune`).
+**Windows file locks.** (WTLEFT-1) A file still held open (an editor, a dying
+process), or a process working in the folder, makes `git worktree remove
+--force` fail. When git refused before touching anything and still lists the
+worktree (a locked worktree behaves the same way), it is kept as
+`remove_failed` with git's message, untouched, and the next sweep runs the
+checks and git again. When git stopped part way, it had already dropped the
+worktree from its list and deleted its administration, and could not remove
+what is left; until WTLEFT-1 later sweeps then kept that folder as
+`git_error` for ever. Now the same sweep deletes the folder itself; when that
+fails too (the file is still held), it is kept as `remove_failed` with both
+errors (git's message, then `; deleting the directory failed: ` and the
+error), and every later sweep tries to delete it again and reports it as
+removed once it can. Close whatever holds the files, then run `thoth
+worktrees prune`. What is left for you: a folder kept as `git_error` that git
+does not list is one Thoth will not delete, because no removal of it failed
+on record, its record says git still listed it after the failure, its record
+is an older thoth's and the folder no longer has the `.git` file such a
+leftover has (git deleted it before it stopped), or it is a repository of its
+own. Look inside and delete it yourself.
 
 **Uncommitted changes.** Commit them on the task's branch, delete them, or
 drop them together with the directory with `git worktree remove --force PATH`.
@@ -2223,9 +2581,9 @@ Thoth itself never forces a dirty directory away.
 **After removal.** `thoth verify RUN` on a removed worktree exits 1 with
 `the worktree for run ... is gone`; run it with `--at-base`, or run the checks
 in the main working tree after merging the branch. `thoth checks approve --run
-RUN` fails as well, with git's message that it cannot run in a directory that
-does not exist; run `thoth checks approve` in the merged main working tree
-instead.
+RUN` fails as well (exit 1, on Linux with `No such file or directory (os error
+2)`, since git cannot be started in a directory that no longer exists); run
+`thoth checks approve` in the merged main working tree instead.
 
 ## Properties worth keeping
 
@@ -2256,8 +2614,13 @@ a deliberate decision:
   deciding one task's status between them.
 - **A verdict is only applied to the state it judged** — see "The reviewer"
   above.
-- **The reviewer cannot write.** A detached worktree plus
-  `Bash,Read,Glob,Grep`, with no `Write`/`Edit`/`NotebookEdit`.
+- **The reviewer writes only under `.agent/`.** A Claude reviewer's Write and
+  Edit are pre-approved only for `./.agent/**`, its Bash only for the
+  `thoth evidence show` command its prompt gives, `--permission-mode dontAsk`
+  refuses everything else, and `--setting-sources=` keeps the profile's and the
+  worktree's settings files from adding rules (see "Claude reviewer write
+  scope"); no `NotebookEdit`. Codex reviewers run in a read-only sandbox and
+  antigravity reviewers have no shell or writing tool.
 - **`thoth hook` never fails a run.** It always exits 0, prints nothing,
   opens no database.
 
@@ -2316,6 +2679,25 @@ event; each row there has `would_refuse`, a `reason` when it would, and
 
 `verify` refuses a run that is not terminal (`queued` or `running`): nothing is
 executed or recorded for a run that might still change.
+
+(REVFIX-3, behaviour change.) Before anything else, a `verify` that runs in
+the run's worktree (not `--dry-run`, not `--at-base`) holds that worktree
+against the worktree sweeps (see "Worktree cleanup"): it takes the worktree's
+lock, waiting at most 5 seconds, and keeps it only while it looks whether the
+worktree is there and takes its hold. Two refusals come from this, each exit
+1 with nothing run or recorded (no check, no evidence, no `verify_ran` event,
+nothing on stdout, and no worktree sweep of its own afterwards):
+
+- `the worktree for run RUN is being removed by a worktree sweep (PATH), so
+  there is nowhere to re-run; no check was run`: a sweep kept the lock for 5
+  seconds, because it is removing the worktree.
+- `could not hold the worktree for run RUN (PATH) against the worktree sweeps:
+  ERROR; no check was run`: the lock or the hold could not be made (until now
+  such a verify ran without a hold).
+
+With `--json` each is one `{"ok":false,"error":...}` line on stderr. A
+worktree that is not there still gets `the worktree for run RUN is gone
+(PATH), so there is nowhere to re-run`, after the same refusals as before.
 
 **The five shells.** Each check runs with the shell it was added with:
 
@@ -2731,8 +3113,10 @@ thoth checks remove py
   judge `stale` the same way `verify` does.
 - With `THOTH_RUN_ID` set (inside a worker or reviewer) `add`, `approve` and
   `remove` refuse and write nothing.
-- A task spec may list ids in `checks`; ids that are missing or not approved only
-  produce a warning at `task create`. `verify` then runs exactly those ids (or
+- A task spec may list ids in `checks`. An id that is not in the catalogue is
+  refused at `task create` (spec lint `unknown_check`, exit 1; not checked while
+  the catalogue is empty), and an id that is in the catalogue but not approved
+  only produces a warning. `verify` then runs exactly those ids (or
   the whole catalogue when the spec lists none) and refuses any that is missing,
   unapproved or no longer matches its fingerprint; see "Selective
   verification". The worker's prompt lists the approved checks that apply, in a
@@ -2853,10 +3237,11 @@ both.
 another in the spec's order, and the whole catalogue when the spec lists
 none. So a spec that lists `test` must list `test-process` too, or verify does
 not run the process group. On a machine where `test-process` is not
-registered yet, a spec that lists it gets `unknown_check` from
-`thoth spec lint`, and verify records that check as refused: its entry in
-`results` has `exit_code` null and an `error` saying it is not in the
-catalogue.
+registered yet, `thoth spec lint` and `thoth task create` refuse a spec that
+lists it (`unknown_check`, exit 1): register and approve the check first. A
+check removed from the catalogue after the task was created is recorded by
+verify as refused: its entry in `results` has `exit_code` null and an `error`
+saying it is not in the catalogue.
 
 The public repo's CI (`.github/workflows/ci.yml`) runs the same two groups:
 the process group runs after the main group whenever the main group ran, red
@@ -3005,7 +3390,7 @@ knows), `reason`, `step_index`, `conversation_id`, `received_at`; see
 "Antigravity workers"),
 `secret_redacted` (RD-1: an exit that hands content over once masked a
 secret; detail: `exit` (`evidence_show` | `review_packet` | `review_input` |
-`prompt` | `spec_review_input` | `handoff`),
+`prompt` | `spec_review_input` | `review_fix_input` | `handoff`),
 `kinds` (kind to count), `evidence` (the codes involved); never the content;
 see "Secret masking"),
 `run_quota` (roughly how many points of the five-hour and weekly windows an
@@ -3021,11 +3406,13 @@ see "Worker tool lock, and the usage events"),
 `handover`, `handover_skipped` and `handover_failed` (Breaking change (RJ-1):
 no longer written, since the runner's handover on quota is gone; older events
 stay and `thoth events` still lists them; so is `auto_pick`),
-`launch_choice` (one per `dispatch`, `review start` and `spec review start`,
+`launch_choice` (one per `dispatch`, `review start`, `review confirm`,
+`spec review start` and `spec review confirm`,
 on the new run, after `handoff_written`; what was launched and why; Breaking
 change (RJ-1): detail is exactly
 `role` (`reviewer` for `spec review start` too), `source` (`dispatch`,
-`review_start` or `spec_review_start`), `task_type` and `difficulty` (the
+`review_start`, `review_confirm`, `spec_review_start` or
+`spec_review_confirm`), `task_type` and `difficulty` (the
 task spec's labels as written, null when absent), `risk`, `actual` (`{profile,
 model, effort_requested, effort}`), `inherited` (`{model, effort}`: kept from
 the previous run of the same attempt), `previous_run`, `reason`,
@@ -3050,13 +3437,22 @@ removing it does not delete its branch; detail: `task_id`, `path`, `kind` (`work
 `spec_review`),
 `head`, `branch` (null for a detached review worktree), `task_status`,
 `source` (`runner`, `review_record`, `task_close`, `task_accept`,
-`task_create` or `worktrees_prune`); see "Worktree cleanup"),
+`task_create`, `worktrees_prune` or, SMALL-11, `verify`); see "Worktree cleanup"; (WTLEFT-1)
+`head` and `branch` are both null for a leftover deleted on a
+`remove_failed` record that has none, one a thoth before WTLEFT-1 wrote),
 `worktree_kept` (WT-1: a finished task's worktree directory was kept; detail:
 `task_id`, `path`, `kind`, `reason` (`outside_worktrees_dir`,
 `uncommitted_changes`, `unreachable_head`, `git_error`, `remove_failed`,
 `link_unremovable` or, SMALL-11, `verify_running`), `detail`, `task_status`,
 `source` (also, SMALL-11, `verify`); written once per path
-and reason, not on every sweep),
+and reason, not on every sweep; (WTLEFT-1) a `remove_failed` one also has
+`git_dropped` (true when git listed the folder when the sweep met it and no
+longer did after the failed removal, or when a later sweep could not delete a
+leftover whose record already said so; false when git still listed it or
+could not be asked), `head` (the head read before git ran; a later sweep's
+copies the record's, null when that has none) and `branch` (null for a
+detached worktree), and is written again when its `git_dropped` differs from
+the newest record's),
 `branch_deleted` (a finished task's merged local branch was deleted by
 `worktrees prune` or `task create`; detail: `task_id`, `branch`, `tip`,
 `merged_by` (`ancestor` or `cherry`), `task_status`, `source`; see "Branch
@@ -3253,6 +3649,10 @@ runner writes the prompt to a file and agy gets a short sentence that names it
 (see "Antigravity workers"; SMALL-16). Any other command line over 30,000
 UTF-16 units is not started: the run is settled `failed` and its `error_text`
 starts with `command line too long:` and gives the length (W3, 2026-10-06).
+(REVFIX-3) Both the file and the cap are decided on the command line the
+runner starts, after a Windows npm shim has become `node.exe` and its script,
+so an agy launched through a shim no longer fails this way when only the
+shim's extra length pushed it over.
 
 **The evidence index is empty and the worker says so.** The hook appends to
 `inbox\hooks.jsonl` and the runner drains it once a second, so the index can lag
@@ -3364,19 +3764,25 @@ Nine smaller ones worth knowing:
 
 ## Phase 2 limits
 
-No Presenter, no Auditor, no automatic cross-provider audit, no hooks for codex or gemini,
-no `PreToolUse` wrapper, no `gc` (worktrees, blobs and evidence rows are all
-append-only), no daemon, no sandbox. `thoth verify` is manual: nothing runs it
-automatically on a High Risk task yet.
+No Presenter, no Auditor, no automatic cross-provider audit, no hooks for codex,
+no `gc` for blobs and evidence rows (both append-only; finished tasks'
+worktrees are removed, see "Worktree cleanup"), no daemon, no sandbox.
+`thoth verify` runs automatically only inside `thoth pipeline`; otherwise it
+is manual.
 
 ## Worker tool lock, and the usage events
 
 A worker (implementer or reviewer) gets **only** the tools named in
-`--allowed-tools` (default `Bash,Read,Write,Edit,Glob,Grep`; a reviewer gets
-`Bash,Read,Glob,Grep`) and **no MCP servers**. The Claude Code adapter passes
-the list twice: `--allowedTools` (auto-approve) and `--tools` (the real
-whitelist of built-in tools), plus `--strict-mcp-config` with no `--mcp-config`,
-so the account's claude.ai connectors are not loaded. Without this a worker
+`--allowed-tools` (default `Bash,Read,Write,Edit,Glob,Grep`) and **no MCP
+servers**. The Claude Code adapter passes an implementer's list twice:
+`--allowedTools` (auto-approve) and `--tools` (the real whitelist of built-in
+tools), plus `--strict-mcp-config` with no `--mcp-config`, so the account's
+claude.ai connectors are not loaded. A Claude reviewer or spec reviewer gets
+two different lists instead — `--tools Read,Glob,Grep,Bash,Write,Edit` and an
+`--allowedTools` of Read, Glob and Grep plus one Bash rule for the
+`thoth evidence show` command and Write and Edit rules for `./.agent/**` —
+with `--permission-mode dontAsk` and `--setting-sources=` (see "Claude
+reviewer write scope"); an implementer gets neither flag. Without this a worker
 could launch subagents (the `Agent` tool), browse (`WebFetch`, `WebSearch`),
 schedule (`Cron`) and use the account's MCP tools. When a task truly needs one
 more tool, add it: `--allowed-tools Bash,Read,Write,Edit,Glob,Grep,WebFetch`.
@@ -3384,7 +3790,9 @@ An empty `--allowed-tools ""` skips both flags (unverified harness behaviour).
 A research task's implementer (spec `task_type` `research`, and no other type)
 is stored with `WebFetch` and `WebSearch` appended to the given list (not twice
 if already there; an empty list stays empty), so it can read the web for its
-sources; still no MCP servers. Its reviewers do not get them.
+sources; still no MCP servers. Its reviewers get them too (a research task's
+review is a source check, see "Source check for research tasks"); a spec
+reviewer never does.
 Claude is launched with `-p` and no prompt argument: the prompt goes to its
 stdin, which the runner closes once it is written (W3, 2026-10-06).
 
@@ -3395,7 +3803,7 @@ the runner writes the third as an implementer run settles:
 |---|---|---|
 | `run_usage` | once per launch that reaches a result line (a run retried after a transient failure or continued by `thoth resume` has one per such launch; readers take each run's newest) | `models`: object model id → output tokens (null when the harness gave no `modelUsage`); `subagents_spawned`: integer (null when the harness gave no `subagent_stats`) |
 | `subagents_spawned` | additionally, only when `subagents_spawned` > 0 | `spawned`: the count; `note`: a fixed sentence |
-| `run_quota` | written by the runner for every implementer and every reviewer run (since DT-1) of a claude-code or codex profile, after the stream ends and before the run's final `status_change`, whatever the outcome (completed, failed or interrupted; a resumed run writes another, and readers take each run's newest). Never for an antigravity run | `window`: always `five_hour`; `start_percent`, `end_percent`: the first and last reading of that window during the run, in percent; `points`: `end_percent` minus `start_percent`, in percentage points; all three are numbers rounded to two decimals, or all three null when either end has no reading or the two readings have different reset times (the window reset mid-run; reset times up to 600 seconds apart count as the same window, because codex shifts the reset time by a few seconds at the start of a window, and only one end having a reset time counts as different); one reading counts as both ends, so `points` is 0. `source`: `claude_stream` (the `five_hour` entry of `windows` in the run's own `rate_limit_warning` events, `utilization` × 100) or `codex_rollout` (the `used_percent` of the 300-minute window of the general bucket - `limit_id` `codex` or absent - in the `token_count` lines of the rollout file under `<config_dir>/sessions/` whose name contains the run's thread id). Since DT-1 three more keys, none of the five above changed: `seven_day`: an object with `start_percent`, `end_percent` and `points`, the same numbers for the weekly window (the `seven_day` entry of `windows` for Claude, the 10080-minute window of the general bucket for codex; judged on its own, so a five-hour reset mid-run does not null the weekly numbers); `reliable`: a boolean; `unreliable_reasons`: an array of strings, `[]` when `reliable` is true, in this order: `shared` (the operator marked the run's profile with `thoth profile set-shared`), `shared-check-failed` (the mark could not be read), `overlap:<run_id>` (once for each other Thoth run of the same account, in any registered repo, any role and any status, whose time interval overlaps this run's; a run with no end time counts as still running; ordered by run id), `overlap-check-failed:<repo_id>` (that repo's state database exists but could not be looked at, opened or queried - a repo whose state database does not exist is skipped - or, for the run's own repo, the run's own row could not be re-read for its start time; counted against the run). A run with `reliable: false` keeps its numbers; readers decide. A rough estimate, see below |
+| `run_quota` | written by the runner for every implementer and every reviewer run (since DT-1) of a claude-code or codex profile, after the stream ends and before the run's final `status_change`, whatever the outcome (completed, failed or interrupted; a resumed run writes another, and readers take each run's newest). Never for an antigravity run | `window`: always `five_hour`; `start_percent`, `end_percent`: the first and last reading of that window during the run, in percent; `points`: `end_percent` minus `start_percent`, in percentage points; all three are numbers rounded to two decimals, or all three null when either end has no reading or the two readings have different reset times (the window reset mid-run; reset times up to 600 seconds apart count as the same window, because codex shifts the reset time by a few seconds at the start of a window, and only one end having a reset time counts as different); one reading counts as both ends, so `points` is 0. `source`: `claude_stream` (the `five_hour` entry of `windows` in the run's own `rate_limit_warning` events, `utilization` × 100) or `codex_rollout` (the `used_percent` of the 300-minute window of the general bucket - `limit_id` `codex` or absent - in the `token_count` lines of the rollout file under `<config_dir>/sessions/` whose name contains the run's thread id). Since DT-1 three more keys, none of the five above changed: `seven_day`: an object with `start_percent`, `end_percent` and `points`, the same numbers for the weekly window (the `seven_day` entry of `windows` for Claude, the 10080-minute window of the general bucket for codex; judged on its own, so a five-hour reset mid-run does not null the weekly numbers); `reliable`: a boolean; `unreliable_reasons`: an array of strings, `[]` when `reliable` is true, in this order: `shared` (the operator marked the run's profile with `thoth profile set-shared`), `shared-check-failed` (the mark could not be read), `overlap:<run_id>` (once for each other Thoth run of the same account, in any registered repo, any role and any status, whose time interval overlaps this run's; a run with no end time counts as still running; ordered by run id), `overlap-check-failed:<repo_id>` (that repo's state database exists but could not be looked at, opened or queried - a repo whose state database does not exist is skipped - or, for the run's own repo, the run's own row could not be re-read for its start time; counted against the run). A run with `reliable: false` keeps its numbers; readers decide. (SMALL-19) Every reading is held to 0-100 before the numbers are taken, for both sources and both windows: a codex `used_percent` of 104 counts as 100 and -1 as 0; events written before keep what they stored. A rough estimate, see below |
 
 `run_quota` is a rough estimate, not a meter: codex reports `used_percent` as
 whole percents, and any other work on the same account during the run (another
@@ -3403,6 +3811,10 @@ run, the user's own session) counts toward the same window. `thoth models`
 sums each run's newest `points` into `quota_points` (see "Model inventory and
 scores"); since DT-1 it only counts the runs whose newest event is `reliable`,
 and the weekly `seven_day.points` the same way into `quota_points_weekly`.
+(SMALL-19) A reading outside 0-100 (codex has reported a `used_percent` above
+100) is held at 0 or 100 before the points are taken, so `start_percent` and
+`end_percent` stay within 0-100; events written before this change keep what
+they stored.
 
 ### Token kinds
 
@@ -3651,8 +4063,8 @@ Known limits:
 For research tasks this is a source check with the source-check schema and
 `-c web_search="live"`, retaining the read-only sandbox (see "Source check for research tasks").
 
-`review start TASK --profile codex-a --model gpt-5.6-luna` runs the review on
-codex. The model rule is the implementer's: a Claude name, or no `--model` at
+`review start TASK --profile codex-a --model gpt-5.6-luna --effort medium` runs
+the review on codex. The model rule is the implementer's: a Claude name, or no `--model` at
 all, is refused before anything is created. Everything outside the reviewer
 process is unchanged: the detached review worktree, the stale-report clearing,
 the task staying `in_review`, and the ingest of `.agent/review.json` with every
@@ -3825,9 +4237,15 @@ whole file with your file tool before anything else, then do what it says. It
 is your complete task.` A shorter prompt stays on the command line and writes no
 file; the file is not in the candidate commit; any other argument that makes
 the line too long still settles the run `failed` at once, before agy is
-started. No environment variable is set
-for agy and `HOME` is left untouched: agy keeps its login in the system keyring
-and has no variable that moves its data directory. The profile's `config_dir`
+started. (REVFIX-3, behaviour change.) "The command line" is the one the
+runner starts: on Windows, when agy is an npm shim (`agy` with no `agy.exe`
+on PATH, or `THOTH_AGY_BIN` at the shim), the runner first turns it into
+`node.exe`, the shim's script and the arguments, and only then decides on the
+file and checks the cap; elsewhere the line stays as built. Such a launch
+whose built line fitted but whose started line did not used to fail with
+`command line too long:`. Thoth sets only `THOTH_RUN_ID` and `THOTH_EXE` for agy, as for
+every worker; `HOME` is left untouched and no variable moves agy's data
+directory: agy keeps its login in the system keyring. The profile's `config_dir`
 (normally `~/.gemini/antigravity-cli`) is used only to find the transcript
 below. The prompt is Claude Code's: agy can commit in a linked worktree,
 so the worker commits its own work and thoth commits nothing
@@ -3859,7 +4277,9 @@ checks stores that list on the profile (`global.db` schema 4,
 `profiles.models_seen_at`), keeping the stored one when the check read no
 such line, and a failed write is one `warning:` line on stderr. `thoth
 profile check ID` is the way to read it again by hand; `thoth models` shows
-it with the time it was read (`agy_models`). `dispatch`, `review start`,
+it with the time it was read (`agy_models`). With `live-quota` on,
+`recommend` and `models` also read it again on their own when it is missing
+or 24 hours old (IMP-C8, see "Model inventory and scores"). `dispatch`, `review start`,
 `spec review start` and `resume` still refuse the four Claude aliases
 (`haiku`, `sonnet`, `opus`, `fable`), an empty name and every codex model at
 their model-rule step, now listing the stored slugs (or `no model list
@@ -3935,7 +4355,9 @@ A research task's implementer (spec `task_type` `research`, and no other type)
 is stored with `search_web` and `read_url_content` appended to that list (not
 twice if already there; an empty list stays empty), so the policy lets it
 search and read web pages. `browser_subagent` and `invoke_subagent` stay off
-the list, and reviewers keep `AGY_REVIEWER_TOOLS`.
+the list; a research task's reviewer gets `AGY_REVIEWER_TOOLS` plus
+`search_web` and `read_url_content`, and a spec reviewer keeps
+`AGY_REVIEWER_TOOLS` alone.
 
 For every tool call agy runs `thoth hook --agy-pre` with the call on stdin.
 A tool on the list is allowed; anything else, or a payload or policy the hook
@@ -4161,18 +4583,49 @@ clippy and `tests/install_scripts.rs` only. It gets no new tool.
 **Its verdict is the result line's `structured_output`.** The launch is:
 
 ```
-agy -p <prompt> --output-format stream-json --model <model>
-  --dangerously-skip-permissions --json-schema <run dir>\review-schema.json
+agy -p <prompt> --output-format stream-json --model <model> [--effort <level>]
+  --dangerously-skip-permissions --print-timeout <N>s
+  --json-schema <run dir>\review-schema.json
 ```
 
 with the review worktree as cwd and no `--conversation`. `review-schema.json`
 is the same strict schema the codex reviewer gets. agy has no output-file flag,
 so when the `result` line has `status: "SUCCESS"`, agy exited 0 and the line
 carries a `structured_output` object, the runner writes that object (pretty
-JSON) to `.agent/review.json` and ingests it with the unchanged rules. A
-result without `structured_output` writes nothing, and the ingest records
-`review_invalid` with `stage: "read"`; the task settles `unverified`, as for
-any malformed report.
+JSON) to `.agent/review.json` and ingests it with the unchanged rules.
+
+AGYOUT-1: when `structured_output` is missing or null (agy 1.5.14 was seen
+leaving it out with the answer only in `response`), the runner takes the
+document from the result's `response` text. From the start, at each `{` it
+tries to read one JSON value beginning there: a complete object is a candidate
+and the scan goes on after its end (an object nested in a candidate, or a `{`
+inside one of its strings, is never a candidate of its own); anything else
+(unfinished or malformed) and the scan goes on one character after that `{`.
+The document is the **last** candidate, compact or pretty-printed, between
+prose or code fences; text after it is ignored. Arrays, strings and numbers
+are never the document, but an object inside an array is a candidate. A
+complete object inside an unfinished one is a candidate too, so a final answer
+cut off after one of its inner objects gives that inner object, which then
+fails validation (`stage: "schema"`): Thoth never goes back to an earlier
+answer. The document is written and ingested exactly as a `structured_output`
+object, and the run's `runner-error.log` gets one line `agy reviewer run
+RUN_ID: structured_output was missing; review.json was taken from the last
+JSON object in the response text`. When the response is missing, not a string
+or holds no object, nothing is written and the ingest records `review_invalid`
+with `stage: "read"` and the reason `agy's result carried no structured_output
+and its response held no JSON object; no review.json was written` (`source`
+`author_check` for a `review confirm` run); the task settles `unverified`, as
+for any malformed report (a `review confirm` run leaves it `in_review` with the
+fix still pending). The same holds for `review confirm` and a source check. A
+`structured_output` that is present but not an object is not replaced by the
+response: it keeps the log line `structured_output is a JSON TYPE, not an
+object; no review written` and the reason `could not read review.json at
+PATH: ...`, because a present `structured_output` is agy's schema-constrained
+answer.
+
+A reviewer's refused document (any harness) gives the run's `status_change`
+note `review.json rejected: REASON`, after the `review verdict UNVERIFIED: `
+prefix when there is one (AGYOUT-1; it said `result.json rejected:` before).
 
 Its `read_file` steps are not evidence. It reads files instead of running
 `evidence show`, so (EVOPEN-1), as for a codex reviewer (see "Codex
@@ -4403,6 +4856,15 @@ the automatic refresh asks only agy and codex; Thoth stores the readings). A win
 
 - `thoth profile usage [ID] [--refresh] [--json]`: each profile's last known quota
   windows (`five_hour`, `seven_day`, ...), its live runs and its status.
+  Behaviour change (IMP-C9): every percentage in the human output is the
+  used share, and says so. A window line reads
+  `  five_hour: 42.0% used resets_at=2100-01-01T00:00:00Z observed_at=... source=... reset_since_observed=false`
+  (an agy window adds ` group=GROUP`); an extra bucket's window line is the
+  same with the `limit_id` in front (`  base_model_inference seven_day: 42.0% used resets_at=...`).
+  `recommend`'s reason for a reset window reads `five_hour: was 52% used at T,
+  reset at R (counts as 0%)`, and the report page shows `已用 N%` on each
+  window meter and extra-bucket line and `上次讀到已用 N%` for a reset window.
+  No `--json` key or number changes.
   - Claude profiles: the newest `rate_limit_warning` event per window, across
     every registered repo. Each event's `windows` array holds every window
     the harness reported (five-hour and weekly alike); an event written
@@ -4589,7 +5051,8 @@ the automatic refresh asks only agy and codex; Thoth stores the readings). A win
   after codex answers it gets up to 5 more seconds to exit on its own. A codex
   profile with a queued or running run is `skipped_live_run`. A refresh never
   blocks the command: a failed, timed-out or skipped profile ranks with the
-  reading stored before, and each failure gives one warning, either
+  reading stored before, and each failure gives one warning on stderr
+  (IMP-C6: not with `recommend --json`, whose document carries it), either
   `live quota refresh for ID failed: ERROR; ranking with the previous reading`
   or, for a profile with no reading, `live quota refresh for ID failed: ERROR;
   ranking without a quota reading`. Nothing is refreshed when the switch is
@@ -4599,6 +5062,10 @@ the automatic refresh asks only agy and codex; Thoth stores the readings). A win
   "skipped": null | "off" | "worker", "results": [{"profile_id", "status",
   "error"}]}`, where `status` is `refreshed`, `failed` or `skipped_live_run`
   and only due profiles are listed.
+  The same switch also lets `recommend` and `thoth models` re-read a missing
+  or day-old antigravity model list with `agy models` (IMP-C8, reported as
+  `model_list_refresh`; see "Model inventory and scores"). The live quota
+  refresh itself never reads the model list.
 - `thoth recommend --role implementer|reviewer [--task TASK] [--model MODEL] [--tables] [--json]`:
   ranks profiles and says why. With `live-quota` on it first runs the
   automatic refresh above, so it may then start agy or codex and write
@@ -5017,8 +5484,12 @@ anything else reads as `0`. For the 5% asked for on 2026-10-16, run
 this computer, across repositories: a whole number from 1 to 8, default 1
 (`thoth config unset verify-slots` restores it). A second pipeline waits at
 step `verify_wait` until a slot frees (see "Running a task to the end");
-the slots are the files `$THOTH_HOME/verify-slots/slot-K.json`. Lowering it
-applies to the next acquisition and deletes no live slot. A `thoth verify`
+the slots are the files `$THOTH_HOME/verify-slots/slot-K.json`. Each names
+its owner's pid and, in `started`, that process's start as the operating
+system reports it; a slot whose pid has since gone to another process (another
+start) is taken over like one whose owner died, and a slot file written before
+this change (no `started`) is judged by whether its pid still runs thoth.
+Lowering it applies to the next acquisition and deletes no live slot. A `thoth verify`
 you start by hand takes no slot, so on the main machine keep 1 and do not
 run a manual full suite or a worker's heavy tests while a pipeline verifies.
 
@@ -5027,7 +5498,14 @@ set-secret artificialanalysis-api-key` keep the two score API keys in
 `$THOTH_HOME/secrets.json`, in clear text: on Linux the file is created
 readable by you only (mode 0600, repaired on every write), on Windows it
 inherits the state directory's ACL, which is the same exposure as keeping the
-key in your user environment variables. A worker starts with these two
+key in your user environment variables. (SMALL-20) When it is readable by
+other users, `config list` warns with a `chmod 600` command that writes the
+path by `doctor`'s rule for its `chmod 600` fix (SMALL-21): bare when every
+character is a letter or digit of any script or one of `/ . _ - + , : = @ %`;
+else in double quotes when it holds white space and none of `$`, a backtick,
+`"`, a backslash or `!`; else in single quotes with each `'` written `'\''`.
+So a path holding a `'`, `;`, `&`, `|`, `<`, `>`, `*`, `?` or brackets runs
+as printed too. A worker starts with these two
 variables taken out of its environment (RD-3), but a worker running as the
 same OS user can still open secrets.json, or read your user-level
 environment settings, directly; Thoth cannot stop that. The
@@ -5057,7 +5535,58 @@ modification time) re-formatted in UTC whatever offset codex wrote it in,
 never for Claude. An agy profile with no stored list has
 no models and the note `no model list stored yet; run `thoth profile check
 ID``; one whose list is a day old or more has the note `model list read N
-hours ago; run `thoth profile check ID` to read it again`. Each model also
+hours ago; run `thoth profile check ID` to read it again`.
+
+**Automatic re-read (IMP-C8).** With `live-quota` on and `THOTH_RUN_ID` not
+set, `thoth models` (with or without `--refresh`) and `thoth recommend` first
+re-read the list of every antigravity profile whose status is not
+`logged_out` and whose stored list is missing, empty or was read 24 hours ago
+or more. The re-read is the same `agy models` login check `thoth profile
+check` runs, and the list is stored as that check stores it; the command then
+lists the models just read. Profiles are read one after another in
+`profile_id` order, and one profile's re-read, stopping `agy` and everything
+it started included, takes at most the per-profile limit: the smaller of
+`live-quota-timeout-ms` and 10 seconds (the automatic live quota refresh's
+wait). `agy models` runs inside a container for its whole process tree: a
+Job Object of its own on Windows (closing it kills whatever is still in it),
+a process group of its own on Linux. Thoth waits for `agy` to exit until the
+limit minus a fifth of the limit (that fifth is at most one second). Then,
+whether it exited or not, everything still in the container is killed
+(`TerminateJobObject` on Windows; `SIGKILL` to the process group on Linux,
+sent while `agy` itself has not yet been reaped, so the group's number cannot
+have been reused), and Thoth waits, until the limit, for `agy` and every
+process in the container to be gone (on Windows the job counts no active
+process; on Linux no process outside the zombie state is left in the group).
+So nothing the check started is still running when the next profile is read
+or the command goes on. On Linux a process that leaves the process group on
+its own (`setsid`, say) is outside the container and is not stopped. If the
+tree is not gone by the limit, the re-read fails with `AGY and what it
+started could not be stopped within the limit: DETAIL` (AGY is the program
+run; DETAIL says what was still running and names a kill that failed; the
+error starts with `timed out; ` when `agy` had not exited in time either), and the
+profiles after it are not read in that command: each is listed as failed
+with `not read: the agy models of ID could not be stopped`. Otherwise, an
+`agy` that had not exited by the limit minus its fifth, or whose output was
+not all read by the limit, fails the re-read with `timed out`. A profile's
+age is
+checked just before its re-read, from the full read time (fractions of a
+second included); the list just read is stored only if no other command
+(a `profile check` running at the same time, say) stored one meanwhile, and
+that newer list is kept. A re-read that fails, times out, answers `Please sign in` or lists no
+model keeps the stored list, and the command still exits 0. Both commands'
+`--json` carry `model_list_refresh`: `{"enabled": bool, "skipped": null |
+"off" | "worker", "results": [{"profile_id", "status", "error"}]}`, one
+result per profile re-read, `status` `refreshed` or `failed` (`error` is
+`timed out`, `` `agy models` failed ``, `` `agy models` listed no model ``,
+`not signed in`, one of the two stopping errors above, or the error that
+kept `agy` from starting). Without `--json` each failure is one line on stderr,
+`warning: model list re-read for ID failed: ERROR; keeping the stored list`;
+with `--json` it is only in `model_list_refresh`. With `live-quota` off, or
+inside a worker, nothing is run (`skipped` `off` or `worker`). Claude Code
+and codex lists are not re-read; `dispatch`, `review start` and `spec review
+start` keep reading the list at their own login check.
+
+Each model also
 says whether a run proved the account cannot use it (`unavailable`: null, or
 `seen_at`, `reason`, `run_id`; the line ends ` — unavailable since TIME:
 REASON`): a Claude run whose result line says `api_error`
@@ -5077,8 +5606,9 @@ and REJECT reviews across registered repositories. Each model also has the new
 `thoth_breakdown` array, grouped by `effort`, `task_type`, and `difficulty`.
 The effort is read from `runs.spec` `launch.effort`; the task type and difficulty
 are read from the task's `tasks.spec`. Its entries additionally contain
-`implementer_runs`, `completed`, `reviewed`, `pass`, `reject`, `input_tokens`,
-`output_tokens`, `quota_points`, and `quota_runs`; quota points come from numeric
+`implementer_runs`, `completed`, `reviewed`, `input_tokens`, `output_tokens`,
+`quota_points`, and `quota_runs` (the PASS and REJECT counts are in the human
+output only, see below); quota points come from numeric
 `detail.points` in each run's latest `run_quota` event. Since DT-1 the entries
 also contain `cache_read_tokens`, `cache_write_tokens`, `reasoning_tokens` and
 `total_tokens` (summed like `input_tokens`: a NULL counts as 0; see "Token
@@ -5218,7 +5748,8 @@ finds a lock that is neither skips the refresh. The lock is best effort: if two
 processes reclaim the same lock at the same moment, both may fetch, and the
 second may get a rate-limit warning. When a refresh fails, the old cache is
 used unchanged and exactly one line,
-`warning: automatic score refresh failed: ...`, goes to stderr; the exit code
+`warning: automatic score refresh failed: ...`, goes to stderr (IMP-C6: not
+for `recommend --json`, whose `score_refresh.failed` carries it); the exit code
 and the JSON on stdout do not change. Nothing is fetched inside a worker
 (`THOTH_RUN_ID` set), in the runner, or when a status change rewrites the
 report. The MCP
@@ -5301,7 +5832,7 @@ key is always present; a missing value is null. One line each:
 - `task_id`: the task the run belongs to.
 - `task_title`: the task's title; null when the run has no task row.
 - `attempt`: the run's attempt number within its task.
-- `role`: `implementer` or `reviewer`.
+- `role`: `implementer`, `reviewer` or `spec_reviewer`.
 - `profile`: the account the run used.
 - `provider`: the provider of that account.
 - `harness`: the profile's harness (`claude-code`, `codex`, `antigravity`); null
@@ -5321,7 +5852,8 @@ key is always present; a missing value is null. One line each:
 - `started_at`: when the run started.
 - `ended_at`: when the run ended.
 - `verdict`: the verdict of the run's latest review, as the implementer or as
-  the reviewer; null when there is none.
+  the reviewer; null when there is none, and always null for a `spec_reviewer`
+  run (a spec review's verdict is not carried).
 - `tokens`: an object with `input`, `cache_read`, `cache_write`, `output`,
   `reasoning` and `total`, each a number or null.
 - `quota`: null, or an object from the run's newest `run_quota` event with

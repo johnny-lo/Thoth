@@ -312,12 +312,19 @@ fn a_delivery_brief_is_the_workers_or_the_summary_cut_at_1000_characters() {
         assert_eq!(sub["task_status"], "in_review", "{name}");
         assert_eq!(sub["note"], format!("ingested 1 claim(s): {want}"), "{name}");
 
+        // SMALL-21: the --run form shows a cut brief whole; the form
+        // without --run, the stored keys and wait keep the cut one.
+        let whole = if cut { doc[if source == "worker" { "brief" } else { "summary" }].as_str().unwrap().trim().to_string() } else { want.clone() };
         let r = t.json(&["task", "result", &task, "--run", &run, "--json"]);
+        assert_eq!(r["brief"], whole.as_str(), "{name}");
+        assert_eq!(r["brief_source"], source, "{name}");
+        assert_eq!(r["brief_truncated"], false, "{name}");
+        assert_eq!(r["summary"], summary.as_str(), "{name}: the summary is whole");
+        assert_eq!(r["claim_count"], 1, "{name}");
+        let r = t.json(&["task", "result", &task, "--json"]);
         assert_eq!(r["brief"], want.as_str(), "{name}");
         assert_eq!(r["brief_source"], source, "{name}");
         assert_eq!(r["brief_truncated"], cut, "{name}");
-        assert_eq!(r["summary"], summary.as_str(), "{name}: the summary is whole");
-        assert_eq!(r["claim_count"], 1, "{name}");
 
         let e = t.newest(&task, &run, "result_ingested");
         let d = &e["detail"];
@@ -347,7 +354,7 @@ fn a_delivery_brief_is_the_workers_or_the_summary_cut_at_1000_characters() {
     t.submit(&run, &delivery(&task, &long, None), &[]);
     let human = t.ok(&["wait", &task], &[]);
     assert!(human.contains(&format!("brief: {}\n", "s".repeat(1000))), "{human}");
-    assert!(human.contains(&format!("(cut at 1000 chars; full text: thoth task result {task})")), "{human}");
+    assert!(human.contains(&format!("(cut at 1000 chars; full text: thoth task result {task} --run {run})")), "{human}");
     let human = t.ok(&["wait", "--run", &run], &[]);
     assert!(
         human.contains(&format!("(cut at 1000 chars; full text: thoth task result {task} --run {run})")),
@@ -392,6 +399,80 @@ fn a_delivery_brief_is_the_workers_or_the_summary_cut_at_1000_characters() {
     let v = t.json_exit(&["submit", "-f", &path.display().to_string(), "--run", &run, "--json"], 1);
     assert_eq!(v["ok"], false);
     assert!(v["note"].as_str().unwrap().contains("cites no evidence"), "{v}");
+}
+
+/// SMALL-21 (AC1): `task result TASK --run RUN`, the command every cut hint
+/// names, shows that run's whole brief, masked; the form without --run and
+/// `wait` still cut it, and `wait`'s hint names the run its brief came from.
+#[test]
+fn task_result_with_run_shows_the_whole_brief_that_every_cut_hint_names() {
+    let t = T::new();
+    let task = t.create(NORMAL);
+    let run = t.dispatch(&task, "claude-b", "sonnet", "ok", &[]);
+    assert_eq!(t.wait_run(&run)["status"], "completed");
+    let tok = token();
+    let cut_hint = format!("\n  (cut at 1000 chars; full text: thoth task result {task} --run {run})");
+
+    // (whole brief wanted, its source, the cut brief, the delivery)
+    let worker_whole = format!("{} [redacted:github-token] {}", "b".repeat(999), "z".repeat(480));
+    assert_eq!(worker_whole.chars().count(), 1504);
+    let cases = [
+        (
+            worker_whole.clone(),
+            "worker",
+            "b".repeat(999),
+            delivery(&task, "the full summary", Some(json!(format!("{} {tok} {}", "b".repeat(999), "z".repeat(480))))),
+        ),
+        ("s".repeat(1500), "summary", "s".repeat(1000), delivery(&task, &"s".repeat(1500), None)),
+    ];
+    for (whole, source, cut, doc) in cases {
+        let sub = t.submit(&run, &doc, &[]);
+        assert_eq!(sub["ok"], true, "{source}: {sub}");
+
+        // (a) --run: the whole brief, never cut
+        let raw = t.ok(&["task", "result", &task, "--run", &run, "--json"], &[]);
+        assert!(!raw.contains(&token_piece()), "{source}: the token is masked: {raw}");
+        let r: Value = serde_json::from_str(raw.trim()).unwrap();
+        assert_eq!(r["brief"], whole.as_str(), "{source}");
+        assert_eq!(r["brief_source"], source, "{source}");
+        assert_eq!(r["brief_truncated"], false, "{source}");
+        let human = t.ok(&["task", "result", &task, "--run", &run], &[]);
+        assert!(human.contains(&format!("\nbrief: {whole}\nsummary:")), "{source}: {human}");
+        assert!(!human.contains("(cut at"), "{source}: {human}");
+        assert!(!human.contains(&token_piece()), "{source}: {human}");
+
+        // (b) without --run: cut, and the hint names the --run form
+        let c = t.json(&["task", "result", &task, "--json"]);
+        assert_eq!(
+            (c["brief"].as_str(), c["brief_source"].as_str(), &c["brief_truncated"]),
+            (Some(cut.as_str()), Some(source), &json!(true)),
+            "{source}"
+        );
+        let human = t.ok(&["task", "result", &task], &[]);
+        assert!(human.contains(&format!("\nbrief: {cut}{cut_hint}\n")), "{source}: {human}");
+
+        // (c) wait TASK: cut, and the hint names the run of its --json
+        let w = t.json(&["wait", &task, "--json"]);
+        assert_eq!(w["run_id"], run.as_str());
+        assert_same_brief(&w, &c, "wait");
+        let human = t.ok(&["wait", &task], &[]);
+        let wait_hint = format!(
+            "\n  (cut at 1000 chars; full text: thoth task result {task} --run {})",
+            w["run_id"].as_str().unwrap()
+        );
+        assert!(human.contains(&format!("brief: {cut}{wait_hint}")), "{source}: {human}");
+        assert!(!human.contains(&token_piece()), "{source}: {human}");
+
+        // The MCP tool with task and run gives the same three keys.
+        let mut s = t.mcp();
+        let m = s.call("thoth_task_result", json!({"task": task, "run": run}));
+        assert_same_brief(&m, &r, "thoth_task_result with run");
+        assert!(!m.to_string().contains(&token_piece()), "{m}");
+        drop(s);
+        if source == "worker" {
+            assert!(r["brief"].as_str().unwrap().contains(" [redacted:github-token] "), "{r}");
+        }
+    }
 }
 
 /// AC2, AC4, AC5, AC6, AC8: the run's settlement note, `wait` on the task

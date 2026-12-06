@@ -899,3 +899,127 @@ fn retry_launch_resumes_a_known_session_and_restarts_otherwise() {
     assert_eq!(retry_launch(false, true, "S", Some("S"), None), resume("S"));
     assert_eq!(retry_launch(false, true, "S", Some("S"), Some("T")), resume("T"));
 }
+
+// REVFIX-3 (AC5): agy's long-prompt file is chosen on the command line the
+// runner starts, after an npm shim has been resolved, not on the one the
+// adapter built.
+
+/// A stand-in npm shim's node.exe.
+const SHIM_NODE: &str = r"C:\U\npm\node.exe";
+
+/// The stand-in shim's script, sized so that node.exe and the script in
+/// place of `agy` make the line 200 units longer.
+fn shim_script() -> String {
+    let template = r"C:\U\npm\node_modules\agy\agy.js";
+    let pad = 200 + "agy".len() - 1 - SHIM_NODE.len() - template.len();
+    format!(r"C:\U\npm\node_modules\agy{}\agy.js", "x".repeat(pad))
+}
+
+/// Resolves like an npm shim: node.exe, then the script before the arguments.
+fn shim_like(_program: &str, args: &[String]) -> Result<(String, Vec<String>)> {
+    let mut out = vec![shim_script()];
+    out.extend(args.iter().cloned());
+    Ok((SHIM_NODE.to_string(), out))
+}
+
+/// The arguments agy's adapter builds around `prompt`.
+fn agy_args(prompt: &str) -> Vec<String> {
+    [
+        "-p", prompt, "--output-format", "stream-json", "--model", "gemini-3.8-flash-low",
+        "--dangerously-skip-permissions", "--print-timeout", "4800s",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+/// An agy plan for `program`, run in `cwd`, whose command line is exactly
+/// `units` long (the prompt holds no space, so it is never quoted).
+fn agy_plan_of(program: &str, units: usize, cwd: &std::path::Path) -> (crate::adapter::CommandPlan, String) {
+    let without = crate::process::command_line_len(program, &agy_args("p"));
+    let prompt = "p".repeat(units - without + 1);
+    let plan = crate::adapter::CommandPlan {
+        program: program.to_string(),
+        args: agy_args(&prompt),
+        env: Vec::new(),
+        cwd: cwd.to_path_buf(),
+        stdin: None,
+    };
+    assert_eq!(crate::process::command_line_len(program, &plan.args), units);
+    (plan, prompt)
+}
+
+#[test]
+fn agy_prompt_file_is_chosen_on_the_started_command_line() {
+    let work = tempfile::tempdir().unwrap();
+    let (plan, prompt) = agy_plan_of("agy", 29_950, work.path());
+    let started = shim_like(&plan.program, &plan.args).unwrap();
+    assert_eq!(crate::process::command_line_len(&started.0, &started.1), 30_150);
+    let relative = crate::adapter::antigravity::prompt_file_path(false);
+
+    let (program, args) = launch::launch_command(&plan, &prompt, Some(relative), &shim_like)
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(program, SHIM_NODE);
+    let mut want = vec![shim_script()];
+    want.extend(agy_args(&crate::adapter::antigravity::prompt_file_instruction(relative)));
+    assert_eq!(args, want);
+    assert!(crate::process::command_line_len(&program, &args) <= crate::process::COMMAND_LINE_CAP);
+    assert_eq!(std::fs::read(work.path().join(relative)).unwrap(), prompt.as_bytes());
+}
+
+#[test]
+fn agy_prompt_that_fits_after_resolution_stays_on_the_command_line() {
+    let work = tempfile::tempdir().unwrap();
+    let (plan, prompt) = agy_plan_of("agy", 29_000, work.path());
+    let relative = crate::adapter::antigravity::prompt_file_path(true);
+
+    let (program, args) = launch::launch_command(&plan, &prompt, Some(relative), &shim_like)
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(program, SHIM_NODE);
+    let mut want = vec![shim_script()];
+    want.extend(agy_args(&prompt));
+    assert_eq!(args, want);
+    assert_eq!(crate::process::command_line_len(&program, &args), 29_200);
+    assert!(!work.path().join(relative).exists());
+    assert!(!work.path().join(".agent").exists());
+}
+
+/// The npm cmd-shim text of src/process/resolve.rs's tests (private there),
+/// its entry pointing at agy.js.
+#[cfg(windows)]
+const AGY_SHIM: &str = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\n\
+SETLOCAL\r\nCALL :find_dp0\r\n\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  \
+SET \"_prog=node\"\r\n)\r\n\r\n\"%_prog%\"  \"%dp0%\\node_modules\\agy-cli\\bin\\agy.js\" %*\r\n";
+
+#[cfg(windows)]
+#[test]
+fn agy_prompt_file_is_chosen_on_the_command_line_the_real_resolver_gives() {
+    let npm = tempfile::tempdir().unwrap();
+    std::fs::write(npm.path().join("agy.cmd"), AGY_SHIM).unwrap();
+    std::fs::write(npm.path().join("node.exe"), "").unwrap();
+    let bin = npm.path().join("node_modules").join("agy-cli").join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("agy.js"), "").unwrap();
+    let shim = std::path::absolute(npm.path().join("agy.cmd")).unwrap().display().to_string();
+    let work = tempfile::tempdir().unwrap();
+    let (plan, prompt) = agy_plan_of(&shim, 29_990, work.path());
+    let started = crate::process::resolve_harness_command(&plan.program, &plan.args).unwrap();
+    assert!(
+        crate::process::command_line_len(&started.0, &started.1) > crate::process::COMMAND_LINE_CAP,
+        "the resolved line must be over the cap for this test"
+    );
+    let relative = crate::adapter::antigravity::prompt_file_path(false);
+
+    let (program, args) = launch::launch_command(
+        &plan,
+        &prompt,
+        Some(relative),
+        &crate::process::resolve_harness_command,
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(std::path::Path::new(&program), std::path::absolute(npm.path().join("node.exe")).unwrap());
+    let mut want = vec![started.1[0].clone()];
+    want.extend(agy_args(&crate::adapter::antigravity::prompt_file_instruction(relative)));
+    assert_eq!(args, want);
+    assert!(std::path::Path::new(&args[0]).ends_with(std::path::Path::new("node_modules").join("agy-cli").join("bin").join("agy.js")));
+    assert_eq!(std::fs::read(work.path().join(relative)).unwrap(), prompt.as_bytes());
+}

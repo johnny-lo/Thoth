@@ -64,7 +64,8 @@ pub(crate) fn source_for(_run_role: &str, harness: &str) -> Option<Source> {
 /// One reading of the five-hour window.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Reading {
-    /// Percent used, 0-100.
+    /// Percent used, as reported: normally 0-100, but `points` holds it to
+    /// that range itself.
     pub(crate) percent: f64,
     /// When the window resets, epoch seconds.
     pub(crate) resets_at: Option<i64>,
@@ -111,11 +112,15 @@ fn same_window(a: Option<i64>, b: Option<i64>) -> bool {
 /// the points are 0. Either end missing, or the two ends in different
 /// windows (reset times more than `SAME_WINDOW_DRIFT_SECS` apart, or only
 /// one of them known: the window reset mid-run), gives no numbers at all.
+///
+/// SMALL-19: each reading is held to 0-100 first (codex has reported a
+/// `used_percent` above 100), for both sources and both windows, since every
+/// reading goes through here.
 pub(crate) fn points(first: Option<Reading>, last: Option<Reading>) -> Points {
     match (first, last) {
         (Some(a), Some(b)) if same_window(a.resets_at, b.resets_at) => {
-            let start = round2(a.percent);
-            let end = round2(b.percent);
+            let start = round2(a.percent.clamp(0.0, 100.0));
+            let end = round2(b.percent.clamp(0.0, 100.0));
             Points {
                 start_percent: Some(start),
                 end_percent: Some(end),
@@ -519,6 +524,36 @@ mod tests {
         assert_eq!(p.points, Some(0.0));
         // and a difference keeps two decimals
         assert_eq!(points(Some(at(7.01, RESET)), Some(at(7.12, RESET))).points, Some(0.11));
+    }
+
+    // SMALL-19 AC1: readings outside 0-100 -------------------------------------
+
+    #[test]
+    fn readings_outside_0_to_100_are_held_at_the_bounds() {
+        // above 100 at the end
+        let p = points(Some(at(98.0, RESET)), Some(at(104.0, RESET)));
+        assert_eq!(p.start_percent, Some(98.0));
+        assert_eq!(p.end_percent, Some(100.0));
+        assert_eq!(p.points, Some(2.0));
+        // above 100 at the start
+        let p = points(Some(at(104.0, RESET)), Some(at(104.0, RESET)));
+        assert_eq!(p.start_percent, Some(100.0));
+        assert_eq!(p.end_percent, Some(100.0));
+        assert_eq!(p.points, Some(0.0));
+        // below 0 at the start
+        let p = points(Some(at(-1.0, RESET)), Some(at(2.0, RESET)));
+        assert_eq!(p.start_percent, Some(0.0));
+        assert_eq!(p.end_percent, Some(2.0));
+        assert_eq!(p.points, Some(2.0));
+        // below 0 at the end
+        let p = points(Some(at(5.0, RESET)), Some(at(-1.0, RESET)));
+        assert_eq!(p.start_percent, Some(5.0));
+        assert_eq!(p.end_percent, Some(0.0));
+        assert_eq!(p.points, Some(-5.0));
+        // Claude's utilization x 100 goes through the same function
+        let p = points(Some(at(1.04 * 100.0, RESET)), Some(at(-0.01 * 100.0, RESET)));
+        assert_eq!(p.start_percent, Some(100.0));
+        assert_eq!(p.end_percent, Some(0.0));
     }
 
     // AC2: which runs get one ------------------------------------------------

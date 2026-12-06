@@ -161,6 +161,7 @@ pub(super) fn launch_and_watch<'a>(
         timeout_seconds: run.timeout_seconds,
         effort: launch_settings.as_ref().and_then(|l| l.effort.clone()),
         research,
+        reviewer: is_review,
     };
     // SMALL-16: agy's prompt goes into a file when it would not fit the
     // command line: the run's working directory for an implementer, the
@@ -187,6 +188,7 @@ pub(super) fn launch_and_watch<'a>(
     )?;
     let worker_pid = spawned.worker_pid;
     let worker_image = spawned.worker_image.clone();
+    let worker_start = spawned.worker_start.clone();
 
     // I2/I3: if any of the setup below fails after the child is already
     // running, kill it and release its Job Object before propagating the
@@ -208,7 +210,12 @@ pub(super) fn launch_and_watch<'a>(
     // same way `kill_and_bail` would, then bail before any further DB write
     // that would otherwise make it look like this runner is the one of
     // record for the run.
-    if !state::mark_run_started(conn, &run.run_id, worker_pid as i64, &now).map_err(kill_and_bail)? {
+    //
+    // CANCEL-1: the worker's start is written in the same statement as its
+    // pid, so the pid is never stored beside another process's start.
+    if !crate::db::starts::mark_run_started(conn, &run.run_id, worker_pid as i64, worker_start.as_deref(), &now)
+        .map_err(kill_and_bail)?
+    {
         return Err(kill_and_bail(anyhow!(
             "run {} was claimed by another runner before this one could start (row is no \
              longer 'queued'); this runner's own worker has been killed",
@@ -352,7 +359,12 @@ pub(super) fn launch_and_watch<'a>(
                 ) {
                     Ok(spawned) => {
                         launch_stderr = relaunch_stderr;
-                        if let Err(e) = state::set_worker_pid(conn, &run.run_id, spawned.worker_pid as i64) {
+                        if let Err(e) = crate::db::starts::set_worker_pid(
+                            conn,
+                            &run.run_id,
+                            spawned.worker_pid as i64,
+                            spawned.worker_start.as_deref(),
+                        ) {
                             log_runner_error(&run_dir, &format!("set_worker_pid failed: {e:#}"));
                         }
                         if known_session.is_none() && names_session_late {
@@ -392,7 +404,7 @@ pub(super) fn launch_and_watch<'a>(
                                 }),
                             },
                         );
-                        let _ = state::touch_heartbeat(conn, &run.run_id, &ids::now_rfc3339());
+                        super::beat_unless_paused(conn, &run.run_id);
                         drop(stream);
                         end = watch_attempt(&cx, spawned, known_session.as_deref(), &mut watch)?;
                         continue;
@@ -441,7 +453,9 @@ pub(super) fn launch_and_watch<'a>(
 
         // The wait: the run stays `running`, the heartbeat keeps moving (so
         // `cancel`'s staleness check never mistakes this runner for a dead
-        // one), and a cancel ends it at once. No event is written here.
+        // one), and a cancel ends it at once. No event is written here. The
+        // debug-only pause switch stops the heartbeat here too, never the
+        // cancel reads or the end of the wait (SMALL-20).
         let wait_started = Instant::now();
         let mut last_heartbeat = Instant::now();
         let mut cancelled = false;
@@ -451,7 +465,7 @@ pub(super) fn launch_and_watch<'a>(
         let mut cancel_read_failures: u32 = 0;
         loop {
             if last_heartbeat.elapsed() >= HEARTBEAT_EVERY {
-                let _ = state::touch_heartbeat(conn, &run.run_id, &ids::now_rfc3339());
+                super::beat_unless_paused(conn, &run.run_id);
                 last_heartbeat = Instant::now();
             }
             match read_cancel_in_retry_wait(conn, &run.run_id) {
@@ -560,8 +574,14 @@ pub(super) fn launch_and_watch<'a>(
                 break (stream, tally, exit_code, kill, kill_error, drain_timed_out, agy_print_timeout);
             }
         };
-        // `cancel`'s second layer kills `runs.worker_pid`.
-        if let Err(e) = state::set_worker_pid(conn, &run.run_id, spawned.worker_pid as i64) {
+        // `cancel`'s second layer kills `runs.worker_pid`, if it still has
+        // the start recorded beside it (CANCEL-1).
+        if let Err(e) = crate::db::starts::set_worker_pid(
+            conn,
+            &run.run_id,
+            spawned.worker_pid as i64,
+            spawned.worker_start.as_deref(),
+        ) {
             log_runner_error(&run_dir, &format!("set_worker_pid failed: {e:#}"));
         }
         retries = attempt;
@@ -583,7 +603,7 @@ pub(super) fn launch_and_watch<'a>(
                 }),
             },
         );
-        let _ = state::touch_heartbeat(conn, &run.run_id, &ids::now_rfc3339());
+        super::beat_unless_paused(conn, &run.run_id);
         drop(stream);
         end = watch_attempt(&cx, spawned, resume_session.as_deref(), &mut watch)?;
     };

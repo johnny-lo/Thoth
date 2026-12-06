@@ -90,6 +90,16 @@ impl Server {
     fn call(&mut self, id: u64, name: &str, arguments: Value) -> Value {
         self.send(&json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}}))
     }
+
+    fn send_line(&mut self, line: &str) -> Value {
+        writeln!(self.input, "{line}").unwrap();
+        self.input.flush().unwrap();
+        let mut s = String::new();
+        self.output.read_line(&mut s).unwrap();
+        let v: Value = serde_json::from_str(&s).unwrap();
+        assert_eq!(v["jsonrpc"], "2.0");
+        v
+    }
 }
 impl Drop for Server {
     fn drop(&mut self) {
@@ -552,8 +562,53 @@ fn bounded_wait_errors_and_parameter_validation() {
     let timed = s.call(7, "thoth_wait", json!({"run":run,"timeout_seconds":1}));
     assert_eq!(timed["result"]["isError"], false);
     assert_eq!(timed["result"]["structuredContent"]["timed_out"], true);
-    let over = s.call(8, "thoth_wait", json!({"run":run,"timeout_seconds":3}));
-    assert_eq!(over["result"]["isError"], true);
+    let started = std::time::Instant::now();
+    let over = s.call(8, "thoth_wait", json!({"run":run,"timeout_seconds":30}));
+    let took = started.elapsed();
+    assert_eq!(over["result"]["isError"], false, "{over}");
+    assert!(took >= std::time::Duration::from_secs(2) && took < std::time::Duration::from_secs(25), "{took:?}");
+    let doc = &over["result"]["structuredContent"];
+    assert_eq!(doc["timed_out"], true, "{over}");
+    let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    assert_eq!(keys(doc), keys(&timed["result"]["structuredContent"]), "{over}");
+    let content = over["result"]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2, "{over}");
+    let note = content[0]["text"].as_str().unwrap();
+    assert!(note.contains("timeout_seconds") && note.contains("30") && note.contains("maximum of 2 seconds"), "{note}");
+    assert_eq!(&serde_json::from_str::<Value>(content[1]["text"].as_str().unwrap()).unwrap(), doc);
+    assert_eq!(timed["result"]["content"].as_array().unwrap().len(), 1, "{timed}");
+    let huge = 9_223_372_036_854_775_808u64;
+    let started = std::time::Instant::now();
+    let over = s.call(10, "thoth_wait", json!({"run":run,"timeout_seconds":huge}));
+    let took = started.elapsed();
+    assert_eq!(over["result"]["isError"], false, "{over}");
+    assert!(took >= std::time::Duration::from_secs(2) && took < std::time::Duration::from_secs(25), "{took:?}");
+    assert_eq!(keys(&over["result"]["structuredContent"]), keys(&timed["result"]["structuredContent"]), "{over}");
+    let note = over["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(note.contains("9223372036854775808") && note.contains("maximum of 2 seconds"), "{note}");
+    let too_large = format!("1{}", "0".repeat(309));
+    let line = |id: u64, wait: &str| {
+        format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"thoth_wait","arguments":{{"run":"{run}","timeout_seconds":{wait}}}}}}}"#)
+    };
+    let started = std::time::Instant::now();
+    let over = s.send_line(&line(11, &too_large));
+    let took = started.elapsed();
+    assert_eq!(over["id"], 11, "{over}");
+    assert_eq!(over["result"]["isError"], false, "{over}");
+    assert!(took >= std::time::Duration::from_secs(2) && took < std::time::Duration::from_secs(25), "{took:?}");
+    assert_eq!(over["result"]["structuredContent"]["timed_out"], true, "{over}");
+    assert_eq!(keys(&over["result"]["structuredContent"]), keys(&timed["result"]["structuredContent"]), "{over}");
+    let content = over["result"]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2, "{over}");
+    let note = content[0]["text"].as_str().unwrap();
+    assert!(note.contains(&format!("timeout_seconds asked for {too_large} seconds")) && note.contains("maximum of 2 seconds"), "{note}");
+    assert_eq!(&serde_json::from_str::<Value>(content[1]["text"].as_str().unwrap()).unwrap(), &over["result"]["structuredContent"]);
+    for (id, wait) in [(12, format!("-{too_large}")), (13, format!("{too_large}.5")), (14, "1e400".to_owned())] {
+        let refused = s.send_line(&line(id, &wait));
+        assert_eq!(refused["id"], id, "{refused}");
+        assert_eq!(refused["result"]["isError"], true, "{wait}: {refused}");
+        assert!(refused["result"]["structuredContent"]["error"].as_str().unwrap().contains("timeout_seconds"), "{refused}");
+    }
     let cancelled = s.call(9, "thoth_cancel", json!({"run":run}));
     assert_eq!(cancelled["result"]["isError"], false, "{cancelled}");
 }

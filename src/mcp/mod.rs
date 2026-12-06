@@ -1,6 +1,7 @@
 mod exe_watch;
 mod forward;
 mod jobs;
+mod literal;
 mod tools;
 
 use crate::redact::Masker;
@@ -173,10 +174,12 @@ fn server_info() -> Value {
     json!({"name":"thoth","version":env!("CARGO_PKG_VERSION")})
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle(
     id: Value,
     method: &str,
     params: &Value,
+    line: &[u8],
     o: &Options,
     own: &Path,
     jobs: &mut jobs::Jobs,
@@ -233,16 +236,18 @@ fn handle(
         "tools/list" => cacheable(
             json!({"tools":tools::TOOLS.iter().map(tools::definition).collect::<Vec<_>>() }),
         ),
-        "tools/call" => return call(id, params, o, own, new, jobs, replaced),
+        "tools/call" => return call(id, params, line, o, own, new, jobs, replaced),
         _ => return error(id, -32601, "Method not found", None),
     };
     decorate(&mut value, new);
     result(id, value)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn call(
     id: Value,
     params: &Value,
+    line: &[u8],
     o: &Options,
     own: &Path,
     new: bool,
@@ -257,6 +262,8 @@ fn call(
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
+    let text = wait_text(tool.name, line);
+    let text = text.as_deref();
     let masker = Masker::current();
     let found = mismatch(o);
     let mut v = match found.as_ref() {
@@ -264,16 +271,21 @@ fn call(
             tool_error(m.refusal_line(), None, Some(m.to_json()), None)
         }
         Some(m) => {
-            let mut v = execute(tool, &args, o, own, jobs, &masker);
+            let mut v = execute(tool, &args, text, o, own, jobs, &masker);
             prepend(&mut v, m.warning_line());
             v
         }
-        None => execute(tool, &args, o, own, jobs, &masker),
+        None => execute(tool, &args, text, o, own, jobs, &masker),
     };
-    // Last, so it is the first line: this server's tool list is no longer
+    // After the mismatch warning: this server's tool list is no longer
     // current, and handing calls to the new executable failed.
     if let Some(line) = replaced {
         prepend(&mut v, line.to_owned());
+    }
+    if let Some(note) = cap_note(tool, &args, text, o) {
+        if v["isError"] == Value::Bool(false) {
+            prepend(&mut v, note);
+        }
     }
     mask_result(&mut v, &masker);
     decorate(&mut v, new);
@@ -353,9 +365,42 @@ fn success(mut doc: Value, paths: &crate::config::Paths, o: &Options, masker: &M
     }
     json!({"content":[{"type":"text","text":encoded}],"structuredContent":doc,"isError":false})
 }
+fn wait_param(tool: &str) -> Option<&'static str> {
+    match tool {
+        "thoth_wait" => Some("timeout_seconds"),
+        "thoth_job_status" | "thoth_pipeline_show" => Some("wait_seconds"),
+        _ => None,
+    }
+}
+fn wait_text(tool: &str, line: &[u8]) -> Option<String> {
+    literal::number_at(line, &["params", "arguments", wait_param(tool)?])
+}
+fn wait_value(v: &Value, text: Option<&str>) -> Option<(u64, String)> {
+    match text {
+        Some(t) if v.is_number() => (!t.is_empty() && t.bytes().all(|c| c.is_ascii_digit()))
+            .then(|| (t.parse().unwrap_or(u64::MAX), t.to_owned())),
+        _ => v.as_u64().map(|n| (n, n.to_string())),
+    }
+}
+fn cap_note(t: &tools::Tool, args: &Value, text: Option<&str>, o: &Options) -> Option<String> {
+    let p = wait_param(t.name)?;
+    let (n, asked) = wait_value(args.get(p)?, text)?;
+    (n > o.max_wait).then(|| {
+        format!(
+            "parameter {p} asked for {asked} seconds, over this server's maximum of {} seconds; waited the maximum, {} seconds",
+            o.max_wait, o.max_wait
+        )
+    })
+}
+pub(super) fn request_cap_note(params: &Value, line: &[u8], o: &Options) -> Option<String> {
+    let name = params.get("name").and_then(Value::as_str)?;
+    let tool = tools::TOOLS.iter().find(|t| t.name == name)?;
+    cap_note(tool, params.get("arguments")?, wait_text(name, line).as_deref(), o)
+}
 fn execute(
     t: &tools::Tool,
     args: &Value,
+    text: Option<&str>,
     o: &Options,
     own: &Path,
     jobs: &mut jobs::Jobs,
@@ -387,7 +432,9 @@ fn execute(
         };
         let good = match p.kind {
             tools::Kind::String | tools::Kind::Role => v.is_string(),
-            tools::Kind::Integer => v.as_i64().is_some(),
+            tools::Kind::Integer => {
+                v.as_i64().is_some() || (wait_param(t.name) == Some(p.name) && wait_value(v, text).is_some())
+            }
             tools::Kind::Object => v.is_object(),
             tools::Kind::Bool => v.is_boolean(),
             tools::Kind::StrArray => v
@@ -464,6 +511,9 @@ fn execute(
             if a.get("tables") == Some(&Value::Bool(true)) {
                 argv.push("--tables".into())
             }
+            if a.get("compact") == Some(&Value::Bool(true)) {
+                argv.push("--compact".into())
+            }
         }
         "thoth_task_create" => {
             flag(&mut argv, a, "title", "title");
@@ -531,14 +581,11 @@ fn execute(
                 argv.push(format!("--run={r}"))
             }
             let timeout = match a.get("timeout_seconds") {
-                Some(v) => match v.as_i64() {
-                    Some(n) if n >= 1 && (n as u64) <= o.max_wait => n as u64,
+                Some(v) => match wait_value(v, text).map(|(n, _)| n) {
+                    Some(n) if n >= 1 => n.min(o.max_wait),
                     _ => {
                         return tool_error(
-                            format!(
-                                "parameter timeout_seconds must be between 1 and {} seconds",
-                                o.max_wait
-                            ),
+                            "parameter timeout_seconds must be an integer of at least 1 second".into(),
                             None,
                             None,
                             None,
@@ -672,14 +719,11 @@ fn execute(
         }
         "thoth_job_status" => {
             let wait = match a.get("wait_seconds") {
-                Some(v) => match v.as_i64() {
-                    Some(n) if n >= 0 && (n as u64) <= o.max_wait => n as u64,
+                Some(v) => match wait_value(v, text).map(|(n, _)| n) {
+                    Some(n) => n.min(o.max_wait),
                     _ => {
                         return tool_error(
-                            format!(
-                                "parameter wait_seconds must be between 0 and {} seconds",
-                                o.max_wait
-                            ),
+                            "parameter wait_seconds must be an integer of 0 or more seconds".into(),
                             None,
                             None,
                             None,
@@ -708,7 +752,13 @@ fn execute(
             flag(&mut argv, a, "run", "run");
             flag(&mut argv, a, "reason", "reason")
         }
-        "thoth_checks_remove" => pos!("id"),
+        "thoth_checks_remove" => {
+            // SMALL-19: the one positional that may start with `-` (the CLI
+            // adds such a check after `--`), so it comes after `--`, and
+            // `--json` before it.
+            let id = a["id"].as_str().unwrap().to_string();
+            argv.extend(["--json".into(), "--".into(), id]);
+        }
         "thoth_pipeline_start" | "thoth_pipeline_new" => {
             // ONE-1: pipeline new takes exactly one of spec or file in place
             // of the task; checked first, and the spec is written only after
@@ -799,12 +849,12 @@ fn execute(
             pos!("task");
             match a.get("wait_seconds") {
                 None => {}
-                Some(v) => match v.as_i64() {
+                Some(v) => match wait_value(v, text).map(|(n, _)| n) {
                     Some(0) => {}
-                    Some(n) if n >= 1 && (n as u64) <= o.max_wait => argv.push(format!("--wait={n}s")),
+                    Some(n) => argv.push(format!("--wait={}s", n.min(o.max_wait))),
                     _ => {
                         return tool_error(
-                            format!("parameter wait_seconds must be between 0 and {} seconds", o.max_wait),
+                            "parameter wait_seconds must be an integer of 0 or more seconds".into(),
                             None,
                             None,
                             None,
@@ -849,7 +899,7 @@ fn execute(
         }
         _ => {}
     }
-    if t.name != "thoth_review_packet" {
+    if !matches!(t.name, "thoth_review_packet" | "thoth_checks_remove") {
         argv.push("--json".into())
     }
     if forbidden(&argv) {

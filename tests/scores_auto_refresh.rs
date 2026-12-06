@@ -752,7 +752,8 @@ fn h_recommend_fetches_a_due_source_with_or_without_a_task() {
     let out = c.output().unwrap();
     assert!(out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(stderr.lines().filter(|l| l.contains("automatic score refresh failed")).count(), 1, "{stderr}");
+    // IMP-C6: with --json the failure is only in the document, not on stderr.
+    assert!(!stderr.lines().any(|l| l.starts_with("warning:") || l.contains("automatic score refresh failed")), "{stderr}");
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["score_refresh"]["failed"][0]["source"], "AI Stupid Level", "{v}");
     assert!(!asl_path(&f).exists());

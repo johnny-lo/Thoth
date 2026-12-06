@@ -51,7 +51,10 @@
 //!   named after the thread under `$CODEX_HOME/sessions/2026/01/01/` with two
 //!   `token_count` lines, five-hour `used_percent` 10 then 13, same
 //!   `resets_at`; `FAKE_CODEX_ROLLOUT=reset`: the same two lines, but the
-//!   second has a later `resets_at` (the window reset mid-run)
+//!   second has a later `resets_at` (the window reset mid-run);
+//!   `FAKE_CODEX_ROLLOUT=over` (SMALL-19): the two lines with readings
+//!   outside 0-100, five-hour `used_percent` 98.0 then 104.0 (same
+//!   `resets_at`) and weekly -1.0 then 2.0
 //! - `FAKE_ATTEMPTS_FILE=<path>` (FC-2): every `exec` launch appends
 //!   `resume <thread>` (`exec ... resume <thread>`) or `fresh <thread>` to
 //!   that file before it picks its scenario, and counts the file's lines:
@@ -485,11 +488,14 @@ fn add_file(id: usize, path: &str, body: &str) {
 /// `secondary`). Unset or any other value: nothing is written.
 fn write_rollout(thread_id: &str) {
     const RESETS_AT: i64 = 1_767_243_600; // 2026-01-01T05:00:00Z
-    let second_resets_at = match std::env::var("FAKE_CODEX_ROLLOUT").as_deref() {
-        Ok("1") => RESETS_AT,
-        Ok("reset") => RESETS_AT + 18_000,
-        _ => return,
-    };
+    // (first five-hour, second five-hour, second resets_at, first weekly, second weekly)
+    let (first, second, second_resets_at, week_first, week_second) =
+        match std::env::var("FAKE_CODEX_ROLLOUT").as_deref() {
+            Ok("1") => (10.0, 13.0, RESETS_AT, 2.0, 2.0),
+            Ok("reset") => (10.0, 13.0, RESETS_AT + 18_000, 2.0, 2.0),
+            Ok("over") => (98.0, 104.0, RESETS_AT, -1.0, 2.0),
+            _ => return,
+        };
     let Ok(home) = std::env::var("CODEX_HOME") else {
         return;
     };
@@ -499,21 +505,21 @@ fn write_rollout(thread_id: &str) {
         .join("01")
         .join("01");
     let _ = std::fs::create_dir_all(&dir);
-    let line = |ts: &str, used: f64, resets_at: i64| {
+    let line = |ts: &str, used: f64, resets_at: i64, week: f64| {
         serde_json::json!({"timestamp": ts, "type": "event_msg", "payload": {
             "type": "token_count",
             "info": null,
             "rate_limits": {
                 "limit_id": "codex", "limit_name": null,
                 "primary": {"used_percent": used, "window_minutes": 300, "resets_at": resets_at},
-                "secondary": {"used_percent": 2.0, "window_minutes": 10080, "resets_at": RESETS_AT + 500_000}
+                "secondary": {"used_percent": week, "window_minutes": 10080, "resets_at": RESETS_AT + 500_000}
             }}})
         .to_string()
     };
     let text = format!(
         "{}\n{}\n",
-        line("2026-01-01T00:00:01.000Z", 10.0, RESETS_AT),
-        line("2026-01-01T00:00:02.000Z", 13.0, second_resets_at)
+        line("2026-01-01T00:00:01.000Z", first, RESETS_AT, week_first),
+        line("2026-01-01T00:00:02.000Z", second, second_resets_at, week_second)
     );
     let _ = std::fs::write(
         dir.join(format!("rollout-2026-01-01T00-00-00-{thread_id}.jsonl")),

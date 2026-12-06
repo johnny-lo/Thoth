@@ -134,7 +134,7 @@ fn every_documented_command_exists_and_run_worker_stays_hidden() {
 #[test]
 fn help_lists_exactly_the_main_flow_commands_and_closes_with_the_hidden_four() {
     let expected = [
-        "config", "init", "mcp", "guide", "doctor", "setup", "profile", "recommend", "models",
+        "config", "init", "mcp", "guide", "doctor", "setup", "demo", "profile", "recommend", "models",
         "report", "retro", "task", "dispatch", "status", "events", "wait", "cancel", "resume",
         "evidence", "review", "spec", "verify", "checks", "suite", "worktrees", "pipeline",
         "help",
@@ -143,7 +143,7 @@ fn help_lists_exactly_the_main_flow_commands_and_closes_with_the_hidden_four() {
     let out = c.arg("--help").assert().success().get_output().stdout.clone();
     let help = String::from_utf8(out).unwrap();
     assert_eq!(listed_commands(&help), expected, "Commands section of:\n{help}");
-    for hidden in ["run-worker", "hook", "pipeline-run"] {
+    for hidden in ["run-worker", "hook", "pipeline-run", "demo-agent"] {
         assert!(
             !help.contains(hidden),
             "{hidden} must not be named anywhere in --help:\n{help}"

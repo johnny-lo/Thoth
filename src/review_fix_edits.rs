@@ -702,13 +702,13 @@ pub fn set_branch(root: &Path, branch: &str, sha: Option<&str>) -> Result<()> {
 /// the reviewer writes `.agent/review.json` itself.
 pub fn edit_prompt_section(claude: bool) -> String {
     let own_file = if claude {
-        "; the only file you write is .agent/review.json"
+        "You still change no project file yourself: the only file you write is .agent/review.json, your report."
     } else {
-        ""
+        "You still do not modify any project file yourself."
     };
     format!(
         "\n## Attaching a fix (edit mode)\n\
-         This review is in edit mode. Besides judging, you may attach a small fix to a REJECT in \"edits\"; thoth applies it to a copy of the candidate, the commander re-runs the checks on it, and another model confirms it. You still do not modify any project file yourself{own_file}.\n\
+         This review is in edit mode. Besides judging, you may attach a small fix to a REJECT in \"edits\"; thoth applies it to a copy of the candidate, the commander re-runs the checks on it, and another model confirms it. {own_file}\n\
          \"edits\" is always present at the top level, next to \"verdict\" and \"findings\": [] when you attach nothing, and always [] with PASS or UNVERIFIED.\n\
          Each edit is {{\"path\":\"src/x.rs\",\"old\":\"text to replace\",\"new\":\"replacement\",\"criterion\":\"AC1\",\"reason\":\"why this fixes the finding\"}}:\n\
          - path: relative to the repository root, / between segments; not under .agent/, .agents/ or .git/.\n\
@@ -756,16 +756,23 @@ pub enum How {
 /// The confirmer's prompt: the same for every harness but the delivery line.
 pub fn confirm_prompt(task_id: &str, fix_commit: &str, how: How) -> String {
     let deliver = match how {
-        How::ShellRedirect => "Write the document to .agent/review.json with a shell redirect (you have no Write tool); write no other file.",
-        How::FinalMessage => "Your final message is the document, constrained by --output-schema.",
-        How::StructuredOutput => "Answer with the document in structured_output, constrained by --json-schema.",
+        How::ShellRedirect => format!(
+            "Write the document to .agent/review.json with the Write tool. {}",
+            crate::adapter::claude_code::reviewer_tools_paragraph(".agent/review.json")
+        ),
+        How::FinalMessage => "Your final message is the document, constrained by --output-schema.".to_string(),
+        How::StructuredOutput => "Answer with the document in structured_output, constrained by --json-schema.".to_string(),
+    };
+    let no_write = match how {
+        How::ShellRedirect => "change no file but your report",
+        How::FinalMessage | How::StructuredOutput => "do not modify any file",
     };
     format!(
         "You are the confirmer the commander chose for task {task_id}. Another reviewer rejected the candidate and attached a small fix; thoth applied it and this checkout is the candidate with the fix committed ({fix_commit}). You did not write the implementation and have no session of the implementer's: judge only what is in front of you.\n\n\
          ## Input\n\
          Read the files in {INPUT_DIR}/: {INPUT_SPEC} (the task's spec), {INPUT_FINDINGS} (the rejecting review's findings), {INPUT_EDITS} (every edit: index, path, op, criterion, fix_size, category, reason, old, new) and {INPUT_PATCH} (the whole fix as a diff from the candidate).\n\n\
          ## What to judge\n\
-         For each edit, only: does it resolve the finding it is bound to; does it change what the spec means; does it bypass or weaken a test; does it break something else. Do not review the rest of the change again, do not raise new findings, and do not modify any file.\n\
+         For each edit, only: does it resolve the finding it is bound to; does it change what the spec means; does it bypass or weaken a test; does it break something else. Do not review the rest of the change again, do not raise new findings, and {no_write}.\n\
          Answer every edit index exactly once: \"ok\", or \"revise\" with a note saying what is wrong. The verdict is APPROVE when every edit is ok and REVISE when at least one is revise.\n\n\
          ## Output\n\
          {deliver}\n\

@@ -261,7 +261,8 @@ fn remove_dir_link(path: &Path) -> std::io::Result<()> {
 /// entry, and removes each directory symlink or junction it finds as a link
 /// entry, never touching what it points to. Run before `git worktree remove
 /// --force`, which on Windows has followed a `node_modules` junction and
-/// emptied its target (2026-10-14). Any read, metadata or removal failure -
+/// emptied its target (2026-10-14), and (WTLEFT-1) again before the task
+/// sweep deletes a folder git has already dropped. Any read, metadata or removal failure -
 /// including a link whose target cannot be read - stops here with the entry
 /// and the error, leaving that link in place; the caller must then leave the
 /// worktree alone. A `root` that does not exist is not an error (git reports
@@ -310,9 +311,12 @@ pub fn remove_dir_links(root: &Path) -> std::result::Result<usize, LinkCleanupEr
 }
 
 /// `git worktree remove --force PATH`, and nothing else: no fallback to
-/// deleting the directory. The worktree sweep has already decided the
-/// directory is safe to drop; when git still refuses (a file locked on
-/// Windows), the caller keeps the directory and reports git's message.
+/// deleting the directory here. The worktree sweep has already decided the
+/// directory is safe to drop; when git fails, the caller decides what
+/// follows (WTLEFT-1: the task sweep deletes the rest itself only when git
+/// listed the folder before and no longer lists it after the failure, that
+/// is, git stopped part way and has already dropped the worktree; otherwise
+/// it keeps the directory and reports git's message).
 /// The branch is left alone - `git worktree remove` never deletes one.
 /// Every directory link inside is removed first (`remove_dir_links`); when
 /// that fails the error is a `LinkCleanupError` and git is never run.
@@ -641,12 +645,26 @@ pub fn local_branches_under(repo_root: &Path, prefix: &str) -> Result<Vec<String
 }
 
 /// The branches some worktree (the main one included) has checked out, as
-/// names without `refs/heads/`.
+/// names without `refs/heads/`. REVFIX-3: read NUL-delimited
+/// (`worktree_listing`); a failure reads as `git_capture`'s.
 pub fn checked_out_branches(repo_root: &Path) -> Result<Vec<String>> {
-    Ok(git_capture(repo_root, &["worktree", "list", "--porcelain"])?
-        .lines()
-        .filter_map(|l| l.trim_end().strip_prefix("branch refs/heads/").map(str::to_string))
-        .collect())
+    match worktree_listing(repo_root)? {
+        Listing::Records(records) => Ok(records
+            .iter()
+            .flatten()
+            .filter_map(|f| {
+                let text = String::from_utf8_lossy(f);
+                text.trim_end().strip_prefix("branch refs/heads/").map(str::to_string)
+            })
+            .collect()),
+        Listing::Failed { args, code, stderr } => bail!(
+            "git {:?} failed in {} (exit {:?}): {}",
+            args,
+            repo_root.display(),
+            code,
+            stderr
+        ),
+    }
 }
 
 /// The commit a full ref name points to: `Ok(None)` when there is no such ref
@@ -1011,27 +1029,111 @@ pub fn diff_stat_head(dir: &Path) -> Result<String> {
     git_capture(dir, &["diff", "--stat", "HEAD"])
 }
 
-/// Paths from `git worktree list --porcelain`, main tree first.
-// Called by `checks add --exe-pin path` (and its approval) to refuse a program inside any worktree.
-pub fn list_worktrees(repo_root: &Path) -> Result<Vec<PathBuf>> {
-    let out = crate::process::quiet(
-        Command::new("git")
-            .args(["worktree", "list", "--porcelain"])
-            .current_dir(repo_root),
-    )
-    .output()?;
-    if !out.status.success() {
-        bail!(
-            "git worktree list failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+/// WTLEFT-1: the repository's common git directory (`git rev-parse
+/// --path-format=absolute --git-common-dir` in `repo_root`), whose
+/// `worktrees` folder is the administration of its linked worktrees.
+pub fn git_common_dir(repo_root: &Path) -> Result<PathBuf> {
+    let common = git_capture(
+        repo_root,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    let common = common.trim();
+    if common.is_empty() {
+        bail!("git rev-parse --git-common-dir returned nothing for {}", repo_root.display());
     }
-    let text = String::from_utf8_lossy(&out.stdout).to_string();
-    Ok(text
-        .lines()
-        .filter_map(|l| l.strip_prefix("worktree "))
-        .map(PathBuf::from)
-        .collect())
+    Ok(PathBuf::from(common))
+}
+
+/// Paths from `git worktree list --porcelain`, main tree first.
+// Called by `checks add --exe-pin path` (and its approval) to refuse a program inside any worktree,
+// by the worktree sweep (WTLEFT-1) to tell whether git still lists a folder, and by the baseline
+// sweep. REVFIX-3: read NUL-delimited (`worktree_listing`).
+pub fn list_worktrees(repo_root: &Path) -> Result<Vec<PathBuf>> {
+    match worktree_listing(repo_root)? {
+        Listing::Records(records) => Ok(records
+            .iter()
+            .filter_map(|r| r.iter().find_map(|f| f.strip_prefix(b"worktree ")))
+            .map(path_from_bytes)
+            .collect()),
+        Listing::Failed { stderr, .. } => bail!("git worktree list failed: {stderr}"),
+    }
+}
+
+/// What `worktree_listing` read.
+enum Listing {
+    /// One record per worktree, main tree first: its fields in git's order
+    /// (`worktree PATH`, `HEAD SHA`, `branch REF`, `detached`, ...), each as
+    /// git wrote it, without its terminator.
+    Records(Vec<Vec<Vec<u8>>>),
+    /// The listing git refused: its arguments, exit code and stderr.
+    Failed { args: &'static [&'static str], code: Option<i32>, stderr: String },
+}
+
+const LIST_Z: &[&str] = &["worktree", "list", "--porcelain", "-z"];
+const LIST_LINES: &[&str] = &["worktree", "list", "--porcelain"];
+
+/// REVFIX-3: git's worktree list, read as `git worktree list --porcelain -z`
+/// (git 2.36): each field up to its NUL, a record ending at an empty field,
+/// so a path holding a newline stays whole. A git that refuses the option
+/// (exit 129: git 2.31 to 2.35) gets the line listing instead, read as
+/// before (a path with a newline then stays unmatched). Any other failure
+/// is `Failed`; `Err` only when git cannot be started.
+fn worktree_listing(repo_root: &Path) -> Result<Listing> {
+    let run = |args: &'static [&'static str]| {
+        crate::process::quiet(Command::new("git").args(args).current_dir(repo_root)).output()
+    };
+    let failed = |args: &'static [&'static str], out: &std::process::Output| Listing::Failed {
+        args,
+        code: out.status.code(),
+        stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+    };
+    let out = run(LIST_Z)?;
+    if out.status.success() {
+        return Ok(Listing::Records(records_of(out.stdout.split(|b| *b == 0))));
+    }
+    if out.status.code() != Some(129) {
+        return Ok(failed(LIST_Z, &out));
+    }
+    let out = run(LIST_LINES)?;
+    if !out.status.success() {
+        return Ok(failed(LIST_LINES, &out));
+    }
+    // Lines as `str::lines` splits them: a `\r` before the `\n` is dropped.
+    let lines = out.stdout.split(|b| *b == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l));
+    Ok(Listing::Records(records_of(lines)))
+}
+
+/// Groups fields into records: an empty field ends one.
+fn records_of<'a>(fields: impl Iterator<Item = &'a [u8]>) -> Vec<Vec<Vec<u8>>> {
+    let mut records = Vec::new();
+    let mut current: Vec<Vec<u8>> = Vec::new();
+    for field in fields {
+        if field.is_empty() {
+            if !current.is_empty() {
+                records.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(field.to_vec());
+        }
+    }
+    if !current.is_empty() {
+        records.push(current);
+    }
+    records
+}
+
+/// A path git printed: byte for byte on Unix; on Windows (whose paths git
+/// prints as UTF-8) decoded.
+fn path_from_bytes(bytes: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+    }
 }
 
 #[cfg(test)]

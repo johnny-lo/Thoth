@@ -139,6 +139,24 @@ pub fn test_heartbeat_ms() -> Option<u64> {
 pub(super) fn heartbeat_every() -> Duration {
     test_heartbeat_ms().map(Duration::from_millis).unwrap_or(HEARTBEAT_EVERY)
 }
+
+/// CANCEL-1 test seam (debug builds only, `process::start::test_pause_file`):
+/// whether the file `THOTH_TEST_RUNNER_PAUSE_FILE` names exists now. While it
+/// does the runner writes no heartbeat anywhere (SMALL-20: the wait before a
+/// retry, the drain after the worker ended and the single beats before
+/// settling and after a relaunch as well as the main loop). A release build
+/// never reads the switch and always gets `false`.
+pub(super) fn test_paused() -> bool {
+    crate::process::start::test_pause_file("THOTH_TEST_RUNNER_PAUSE_FILE").is_some_and(|p| p.exists())
+}
+
+/// `state::touch_heartbeat` now, unless `test_paused`; a failure is ignored,
+/// as every heartbeat outside the main loop has always ignored it.
+pub(super) fn beat_unless_paused(conn: &Connection, run_id: &str) {
+    if !test_paused() {
+        let _ = state::touch_heartbeat(conn, run_id, &ids::now_rfc3339());
+    }
+}
 /// How long to keep draining stdout after the child exits before giving up on
 /// the reader thread. A grandchild that inherited the child's stdout handle can
 /// hold the pipe open past the child's own exit (03-process-and-worktree.md:69:

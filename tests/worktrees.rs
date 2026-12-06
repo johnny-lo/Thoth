@@ -1296,3 +1296,821 @@ fn prune_removes_a_worktree_holding_a_node_modules_link_without_touching_its_tar
         "module.exports = 1;\n"
     );
 }
+
+// ---------------------------------------------------------------------------
+// WTLEFT-1: a removal git stops part way through is finished by the sweep;
+// a folder git does not list is never handed to git, and is deleted only on
+// a record that says git dropped it.
+// ---------------------------------------------------------------------------
+
+/// `thoth` writes this git_error detail for a folder git does not list that
+/// is a repository of its own.
+const NOT_LISTED: &str = "git does not list it as a worktree of this repository";
+
+/// `implemented`, an untracked sentinel in its worktree, then `review record`
+/// PASS: the sentinel keeps the worktree (`uncommitted_changes`), so the
+/// first removal attempt is the test's own prune once the sentinel is gone.
+/// `core.autocrlf` is turned off in the repository before the worktree is
+/// created, so its files hold LF on Windows too (Git for Windows sets it on).
+fn passed_with_sentinel(f: &Fixture) -> Implemented {
+    common::git(&f.repo_path(), &["config", "core.autocrlf", "false"]);
+    let t = implemented(f);
+    std::fs::write(t.wt.join("sentinel.txt"), "hold\n").unwrap();
+    assert_eq!(record(f, &t.task_id, REVIEW_PASS), "pass");
+    assert!(t.wt.is_dir(), "the sentinel holds the worktree");
+    let kept = cli_events(f, &t.task_id, "worktree_kept");
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0]["reason"], "uncommitted_changes", "{kept:?}");
+    t
+}
+
+fn drop_sentinel(t: &Implemented) {
+    std::fs::remove_file(t.wt.join("sentinel.txt")).unwrap();
+}
+
+/// `worktrees prune --json` with extra environment: (exit code, document).
+#[cfg(unix)]
+fn prune_json_env(f: &Fixture, env: &[(&str, &str)]) -> (i32, Value) {
+    let mut c = f.cmd();
+    for (k, v) in env {
+        c.env(k, v);
+    }
+    let out = c.args(["worktrees", "prune", "--json"]).output().unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "worktrees prune --json printed no JSON ({e}): stdout {} stderr {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    (out.status.code().unwrap(), v)
+}
+
+/// The entries of a prune answer's `list` (`removed` or `kept`) for `path`.
+fn entries_for(p: &Value, list: &str, path: &Path) -> Vec<Value> {
+    let shown = path.display().to_string();
+    p[list]
+        .as_array()
+        .unwrap_or_else(|| panic!("no {list} in {p}"))
+        .iter()
+        .filter(|e| e["path"] == shown.as_str())
+        .cloned()
+        .collect()
+}
+
+/// The task's `worktree_kept` and `worktree_removed` events for `path`, as
+/// (type, detail), in the order `thoth events` lists them.
+fn worktree_events(f: &Fixture, task_id: &str, path: &Path) -> Vec<(String, Value)> {
+    let shown = path.display().to_string();
+    f.events_json(task_id)
+        .into_iter()
+        .filter(|e| e["type"] == "worktree_kept" || e["type"] == "worktree_removed")
+        .filter(|e| e["detail"]["path"] == shown.as_str())
+        .map(|e| (e["type"].as_str().unwrap().to_string(), e["detail"].clone()))
+        .collect()
+}
+
+/// The details of the task's `worktree_kept` events for `path` with `reason`.
+fn kept_events(f: &Fixture, task_id: &str, path: &Path, reason: &str) -> Vec<Value> {
+    worktree_events(f, task_id, path)
+        .into_iter()
+        .filter(|(ty, d)| ty == "worktree_kept" && d["reason"] == reason)
+        .map(|(_, d)| d)
+        .collect()
+}
+
+/// The newest `worktree_kept` event's detail for `path`.
+#[cfg(unix)]
+fn newest_kept(f: &Fixture, task_id: &str, path: &Path) -> Value {
+    worktree_events(f, task_id, path)
+        .into_iter()
+        .rev()
+        .find(|(ty, _)| ty == "worktree_kept")
+        .map(|(_, d)| d)
+        .unwrap_or_else(|| panic!("no worktree_kept for {}", path.display()))
+}
+
+/// The one `kept` entry of a prune answer for `path`, which must be a
+/// `remove_failed` whose detail starts as thoth writes git's failure; its
+/// detail.
+fn the_remove_failed(p: &Value, path: &Path) -> String {
+    let kept = entries_for(p, "kept", path);
+    assert_eq!(kept.len(), 1, "{p}");
+    assert_eq!(kept[0]["reason"], "remove_failed", "{p}");
+    let detail = kept[0]["detail"].as_str().unwrap_or_else(|| panic!("{p}")).to_string();
+    assert!(detail.starts_with("git worktree remove failed (exit "), "{detail}");
+    detail
+}
+
+/// `git clone R P`: a repository of its own where the worktree was, with no
+/// line-ending conversion.
+fn clone_repo_into(f: &Fixture, dest: &Path) {
+    let repo = f.repo_path();
+    common::git(
+        &repo,
+        &[
+            "clone",
+            "--config",
+            "core.autocrlf=false",
+            &repo.display().to_string(),
+            &dest.display().to_string(),
+        ],
+    );
+    assert!(dest.join(".git").is_dir(), "the clone has no .git folder");
+}
+
+/// What a prune answers for a clone put at `path` (AC3): exit 1, `ok`
+/// false, nothing removed, one `git_error` entry with the not-listed detail,
+/// and the clone untouched.
+fn assert_clone_kept(t: &Implemented, code: i32, p: &Value) {
+    assert_eq!(code, 1, "{p}");
+    assert_eq!(p["ok"], false, "{p}");
+    assert_eq!(entries_for(p, "removed", &t.wt), Vec::<Value>::new(), "{p}");
+    assert_eq!(
+        entries_for(p, "kept", &t.wt),
+        vec![serde_json::json!({
+            "task_id": t.task_id,
+            "path": t.wt.display().to_string(),
+            "kind": "worker",
+            "reason": "git_error",
+            "detail": NOT_LISTED,
+            "task_status": "pass",
+        })],
+        "{p}"
+    );
+    assert!(t.wt.join(".git").is_dir(), "the clone's .git folder is gone");
+    assert_eq!(std::fs::read_to_string(t.wt.join("a.txt")).unwrap(), "one\n");
+    assert_eq!(std::fs::read_to_string(t.wt.join("b.txt")).unwrap(), "two\n");
+}
+
+/// Makes each path writable again when dropped, also after a failed
+/// assertion, so the temporary directories can be deleted.
+#[cfg(unix)]
+struct Writable(Vec<PathBuf>);
+
+#[cfg(unix)]
+impl Drop for Writable {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        for p in &self.0 {
+            let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Sets `dir` to 0555 behind a guard; `None`, after saying the test is
+/// skipped, when a probe file can still be written into it (root).
+#[cfg(unix)]
+fn read_only(dir: &Path) -> Option<Writable> {
+    let guard = Writable(vec![dir.to_path_buf()]);
+    set_mode(dir, 0o555);
+    let probe = dir.join("probe.txt");
+    if std::fs::write(&probe, "p").is_ok() {
+        let _ = std::fs::remove_file(&probe);
+        eprintln!("skipped: a read-only directory does not stop this user");
+        return None;
+    }
+    Some(guard)
+}
+
+/// The read-only folder: `locked` in the repository's info/exclude (so git
+/// ignores it), `P/locked/inside.txt`, and `P/locked` set to 0555. git then
+/// stops part way through removing the worktree.
+#[cfg(unix)]
+fn read_only_folder(f: &Fixture, wt: &Path) -> Option<Writable> {
+    let exclude = f.repo_path().join(".git").join("info").join("exclude");
+    let mut text = std::fs::read_to_string(&exclude).unwrap_or_default();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str("locked\n");
+    std::fs::write(&exclude, text).unwrap();
+    let locked = wt.join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::write(locked.join("inside.txt"), "x\n").unwrap();
+    read_only(&locked)
+}
+
+/// The absolute path of the real `git` on PATH.
+#[cfg(unix)]
+fn real_git() -> PathBuf {
+    let path = std::env::var_os("PATH").expect("PATH is set");
+    std::env::split_paths(&path)
+        .map(|d| d.join("git"))
+        .find(|p| p.is_file())
+        .expect("git must be on PATH")
+}
+
+/// AC6 (1): git stops part way through the removal (a read-only folder
+/// inside), has already dropped the worktree, and the sweep cannot delete
+/// the rest either: kept as `remove_failed` with both errors, and the event
+/// says git dropped it.
+#[cfg(unix)]
+#[test]
+fn a_worktree_git_cannot_finish_removing_is_kept_as_remove_failed_with_both_errors() {
+    let f = common::fixture();
+    setup(&f);
+    let t = passed_with_sentinel(&f);
+    drop_sentinel(&t);
+    let Some(_writable) = read_only_folder(&f, &t.wt) else { return };
+
+    let (code, p) = prune_json(&f);
+    assert_eq!(code, 1, "{p}");
+    assert_eq!(p["ok"], false, "{p}");
+    let detail = the_remove_failed(&p, &t.wt);
+    assert!(detail.contains("; deleting the directory failed: "), "{detail}");
+    assert!(t.wt.is_dir(), "{} is gone", t.wt.display());
+    assert!(!listed(&f, &t.wt), "{}", worktree_list(&f));
+
+    let newest = newest_kept(&f, &t.task_id, &t.wt);
+    assert_eq!(newest["reason"], "remove_failed", "{newest}");
+    assert_eq!(newest["source"], "worktrees_prune", "{newest}");
+    assert_eq!(newest["git_dropped"], true, "{newest}");
+    assert_eq!(newest["head"], t.tip.as_str(), "{newest}");
+    assert_eq!(newest["branch"], t.branch.as_str(), "{newest}");
+}
+
+/// AC6 (2): the leftover of (1) goes with the first prune that can delete
+/// it, as a normal removal; a folder git no longer lists whose removal never
+/// failed (U's, its registration deleted) stays `git_error` and untouched.
+#[cfg(unix)]
+#[test]
+fn a_later_prune_deletes_the_leftover_once_it_can_and_keeps_one_never_tried() {
+    let f = common::fixture();
+    setup(&f);
+    let t = passed_with_sentinel(&f);
+    // U is set up while T's sentinel still holds P: every task create sweeps
+    // every finished task, so a later one would make P's first attempt.
+    let u = passed_with_sentinel(&f);
+    let admin = common::git(&u.wt, &["rev-parse", "--absolute-git-dir"]);
+    std::fs::remove_dir_all(&admin).unwrap();
+    assert!(!listed(&f, &u.wt), "{}", worktree_list(&f));
+    drop_sentinel(&t);
+    let Some(_writable) = read_only_folder(&f, &t.wt) else { return };
+
+    let (code, p) = prune_json(&f);
+    assert_eq!(code, 1, "{p}");
+    the_remove_failed(&p, &t.wt);
+    let q_kept = entries_for(&p, "kept", &u.wt);
+    assert_eq!(q_kept.len(), 1, "{p}");
+    assert_eq!(q_kept[0]["reason"], "git_error", "{p}");
+    let q_detail = q_kept[0]["detail"].as_str().unwrap().to_string();
+    assert!(q_detail.starts_with(r#"git ["status", "--porcelain"] failed in "#), "{q_detail}");
+
+    set_mode(&t.wt.join("locked"), 0o755);
+    let (code, p) = prune_json(&f);
+    assert_eq!(
+        p["removed"],
+        serde_json::json!([{
+            "task_id": t.task_id,
+            "path": t.wt.display().to_string(),
+            "kind": "worker",
+            "head": t.tip,
+            "branch": t.branch,
+            "task_status": "pass",
+        }]),
+        "{p}"
+    );
+    assert!(!t.wt.exists(), "{} is still there", t.wt.display());
+    assert!(!listed(&f, &t.wt) && !listed(&f, &u.wt), "{}", worktree_list(&f));
+    assert_eq!(
+        p["kept"],
+        serde_json::json!([{
+            "task_id": u.task_id,
+            "path": u.wt.display().to_string(),
+            "kind": "worker",
+            "reason": "git_error",
+            "detail": q_detail,
+            "task_status": "pass",
+        }]),
+        "{p}"
+    );
+    assert_eq!(code, 1, "{p}");
+    assert_eq!(std::fs::read_to_string(u.wt.join("a.txt")).unwrap(), "one\n");
+    let removed: Vec<Value> = worktree_events(&f, &t.task_id, &t.wt)
+        .into_iter()
+        .filter(|(ty, _)| ty == "worktree_removed")
+        .map(|(_, d)| d)
+        .collect();
+    assert_eq!(removed.len(), 1, "{removed:?}");
+    assert_eq!(removed[0]["source"], "worktrees_prune", "{removed:?}");
+
+    let (t_before, u_before) =
+        (worktree_events(&f, &t.task_id, &t.wt).len(), worktree_events(&f, &u.task_id, &u.wt).len());
+    let (_, p) = prune_json(&f);
+    assert_eq!(entries_for(&p, "removed", &t.wt), Vec::<Value>::new(), "{p}");
+    assert_eq!(entries_for(&p, "kept", &t.wt), Vec::<Value>::new(), "{p}");
+    assert_eq!(worktree_events(&f, &t.task_id, &t.wt).len(), t_before);
+    assert_eq!(worktree_events(&f, &u.task_id, &u.wt).len(), u_before);
+    assert_eq!(kept_events(&f, &u.task_id, &u.wt, "remove_failed"), Vec::<Value>::new());
+}
+
+/// AC6 (3): a `git worktree remove` that stops part way (here a script in
+/// front of the real git) and leaves a folder the sweep can delete: the same
+/// sweep deletes it and reports a normal removal.
+#[cfg(unix)]
+#[test]
+fn a_leftover_git_dropped_is_deleted_in_the_same_sweep_when_it_can_be() {
+    let f = common::fixture();
+    setup(&f);
+    let t = passed_with_sentinel(&f);
+    drop_sentinel(&t);
+
+    let bin = f.home_path().join("fake-git-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = bin.join("git");
+    let real = real_git().display().to_string();
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = worktree ] && [ \"$2\" = remove ]; then\n  for last in \"$@\"; do :; done\n  admin=$('{real}' -C \"$last\" rev-parse --absolute-git-dir) || exit 1\n  rm -rf \"$admin\"\n  echo \"error: failed to delete '$last': Permission denied\" >&2\n  exit 255\nfi\nexec '{real}' \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    set_mode(&script, 0o755);
+    let mut paths = vec![bin.clone()];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let new_path = std::env::join_paths(paths).unwrap();
+    let new_path = new_path.to_str().unwrap();
+
+    let (code, p) = prune_json_env(&f, &[("PATH", new_path)]);
+    assert_eq!(code, 0, "{p}");
+    assert_eq!(p["ok"], true, "{p}");
+    assert_eq!(
+        p["removed"],
+        serde_json::json!([{
+            "task_id": t.task_id,
+            "path": t.wt.display().to_string(),
+            "kind": "worker",
+            "head": t.tip,
+            "branch": t.branch,
+            "task_status": "pass",
+        }]),
+        "{p}"
+    );
+    assert_eq!(p["kept"], serde_json::json!([]), "{p}");
+    assert!(!t.wt.exists(), "{} is still there", t.wt.display());
+    assert!(!listed(&f, &t.wt), "{}", worktree_list(&f));
+    assert!(branch_exists(&f, &t.branch));
+    let events = worktree_events(&f, &t.task_id, &t.wt);
+    let removed: Vec<&Value> =
+        events.iter().filter(|(ty, _)| ty == "worktree_removed").map(|(_, d)| d).collect();
+    assert_eq!(removed.len(), 1, "{events:?}");
+    assert_eq!(removed[0]["source"], "worktrees_prune", "{events:?}");
+    assert_eq!(kept_events(&f, &t.task_id, &t.wt, "remove_failed"), Vec::<Value>::new());
+}
+
+/// AC6 (4): a worktree git refuses to remove before touching it (locked)
+/// stays listed and untouched however often prune tries, goes once it is
+/// unlocked, and its record says git still listed it.
+#[test]
+fn a_locked_worktree_git_refuses_to_remove_stays_listed_and_untouched() {
+    let f = common::fixture();
+    setup(&f);
+    let t = passed_with_sentinel(&f);
+    drop_sentinel(&t);
+    let shown = t.wt.display().to_string();
+    common::git(&f.repo_path(), &["worktree", "lock", "--reason", "held-by-test", &shown]);
+
+    for _ in 0..2 {
+        let (code, p) = prune_json(&f);
+        assert_eq!(code, 1, "{p}");
+        let detail = the_remove_failed(&p, &t.wt);
+        assert!(!detail.contains("deleting the directory failed"), "{detail}");
+        assert_eq!(std::fs::read_to_string(t.wt.join("a.txt")).unwrap(), "one\n");
+        assert_eq!(std::fs::read_to_string(t.wt.join("b.txt")).unwrap(), "two\n");
+        assert!(listed(&f, &t.wt), "{}", worktree_list(&f));
+        assert_eq!(kept_events(&f, &t.task_id, &t.wt, "remove_failed").len(), 1);
+    }
+
+    common::git(&f.repo_path(), &["worktree", "unlock", &shown]);
+    let (_, p) = prune_json(&f);
+    assert_eq!(entries_for(&p, "removed", &t.wt).len(), 1, "{p}");
+    assert!(!t.wt.exists(), "{} is still there", t.wt.display());
+    let events = kept_events(&f, &t.task_id, &t.wt, "remove_failed");
+    assert_eq!(events.len(), 1, "{events:?}");
+
+    assert!(
+        events[0]["git_dropped"] == false
+            && events[0]["head"] == t.tip.as_str()
+            && events[0]["branch"] == t.branch.as_str(),
+        "{events:?}"
+    );
+}
+
+/// AC6 (5): a clone put where a finished task's worktree was is a folder git
+/// does not list: kept as `git_error` with the not-listed detail, never handed
+/// to `git worktree remove`, and left as it is.
+#[test]
+fn a_clone_put_where_a_finished_tasks_worktree_was_is_kept_and_never_handed_to_git() {
+    let f = common::fixture();
+    setup(&f);
+    let t = passed_with_sentinel(&f);
+    let shown = t.wt.display().to_string();
+    common::git(&f.repo_path(), &["worktree", "remove", "--force", &shown]);
+    assert!(!t.wt.exists());
+    assert!(branch_exists(&f, &t.branch));
+    clone_repo_into(&f, &t.wt);
+    assert_eq!(common::git(&t.wt, &["status", "--porcelain"]), "");
+    assert_eq!(common::git(&t.wt, &["symbolic-ref", "--short", "HEAD"]), "main");
+    assert_eq!(
+        common::git(&t.wt, &["rev-parse", "HEAD"]),
+        common::git(&f.repo_path(), &["rev-parse", "main"])
+    );
+    let before = cli_events(&f, &t.task_id, "worktree_kept").len();
+
+    for _ in 0..2 {
+        let (code, p) = prune_json(&f);
+        assert_clone_kept(&t, code, &p);
+    }
+    let kept = cli_events(&f, &t.task_id, "worktree_kept");
+    assert_eq!(kept.len(), before + 1, "{kept:?}");
+    assert_eq!(kept[before]["reason"], "git_error", "{kept:?}");
+    assert_eq!(kept_events(&f, &t.task_id, &t.wt, "remove_failed"), Vec::<Value>::new());
+}
+
+/// AC6 (6): a `remove_failed` record of a thoth before WTLEFT-1 (no
+/// `git_dropped`) lets a later prune delete a leftover with the shape a
+/// part-way removal leaves: a `.git` file naming a gone folder of this
+/// repository's worktree administration. head and branch are unknown then.
+#[cfg(unix)]
+#[test]
+fn an_older_remove_failed_record_lets_a_later_prune_delete_a_leftover_of_its_shape() {
+    let f = common::fixture();
+    setup(&f);
+    let t = passed_with_sentinel(&f);
+    drop_sentinel(&t);
+    let Some(_writable) = read_only(&t.wt) else { return };
+
+    let (code, p) = prune_json_env(&f, &[("THOTH_TEST_WORKTREE_KEPT_PRE_WTLEFT", "1")]);
+    assert_eq!(code, 1, "{p}");
+    the_remove_failed(&p, &t.wt);
+    assert!(t.wt.join(".git").is_file(), "P's .git file is gone");
+    let newest = newest_kept(&f, &t.task_id, &t.wt);
+    assert_eq!(newest["reason"], "remove_failed", "{newest}");
+    for key in ["git_dropped", "head", "branch"] {
+        assert!(newest.get(key).is_none(), "{key}: {newest}");
+    }
+
+    set_mode(&t.wt, 0o755);
+    let (code, p) = prune_json(&f);
+    assert_eq!(code, 0, "{p}");
+    assert_eq!(p["ok"], true, "{p}");
+    assert_eq!(
+        p["removed"],
+        serde_json::json!([{
+            "task_id": t.task_id,
+            "path": t.wt.display().to_string(),
+            "kind": "worker",
+            "head": null,
+            "branch": null,
+            "task_status": "pass",
+        }]),
+        "{p}"
+    );
+    assert_eq!(p["kept"], serde_json::json!([]), "{p}");
+    assert!(!t.wt.exists(), "{} is still there", t.wt.display());
+    assert!(!listed(&f, &t.wt), "{}", worktree_list(&f));
+    let removed: Vec<Value> = worktree_events(&f, &t.task_id, &t.wt)
+        .into_iter()
+        .filter(|(ty, _)| ty == "worktree_removed")
+        .map(|(_, d)| d)
+        .collect();
+    assert_eq!(removed.len(), 1, "{removed:?}");
+    assert_eq!(removed[0]["head"], Value::Null, "{removed:?}");
+    assert_eq!(removed[0]["branch"], Value::Null, "{removed:?}");
+    assert_eq!(removed[0]["source"], "worktrees_prune", "{removed:?}");
+}
+
+/// AC6 (7): the same older record never lets a prune delete a clone put in
+/// the leftover's place.
+#[cfg(unix)]
+#[test]
+fn an_older_remove_failed_record_never_lets_a_prune_delete_a_clone_put_in_its_place() {
+    let f = common::fixture();
+    setup(&f);
+    let t = passed_with_sentinel(&f);
+    drop_sentinel(&t);
+    let Some(_writable) = read_only(&t.wt) else { return };
+
+    let (code, p) = prune_json_env(&f, &[("THOTH_TEST_WORKTREE_KEPT_PRE_WTLEFT", "1")]);
+    assert_eq!(code, 1, "{p}");
+    the_remove_failed(&p, &t.wt);
+    assert!(t.wt.join(".git").is_file(), "P's .git file is gone");
+    let newest = newest_kept(&f, &t.task_id, &t.wt);
+    assert_eq!(newest["reason"], "remove_failed", "{newest}");
+    for key in ["git_dropped", "head", "branch"] {
+        assert!(newest.get(key).is_none(), "{key}: {newest}");
+    }
+    set_mode(&t.wt, 0o755);
+    std::fs::remove_dir_all(&t.wt).unwrap();
+    clone_repo_into(&f, &t.wt);
+    let before = kept_events(&f, &t.task_id, &t.wt, "git_error").len();
+    let all_before = worktree_events(&f, &t.task_id, &t.wt).len();
+
+    for _ in 0..2 {
+        let (code, p) = prune_json(&f);
+        assert_clone_kept(&t, code, &p);
+    }
+    assert_eq!(kept_events(&f, &t.task_id, &t.wt, "git_error").len(), before + 1);
+    let events = worktree_events(&f, &t.task_id, &t.wt);
+    assert_eq!(events.len(), all_before + 1, "{events:?}");
+    assert!(!events.iter().any(|(ty, _)| ty == "worktree_removed"), "{events:?}");
+}
+
+/// AC6 (8): a record that says git dropped the worktree (`git_dropped`
+/// true) never lets a prune delete a clone put in the leftover's place.
+#[cfg(unix)]
+#[test]
+fn a_recorded_part_way_failure_never_lets_a_prune_delete_a_clone_put_in_its_place() {
+    let f = common::fixture();
+    setup(&f);
+    let t = passed_with_sentinel(&f);
+    drop_sentinel(&t);
+    let Some(_writable) = read_only_folder(&f, &t.wt) else { return };
+
+    let (code, p) = prune_json(&f);
+    assert_eq!(code, 1, "{p}");
+    the_remove_failed(&p, &t.wt);
+    set_mode(&t.wt.join("locked"), 0o755);
+    std::fs::remove_dir_all(&t.wt).unwrap();
+    clone_repo_into(&f, &t.wt);
+    let before = kept_events(&f, &t.task_id, &t.wt, "git_error").len();
+    let all_before = worktree_events(&f, &t.task_id, &t.wt).len();
+
+    for _ in 0..2 {
+        let (code, p) = prune_json(&f);
+        assert_clone_kept(&t, code, &p);
+    }
+    assert_eq!(kept_events(&f, &t.task_id, &t.wt, "git_error").len(), before + 1);
+    let events = worktree_events(&f, &t.task_id, &t.wt);
+    assert_eq!(events.len(), all_before + 1, "{events:?}");
+    assert!(!events.iter().any(|(ty, _)| ty == "worktree_removed"), "{events:?}");
+
+    let first = kept_events(&f, &t.task_id, &t.wt, "remove_failed");
+    assert!(first.len() == 1 && first[0]["git_dropped"] == true, "{first:?}");
+}
+
+// ---------------------------------------------------------------------------
+// SMALL-21 (WTLEFT-1 (2)): the sweep branches no test ran. Each is today's
+// behaviour; a `git` script first on PATH stands in front of the real git
+// for the prune only.
+// ---------------------------------------------------------------------------
+
+/// A `git` script in THOTH_HOME/fake-git-bin that runs `list` (shell lines)
+/// first for `git worktree list`, and for `git worktree remove` deletes the
+/// worktree's admin folder, runs `remove` (with `$last` the worktree), says
+/// git's error and exits 255; every other command execs the real git. The
+/// PATH that puts it first.
+#[cfg(unix)]
+fn git_script(f: &Fixture, list: &str, remove: &str) -> String {
+    let bin = f.home_path().join("fake-git-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = bin.join("git");
+    let real = real_git().display().to_string();
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = worktree ] && [ \"$2\" = list ]; then\n{list}\nfi\n\
+             if [ \"$1\" = worktree ] && [ \"$2\" = remove ]; then\n  for last in \"$@\"; do :; done\n  \
+             admin=$('{real}' -C \"$last\" rev-parse --absolute-git-dir) || exit 1\n  rm -rf \"$admin\"\n{remove}\n  \
+             echo \"error: failed to delete '$last': Permission denied\" >&2\n  exit 255\nfi\nexec '{real}' \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    set_mode(&script, 0o755);
+    let mut paths = vec![bin];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    std::env::join_paths(paths).unwrap().to_str().unwrap().to_string()
+}
+
+/// The task's `remove_failed` events for `path`.
+#[cfg(unix)]
+fn remove_failed_events(f: &Fixture, t: &Implemented) -> Vec<Value> {
+    kept_events(f, &t.task_id, &t.wt, "remove_failed")
+}
+
+/// (a) git's list cannot be read when the sweep meets the folder: git's own
+/// failure decides, and Thoth deletes nothing itself, not even after git has
+/// dropped the worktree.
+#[cfg(unix)]
+#[test]
+fn a_removal_whose_first_worktree_list_cannot_be_read_deletes_nothing_itself() {
+    let f = common::fixture();
+    setup(&f);
+    let t = passed_with_sentinel(&f);
+    drop_sentinel(&t);
+    let path = git_script(&f, "  echo 'fatal: the list is unreadable' >&2\n  exit 128", "  :");
+
+    let (code, p) = prune_json_env(&f, &[("PATH", &path)]);
+    assert_eq!(code, 1, "{p}");
+    let detail = the_remove_failed(&p, &t.wt);
+    assert!(!detail.contains("; could not list the worktrees"), "{detail}");
+    assert!(!detail.contains("deleting the directory failed"), "{detail}");
+    assert!(t.wt.is_dir(), "{} is gone", t.wt.display());
+    let newest = newest_kept(&f, &t.task_id, &t.wt);
+    assert_eq!(newest["reason"], "remove_failed", "{newest}");
+    assert_eq!(newest["git_dropped"], false, "{newest}");
+}
+
+/// (b) git's list was read before the removal but not after it: kept with
+/// git's error and the list's, and git is not taken to have dropped it.
+#[cfg(unix)]
+#[test]
+fn a_failed_removal_whose_second_worktree_list_cannot_be_read_is_kept_with_both_errors() {
+    let f = common::fixture();
+    setup(&f);
+    let t = passed_with_sentinel(&f);
+    drop_sentinel(&t);
+    let marker = f.home_path().join("fake-git-removed").display().to_string();
+    let path = git_script(
+        &f,
+        &format!("  if [ -f '{marker}' ]; then echo 'fatal: the list is unreadable' >&2; exit 128; fi"),
+        &format!("  : > '{marker}'"),
+    );
+
+    let (code, p) = prune_json_env(&f, &[("PATH", &path)]);
+    assert_eq!(code, 1, "{p}");
+    let detail = the_remove_failed(&p, &t.wt);
+    assert!(detail.contains("; could not list the worktrees: git worktree list failed"), "{detail}");
+    assert!(t.wt.is_dir(), "{} is gone", t.wt.display());
+    let newest = newest_kept(&f, &t.task_id, &t.wt);
+    assert_eq!(newest["reason"], "remove_failed", "{newest}");
+    assert_eq!(newest["git_dropped"], false, "{newest}");
+}
+
+/// (c) git dropped the worktree, but the link pass before the sweep's own
+/// delete cannot read a folder inside: kept with both errors; a later prune
+/// keeps it as link_unremovable, and one after the folder can be read
+/// removes it with the record's head and branch.
+#[cfg(unix)]
+#[test]
+fn a_leftover_whose_second_link_pass_fails_is_kept_and_goes_once_it_can() {
+    let f = common::fixture();
+    setup(&f);
+    let t = passed_with_sentinel(&f);
+    drop_sentinel(&t);
+    let sealed = t.wt.join("sealed");
+    let probe = f.home_path().join("sealed-probe");
+    std::fs::create_dir(&probe).unwrap();
+    let _writable = Writable(vec![sealed.clone(), probe.clone()]);
+    set_mode(&probe, 0o000);
+    if std::fs::read_dir(&probe).is_ok() {
+        eprintln!("skipped: a folder of mode 0000 does not stop this user");
+        return;
+    }
+    let path = git_script(&f, "  :", "  mkdir \"$last/sealed\" && chmod 000 \"$last/sealed\"");
+    let sealed_error = format!("{}: reading the directory failed: ", sealed.display());
+
+    let (code, p) = prune_json_env(&f, &[("PATH", &path)]);
+    assert_eq!(code, 1, "{p}");
+    let detail = the_remove_failed(&p, &t.wt);
+    let (git, rest) = detail.split_once("; ").unwrap_or_else(|| panic!("{detail}"));
+    assert!(git.starts_with("git worktree remove failed (exit ") && git.contains("Permission denied"), "{detail}");
+    assert!(rest.starts_with(&sealed_error), "{detail}");
+    let newest = newest_kept(&f, &t.task_id, &t.wt);
+    assert_eq!(newest["git_dropped"], true, "{newest}");
+    assert_eq!(newest["head"], t.tip.as_str(), "{newest}");
+    assert_eq!(newest["branch"], t.branch.as_str(), "{newest}");
+
+    let (_, p) = prune_json(&f);
+    let kept = entries_for(&p, "kept", &t.wt);
+    assert_eq!(kept.len(), 1, "{p}");
+    assert_eq!(kept[0]["reason"], "link_unremovable", "{p}");
+    assert!(kept[0]["detail"].as_str().unwrap().starts_with(&sealed_error), "{p}");
+    assert!(t.wt.is_dir(), "{} is gone", t.wt.display());
+
+    set_mode(&sealed, 0o755);
+    let (code, p) = prune_json(&f);
+    assert_eq!(code, 0, "{p}");
+    assert_eq!(
+        p["removed"],
+        serde_json::json!([{
+            "task_id": t.task_id,
+            "path": t.wt.display().to_string(),
+            "kind": "worker",
+            "head": t.tip,
+            "branch": t.branch,
+            "task_status": "pass",
+        }]),
+        "{p}"
+    );
+    assert!(!t.wt.exists(), "{} is still there", t.wt.display());
+}
+
+/// (d) a later prune that still cannot delete the leftover git dropped
+/// reports why, and writes no second remove_failed with the same git_dropped.
+#[cfg(unix)]
+#[test]
+fn a_later_prune_that_cannot_delete_a_dropped_leftover_keeps_it_without_a_new_event() {
+    let f = common::fixture();
+    setup(&f);
+    let t = passed_with_sentinel(&f);
+    drop_sentinel(&t);
+    let Some(_writable) = read_only_folder(&f, &t.wt) else { return };
+
+    let (code, p) = prune_json(&f);
+    assert_eq!(code, 1, "{p}");
+    the_remove_failed(&p, &t.wt);
+    assert_eq!(remove_failed_events(&f, &t).len(), 1);
+
+    let (code, p) = prune_json(&f);
+    assert_eq!(code, 1, "{p}");
+    let kept = entries_for(&p, "kept", &t.wt);
+    assert_eq!(kept.len(), 1, "{p}");
+    assert_eq!(kept[0]["reason"], "remove_failed", "{p}");
+    let detail = kept[0]["detail"].as_str().unwrap();
+    assert!(
+        detail.starts_with(
+            "git no longer lists it as a worktree after an earlier removal failed; deleting the directory failed: "
+        ),
+        "{detail}"
+    );
+    assert!(t.wt.is_dir(), "{} is gone", t.wt.display());
+    assert_eq!(remove_failed_events(&f, &t).len(), 1, "{:?}", remove_failed_events(&f, &t));
+}
+
+/// (e) an older thoth's record (no git_dropped): a prune that cannot delete
+/// the leftover writes one new remove_failed, git_dropped true with head and
+/// branch unknown; the next writes none; the removal says `head unknown`.
+#[cfg(unix)]
+#[test]
+fn an_older_record_without_git_dropped_gets_one_new_remove_failed_and_a_head_unknown_line() {
+    let f = common::fixture();
+    setup(&f);
+    let t = passed_with_sentinel(&f);
+    drop_sentinel(&t);
+    let Some(_writable) = read_only(&t.wt) else { return };
+
+    let (code, p) = prune_json_env(&f, &[("THOTH_TEST_WORKTREE_KEPT_PRE_WTLEFT", "1")]);
+    assert_eq!(code, 1, "{p}");
+    the_remove_failed(&p, &t.wt);
+    assert!(t.wt.join(".git").is_file(), "P's .git file is gone");
+    let newest = newest_kept(&f, &t.task_id, &t.wt);
+    assert_eq!(newest["reason"], "remove_failed", "{newest}");
+    for key in ["git_dropped", "head", "branch"] {
+        assert!(newest.get(key).is_none(), "{key}: {newest}");
+    }
+
+    let (code, p) = prune_json(&f);
+    assert_eq!(code, 1, "{p}");
+    let failed = remove_failed_events(&f, &t);
+    assert_eq!(failed.len(), 2, "{failed:?}");
+    assert_eq!(failed[1]["git_dropped"], true, "{failed:?}");
+    assert_eq!(failed[1]["head"], Value::Null, "{failed:?}");
+    assert_eq!(failed[1]["branch"], Value::Null, "{failed:?}");
+
+    let (code, p) = prune_json(&f);
+    assert_eq!(code, 1, "{p}");
+    assert_eq!(remove_failed_events(&f, &t).len(), 2, "{:?}", remove_failed_events(&f, &t));
+
+    set_mode(&t.wt, 0o755);
+    let out = f.cmd().args(["worktrees", "prune"]).output().unwrap();
+    let human = String::from_utf8_lossy(&out.stdout).to_string();
+    let line = format!("  removed  worker  {}  (task {}, head unknown)", t.wt.display(), t.task_id);
+    assert!(human.lines().any(|l| l == line), "want {line:?} in {human}");
+    assert!(!t.wt.exists(), "{} is still there", t.wt.display());
+}
+
+/// REVFIX-3 (AC4): git's worktree list is read NUL-delimited, so a finished
+/// task's clean worktree whose path holds a newline (THOTH_HOME at
+/// T/`state` NEWLINE `line`/home) is matched and removed like any other.
+#[cfg(unix)]
+#[test]
+fn a_clean_finished_worktree_whose_path_holds_a_newline_is_removed() {
+    let outer = tempfile::tempdir().unwrap();
+    let parent = outer.path().join("state\nline");
+    std::fs::create_dir_all(&parent).unwrap();
+    let mut f = common::fixture();
+    f.home = tempfile::Builder::new().prefix("home").rand_bytes(0).tempdir_in(&parent).unwrap();
+    setup(&f);
+    let t = implemented(&f);
+    assert!(t.wt.display().to_string().contains('\n'), "{:?}", t.wt);
+    assert_eq!(record(&f, &t.task_id, REVIEW_REJECT), "reject");
+    assert!(t.wt.is_dir(), "{:?} is gone", t.wt);
+
+    let out = f
+        .cmd()
+        .args(["task", "close", &t.task_id, "--reason", "closed in test", "--json"])
+        .output()
+        .unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!("task close printed no JSON ({e}): {}", String::from_utf8_lossy(&out.stderr))
+    });
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(v["status"], "cancelled", "{v}");
+    let removed = v["worktrees"]["removed"].as_array().unwrap_or_else(|| panic!("{v}"));
+    assert_eq!(removed.len(), 1, "{v}");
+    assert_eq!(removed[0]["path"], t.wt.display().to_string(), "{v}");
+    assert_eq!(v["worktrees"]["kept"], serde_json::json!([]), "{v}");
+    assert!(!t.wt.exists(), "{:?} is still there", t.wt);
+
+    let p = prune_ok(&f);
+    assert_eq!(entries_for(&p, "kept", &t.wt), Vec::<Value>::new(), "{p}");
+}

@@ -339,25 +339,70 @@ impl LaunchHooks for AgyLaunch {
     }
 }
 
+/// AGYOUT-1: the last JSON object of `text`. From the start, at each `{` one
+/// JSON value is read: a complete object is a candidate and the scan goes on
+/// after its end (so an object nested in it, or a `{` in one of its strings,
+/// is never a candidate of its own); anything else (unfinished, malformed)
+/// and the scan goes on one character after that `{`, so a complete object
+/// inside it can still be one. Arrays, strings and numbers are never the
+/// document; an object inside an array is a candidate like any other.
+pub(crate) fn last_json_object(text: &str) -> Option<serde_json::Value> {
+    let mut last = None;
+    let mut at = 0;
+    while let Some(found) = text[at..].find('{') {
+        let start = at + found;
+        let mut values = serde_json::Deserializer::from_str(&text[start..]).into_iter::<serde_json::Value>();
+        match values.next() {
+            Some(Ok(value @ serde_json::Value::Object(_))) => {
+                at = start + values.byte_offset();
+                last = Some(value);
+            }
+            // `{` is one byte, so the next character starts right after it.
+            _ => at = start + 1,
+        }
+    }
+    last
+}
+
 /// An agy reviewer's verdict: the result's `structured_output` object as
-/// pretty JSON at `path`. A missing or null one writes nothing; any other
-/// non-object writes nothing and is logged with its JSON type. Best-effort:
-/// a failed write is logged and the missing file becomes `review_invalid`.
-pub fn write_agy_review(path: &Path, result: Option<&ResultEvent>, run_dir: &Path) {
-    let Some(value) = result.and_then(|r| r.structured_output.as_ref()) else {
-        return;
-    };
-    let Some(doc) = value.as_object().map(|_| value) else {
-        let kind = match value {
-            serde_json::Value::Null => return,
-            serde_json::Value::Bool(_) => "boolean",
-            serde_json::Value::Number(_) => "number",
-            serde_json::Value::String(_) => "string",
-            _ => "array",
-        };
-        let run_id = run_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        log_runner_error(run_dir, &format!("agy reviewer run {run_id}: structured_output is a JSON {kind}, not an object; no review written"));
-        return;
+/// pretty JSON at `path`. Any other non-object writes nothing and is logged
+/// with its JSON type. AGYOUT-1: a missing or null one makes the response's
+/// last JSON object (`last_json_object`) the document, written the same way
+/// and logged once; without one nothing is written and the returned reason
+/// is what the ingest reports instead of its read error. Best-effort: a
+/// failed write is logged and the missing file becomes `review_invalid`.
+pub fn write_agy_review(path: &Path, result: Option<&ResultEvent>, run_dir: &Path) -> Option<String> {
+    let run_id = || run_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let taken;
+    let doc = match result.and_then(|r| r.structured_output.as_ref()) {
+        Some(value) if value.is_object() => value,
+        Some(value) if !value.is_null() => {
+            let kind = match value {
+                serde_json::Value::Bool(_) => "boolean",
+                serde_json::Value::Number(_) => "number",
+                serde_json::Value::String(_) => "string",
+                _ => "array",
+            };
+            log_runner_error(run_dir, &format!("agy reviewer run {}: structured_output is a JSON {kind}, not an object; no review written", run_id()));
+            return None;
+        }
+        // Missing or null: the response text, which the result line holds whole.
+        _ => match result.and_then(|r| r.text.as_deref()).and_then(last_json_object) {
+            Some(value) => {
+                log_runner_error(run_dir, &format!(
+                    "agy reviewer run {}: structured_output was missing; {file} was taken from the last JSON object in the response text",
+                    run_id()
+                ));
+                taken = value;
+                &taken
+            }
+            None => {
+                return Some(format!(
+                    "agy's result carried no structured_output and its response held no JSON object; no {file} was written"
+                ))
+            }
+        },
     };
     let written = serde_json::to_string_pretty(doc)
         .map_err(anyhow::Error::from)
@@ -365,4 +410,5 @@ pub fn write_agy_review(path: &Path, result: Option<&ResultEvent>, run_dir: &Pat
     if let Err(e) = written {
         log_runner_error(run_dir, &format!("writing the agy reviewer's verdict to {} failed: {e:#}", path.display()));
     }
+    None
 }

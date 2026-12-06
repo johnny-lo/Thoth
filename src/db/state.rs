@@ -596,6 +596,11 @@ pub fn max_attempt(conn: &Connection, task_id: &str) -> Result<Option<i64>> {
 /// responsible for treating that as "someone else got there first" rather
 /// than proceeding to run a worker nobody will supervise as the row of
 /// record.
+///
+/// CANCEL-1: the runner claims a run through `db::starts::mark_run_started`,
+/// which writes the worker's start in the same statement; this one stays as
+/// it is for the inline tests that pin the claim.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn mark_run_started(conn: &Connection, run_id: &str, worker_pid: i64, now: &str) -> Result<bool> {
     let rows = conn.execute(
         "UPDATE runs SET status = 'running', worker_pid = ?2, heartbeat_at = ?3,
@@ -607,6 +612,10 @@ pub fn mark_run_started(conn: &Connection, run_id: &str, worker_pid: i64, now: &
 
 /// FC-2: the runner relaunched the harness in the same run (a retry after a
 /// transient failure); `cancel` kills the worker this names.
+///
+/// CANCEL-1: the runner writes the pid with its start through
+/// `db::starts::set_worker_pid`; this one stays for its inline tests.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn set_worker_pid(conn: &Connection, run_id: &str, worker_pid: i64) -> Result<()> {
     conn.execute(
         "UPDATE runs SET worker_pid = ?2 WHERE run_id = ?1",
@@ -639,6 +648,9 @@ pub fn reset_run_session(conn: &Connection, run_id: &str, session_id: Option<&st
     Ok(())
 }
 
+/// CANCEL-1: every starter writes the runner's pid with its start through
+/// `db::starts::set_runner_pid`; this one stays for its inline tests.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn set_runner_pid(conn: &Connection, run_id: &str, pid: i64) -> Result<()> {
     conn.execute(
         "UPDATE runs SET runner_pid = ?2 WHERE run_id = ?1",

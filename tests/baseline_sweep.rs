@@ -619,3 +619,168 @@ fn the_human_prune_names_a_removed_leftover_of_a_suite_run() {
     assert!(text.contains(&format!("  removed  baseline  {path}  (left by suite run)")), "{text}");
     assert!(!Path::new(&path).exists());
 }
+
+/// Sets a folder's mode back to 0755 when dropped, so a failed assertion
+/// leaves nothing the temporary folder's own cleanup cannot remove.
+#[cfg(unix)]
+struct ModeBack(PathBuf);
+
+#[cfg(unix)]
+impl Drop for ModeBack {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+/// SMALL-20 C1: once the sweep holds a leftover's free lock, a checkout it
+/// cannot look at (`baseline-worktrees` without its search bit) is not taken
+/// as gone: it is kept as `remove_failed` with the reading error, nothing is
+/// deleted and its record stays, so a later sweep that can look removes it.
+#[cfg(unix)]
+#[test]
+fn a_leftover_whose_checkout_cannot_be_looked_at_keeps_its_hold_and_goes_later() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = setup();
+    let name = leave_leftover(&f);
+    let path = path_of(&f, &name);
+    let hold = format!("{name}.hold");
+    assert_eq!(names_in(&holds_dir(&f)), vec![hold.clone()]);
+
+    let dir = baseline_dir(&f);
+    let back = ModeBack(dir.clone());
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o444)).unwrap();
+    if std::fs::symlink_metadata(&path).is_ok() {
+        drop(back);
+        eprintln!("skipped: a read-only directory does not stop this user");
+        return;
+    }
+
+    let p = prune(&f);
+    assert_eq!((p.code, &p.doc["ok"]), (0, &Value::Bool(true)), "{}\n{}", p.doc, p.stderr);
+    let kept = list(&p.doc, "kept");
+    assert_eq!(kept.len(), 1, "{}", p.doc);
+    assert_eq!(kept[0]["path"], path.as_str(), "{}", p.doc);
+    assert_eq!(kept[0]["reason"], "remove_failed", "{}", p.doc);
+    let detail = kept[0]["detail"].as_str().unwrap_or_else(|| panic!("no detail: {}", p.doc));
+    assert!(detail.starts_with(&format!("reading {path} failed: ")), "{detail}");
+    assert_eq!(list(&p.doc, "removed"), &Vec::<Value>::new(), "{}", p.doc);
+    assert_eq!(names_in(&holds_dir(&f)), vec![hold.clone()], "the record of a checkout not looked at went");
+
+    drop(back);
+    let p = prune(&f);
+    assert_eq!((p.code, &p.doc["ok"]), (0, &Value::Bool(true)), "{}\n{}", p.doc, p.stderr);
+    let removed = list(&p.doc, "removed");
+    assert_eq!(removed.len(), 1, "{}", p.doc);
+    assert_eq!(removed[0]["path"], path.as_str(), "{}", p.doc);
+    assert_eq!(removed[0]["made_by"], "suite_run", "{}", p.doc);
+    assert_eq!(list(&p.doc, "kept"), &Vec::<Value>::new(), "{}", p.doc);
+    assert!(!Path::new(&path).exists(), "the leftover is still there");
+    assert_eq!(names_in(&holds_dir(&f)), Vec::<String>::new());
+}
+
+/// REVFIX-2 (AC9): a checkout of Thoth's name shape without an owner record
+/// that the sweep cannot look at (`baseline-worktrees` without its search
+/// bit) is not taken as gone: it is kept as `no_owner_record` with the
+/// reading error as its detail, in --json and on the human prune's line,
+/// nothing is deleted and no record is written.
+#[cfg(unix)]
+#[test]
+fn an_entry_without_a_record_that_cannot_be_looked_at_is_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = setup();
+    let name = leave_leftover(&f);
+    let path = path_of(&f, &name);
+    std::fs::remove_file(holds_dir(&f).join(format!("{name}.hold"))).unwrap();
+    assert_eq!(names_in(&holds_dir(&f)), Vec::<String>::new());
+
+    let dir = baseline_dir(&f);
+    let back = ModeBack(dir.clone());
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o444)).unwrap();
+    if std::fs::symlink_metadata(&path).is_ok() {
+        drop(back);
+        eprintln!("skipped: a read-only directory does not stop this user");
+        return;
+    }
+
+    let p = prune(&f);
+    assert_eq!((p.code, &p.doc["ok"]), (0, &Value::Bool(true)), "{}\n{}", p.doc, p.stderr);
+    let kept = list(&p.doc, "kept");
+    assert_eq!(kept.len(), 1, "{}", p.doc);
+    assert_eq!(kept[0]["path"], path.as_str(), "{}", p.doc);
+    assert_eq!(kept[0]["reason"], "no_owner_record", "{}", p.doc);
+    let detail = kept[0]["detail"].as_str().unwrap_or_else(|| panic!("no detail: {}", p.doc)).to_string();
+    assert!(detail.starts_with(&format!("reading {path} failed: ")), "{detail}");
+    assert_eq!(list(&p.doc, "removed"), &Vec::<Value>::new(), "{}", p.doc);
+    assert_eq!(names_in(&holds_dir(&f)), Vec::<String>::new(), "the sweep wrote a record");
+
+    let human = f.cmd().args(["worktrees", "prune"]).output().unwrap();
+    let text = String::from_utf8_lossy(&human.stdout).to_string();
+    assert_eq!(human.status.code(), Some(0), "{text}");
+    let want = format!("  kept     baseline  {path}: no_owner_record - {detail}");
+    assert!(text.lines().any(|l| l == want), "want the line {want:?} in:\n{text}");
+    assert_eq!(names_in(&holds_dir(&f)), Vec::<String>::new(), "the sweep wrote a record");
+    drop(back);
+    assert!(Path::new(&path).is_dir(), "the checkout was deleted");
+}
+
+/// REVFIX-3 (AC3): a `suite run` whose cleanup cannot look at its checkout
+/// (its check took the search bit off `baseline-worktrees`) keeps the
+/// checkout's owner record, unlocked, so the next sweep that can look at the
+/// checkout removes it as a leftover.
+#[cfg(unix)]
+#[test]
+fn a_cleanup_that_cannot_look_at_its_checkout_keeps_the_record_for_a_later_sweep() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = setup();
+    // A read-only folder must stop this user, or there is nothing to test.
+    let probe = f.home_path().join("probe");
+    std::fs::create_dir_all(probe.join("inside")).unwrap();
+    let probe_back = ModeBack(probe.clone());
+    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let stopped = std::fs::symlink_metadata(probe.join("inside")).is_err();
+    drop(probe_back);
+    if !stopped {
+        eprintln!("skipped: a read-only directory does not stop this user");
+        return;
+    }
+    let repo = f.repo_path();
+    std::fs::write(repo.join("lockout.sh"), "#!/bin/sh\nchmod 0444 ..\n").unwrap();
+    std::fs::set_permissions(repo.join("lockout.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    common::git(&repo, &["add", "lockout.sh"]);
+    common::git(&repo, &["commit", "-m", "lockout check"]);
+    f.cmd()
+        .args(["checks", "add", "lockout", "--cmd", "./lockout.sh", "--shell", SHELL, "--json"])
+        .assert()
+        .success();
+    f.cmd().args(["checks", "approve", "--reason", REASON, "--json"]).assert().success();
+
+    let dir = baseline_dir(&f);
+    let back = ModeBack(dir.clone());
+    let out = json_run(&f, &["suite", "run", "--check", "lockout", "--json"]);
+    assert_eq!(out.code, 0, "{}\n{}", out.doc, out.stderr);
+    let names = names_in(&dir);
+    assert_eq!(names.len(), 1, "{names:?}");
+    let name = names[0].clone();
+    assert!(name.starts_with("suite-"), "{name}");
+    let path = path_of(&f, &name);
+    let warning = format!(
+        "thoth: warning: kept the temporary worktree {path} (link_unremovable): {path}: reading metadata failed: "
+    );
+    assert!(out.stderr.lines().any(|l| l.starts_with(&warning)), "want a line starting {warning:?} in:\n{}", out.stderr);
+    assert_eq!(names_in(&holds_dir(&f)), vec![format!("{name}.hold")], "the record of a checkout not looked at went");
+
+    drop(back);
+    let p = prune(&f);
+    assert_eq!((p.code, &p.doc["ok"]), (0, &Value::Bool(true)), "{}\n{}", p.doc, p.stderr);
+    assert_eq!(
+        sweep_of(&p.doc)["removed"],
+        serde_json::json!([{"path": path, "made_by": "suite_run", "run_id": null}]),
+        "{}",
+        p.doc
+    );
+    assert_eq!(list(&p.doc, "kept"), &Vec::<Value>::new(), "{}", p.doc);
+    assert_eq!(names_in(&holds_dir(&f)), Vec::<String>::new());
+    assert!(!Path::new(&path).exists(), "the leftover is still there");
+    assert!(!registered(&f, &name), "git still lists the leftover");
+}

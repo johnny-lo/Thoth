@@ -1088,6 +1088,8 @@ fn launch(paths: &Paths, cwd: &Path, args: LaunchArgs<'_>) -> Result<i32> {
     let task_id = ids::resolve_prefix(&state::list_task_ids(&conn)?, args.task)?;
     let task = state::get_task(&conn, &task_id)?
         .ok_or_else(|| anyhow::anyhow!("task {task_id} disappeared"))?;
+    // DEMO-1 (AC3): before the task's status is read.
+    crate::adapter::demo::refuse_outside_demo_home(paths, args.profile)?;
     refuse_status(&task_id, &task.status, mode)?;
     let refusal = if is_confirm {
         format!("refusing to start the author check of task {task_id}")
@@ -1130,10 +1132,7 @@ fn launch(paths: &Paths, cwd: &Path, args: LaunchArgs<'_>) -> Result<i32> {
         Some(p) => p,
         None => bail!("no such profile: {}", args.profile),
     };
-    crate::commands::profile::require_supported_harness(
-        &format!("profile {}", profile.profile_id),
-        &profile.harness,
-    )?;
+    crate::adapter::demo::require_launchable(&paths.home, &profile.profile_id, &profile.harness)?;
     let adapter = crate::adapter::for_harness(&profile.harness);
     // MODELS-1: what a model-rule refusal lists (the stored list).
     let known_models = crate::model_list::known_models_text(&gconn, &profile);
@@ -1175,8 +1174,11 @@ fn launch(paths: &Paths, cwd: &Path, args: LaunchArgs<'_>) -> Result<i32> {
         .iter()
         .find(|c| c.profile.profile_id == profile.profile_id)
         .is_some_and(|c| c.recovered && c.profile.status == "rate_limited");
-    let allowed_tools =
-        adapter.reviewer_allowed_tools(crate::commands::review::REVIEWER_ALLOWED_TOOLS, false);
+    let allowed_tools = adapter.reviewer_allowed_tools(
+        crate::commands::review::REVIEWER_ALLOWED_TOOLS,
+        false,
+        &std::env::current_exe()?.display().to_string(),
+    );
     let launch = auto_pick::launch_settings(&gconn, &choice, &profile);
     // SMALL-9b: the effort sent picks the limit.
     let timeout_seconds = args
@@ -1403,10 +1405,11 @@ fn launch(paths: &Paths, cwd: &Path, args: LaunchArgs<'_>) -> Result<i32> {
         }
     }
 
-    let runner_pid = crate::commands::dispatch::spawn_runner(&root, &run_id)?;
-    if state::set_runner_pid(&conn, &run_id, runner_pid as i64).is_err() {
+    let runner = crate::commands::dispatch::spawn_runner(&root, &run_id)?;
+    let runner_pid = runner.pid;
+    if runner.record(&conn, &run_id).is_err() {
         std::thread::sleep(std::time::Duration::from_millis(500));
-        if let Err(e) = state::set_runner_pid(&conn, &run_id, runner_pid as i64) {
+        if let Err(e) = runner.record(&conn, &run_id) {
             warnings.push(format!(
                 "spec reviewer started (pid {runner_pid}) but recording runner_pid failed: {e}; \
                  cancel escalation will need the pid manually"
@@ -1526,13 +1529,16 @@ fn run_invalid(
 }
 
 /// The runner's ingest of `.agent/spec-review.json` at `path`. `root` is the
-/// repository's main work tree, for the lint of a proposed spec.
+/// repository's main work tree, for the lint of a proposed spec. `missing`
+/// (AGYOUT-1) is the reason to give, in place of the read error, when the
+/// file cannot be read: the harness's answer held no document.
 pub fn ingest_run_path(
     conn: &Connection,
     root: &Path,
     run: &Run,
     task: &state::Task,
     path: &Path,
+    missing: Option<String>,
 ) -> SpecReviewIngest {
     match std::fs::read_to_string(path) {
         Ok(text) => ingest_run(conn, root, run, task, &text),
@@ -1546,7 +1552,7 @@ pub fn ingest_run_path(
                 run,
                 source,
                 "read",
-                format!("could not read spec-review.json at {}: {e}", path.display()),
+                missing.unwrap_or_else(|| format!("could not read spec-review.json at {}: {e}", path.display())),
                 None,
             )
         }

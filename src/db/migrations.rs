@@ -314,10 +314,18 @@ pub fn ensure_check_scope(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// The columns added on every open rather than by a version step: the check
+/// scope (VSCOPE-1) and the recorded process starts (CANCEL-1,
+/// `starts::ensure_columns`).
+fn ensure_unversioned_columns(conn: &Connection) -> Result<()> {
+    ensure_check_scope(conn)?;
+    super::starts::ensure_columns(conn)
+}
+
 pub fn migrate_state(conn: &Connection) -> Result<()> {
     let from = current_version(conn)?;
     if from >= STATE_SCHEMA_VERSION {
-        return ensure_check_scope(conn);
+        return ensure_unversioned_columns(conn);
     }
     // A brand-new database needs the v1 tables first; a Phase 1 database
     // already has them and only needs the delta.
@@ -329,7 +337,7 @@ pub fn migrate_state(conn: &Connection) -> Result<()> {
     migrate_state_v3_to_v4(conn)?;
     migrate_state_v4_to_v5(conn)?;
     migrate_state_v5_to_v6(conn)?;
-    ensure_check_scope(conn)?;
+    ensure_unversioned_columns(conn)?;
     // `current_version` is MAX(version), so leaving the old `1` row in place
     // is harmless and keeps the row history.
     conn.execute(

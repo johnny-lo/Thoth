@@ -289,12 +289,14 @@ jobs:
       # patterns miss:
       #   mcp  (launches through the MCP tool `thoth_dispatch`)
       #   pipeline_new  (`thoth pipeline new` starts the pipeline's background pipeline-run, which on Linux runs in a systemd user unit; no pattern matches it)
+      #   demo  (`thoth demo` starts its runners through its own child thoth commands, which on Linux run in systemd user units; no pattern sees them)
       - name: test-without-user-manager
         if: steps.probe.outputs.ok == 'false'
         env:
           PROBE_REASON: ${{ steps.probe.outputs.reason }}
         run: |
           tests=(
+            agy_model_list_refresh
             arena
             baseline_sweep
             checks_hint
@@ -303,6 +305,7 @@ jobs:
             cli_smoke
             config_registry
             config_secrets
+            demo_refusals
             doctor
             extra_buckets
             guide
@@ -321,6 +324,8 @@ jobs:
             profile_check
             profile_login
             profile_login_infer
+            quota_wording
+            recommend_compact
             report
             scores_refresh_backoff
             settings
@@ -329,8 +334,10 @@ jobs:
             spec_lint_claude_write_order
             spec_lint_document_checks
             spec_lint_noise
+            spec_lint_plugin_checks
             spec_lint_targets
             spec_secrets
+            stack_limit
             state_dir
             suite
             task

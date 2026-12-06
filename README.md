@@ -144,7 +144,33 @@ belongs to an unrelated crate).
 You also need `git`, plus the worker CLI you want to use: Claude Code (`claude`),
 Codex (`codex`), and/or Google Antigravity (`agy`), installed the normal way.
 
-### 2. Register a worker account
+### 2. Try it first: thoth demo
+
+```
+thoth demo
+```
+
+One command plays one whole round on your computer, with a scripted worker and
+a scripted reviewer built into `thoth`: no AI account, no network, no worker CLI
+(only `git`, and on Linux a systemd user session). It makes a throwaway git
+repository, creates a task, dispatches it, captures every command the worker
+runs with its exit code, checks the delivery, gets a REJECT with one finding,
+dispatches the rework with that finding in the worker's prompt, gets a PASS,
+and writes the report page, then opens it in your browser. It takes about ten
+seconds.
+
+Everything goes into one new folder, `thoth-demo-XXXXXX` in the system
+temporary folder: the repository, the demo's own state directory and its two
+scripted accounts. Your own state directory, settings, accounts and
+repositories are not read or changed. The folder stays so you can look at the
+round with Thoth's own commands, which the demo prints at the end (for your
+shell; `--shell powershell|cmd|bash|sh` picks another), with the command that
+deletes it. `--no-open` does not open the page; `--remove` deletes the folder
+once the round passed, and never opens the page. `--json` prints one document
+instead of the steps. Details: `docs/phase2/usage.md`, Trying Thoth without an
+account.
+
+### 3. Register a worker account
 
 Each worker account gets its own config directory, which you create and log in to
 yourself, once. Never point a profile at your own `~/.claude` or `~/.codex`: the
@@ -176,7 +202,7 @@ On Windows PowerShell: `New-Item -ItemType Directory -Force "$HOME\.thoth\profil
 then `$env:CLAUDE_CONFIG_DIR = "$HOME\.thoth\profiles\claude-1"; claude`,
 then `Remove-Item Env:\CLAUDE_CONFIG_DIR` after you exit.
 
-### 3. Run a task
+### 4. Run a task
 
 `spec.json`:
 
@@ -373,6 +399,7 @@ set, never inside your repository. `THOTH_CLAUDE_BIN`, `THOTH_CODEX_BIN`, and
 
 | command | what it does |
 |---|---|
+| `thoth demo [--no-open] [--remove]` | watch one whole round with a scripted worker and reviewer, in a throwaway folder; no account or network |
 | `thoth init` | register the current git repository (once) |
 | `thoth setup` | set up accounts, this repository, checks and the plugin step by step, asking first |
 | `thoth doctor` | check this machine's setup without changing anything |
@@ -470,7 +497,7 @@ cargo clippy --all-targets -- -D warnings
 
 The test suite never calls a real `claude`, `codex` or `agy`. It runs the test
 doubles in `src/bin/` against throwaway git repositories. The design is summarised in
-[docs/design.md](docs/design.md).
+[docs/design.md](docs/design.md). To contribute a change, read [AGENTS.md](AGENTS.md).
 
 ## License
 

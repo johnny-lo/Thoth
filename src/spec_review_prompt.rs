@@ -28,7 +28,6 @@ pub const OUTPUT_FILE: &str = ".agent/spec-review.json";
 /// How the harness delivers the document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum How {
-    /// Claude Code: it has Bash, and writes the file with a redirect.
     ShellRedirect,
     /// Codex: a shell in a read-only sandbox; the final message is the
     /// document.
@@ -42,13 +41,14 @@ pub const RULE_READ_BODIES: &str = "For every function, file, test or command th
 pub const RULE_EDGE_CASES: &str = "List the edge cases you considered under the criterion they belong to, even the ones you decide need no change.";
 pub const RULE_ACTIONS: &str = "For every action the spec tells the worker or the user to take (a command, a flag, a status transition, a file to edit), check that the current code allows it.";
 pub const RULE_READ_ONLY: &str = "Do not modify any file, do not run cargo build or cargo test, and do not run thoth: judge against the source in this checkout, not against an installed binary.";
+pub const RULE_READ_ONLY_CLAUDE: &str = "Change no file but your report, .agent/spec-review.json; do not run cargo build or cargo test, and do not run thoth: judge against the source in this checkout, not against an installed binary.";
 /// TESTS-1 (AC6): a spec that makes the worker run or prove the whole suite
 /// is asking for evidence the worker's command time limit cannot hold; the
 /// whole suite is the commander's verify.
 pub const RULE_SUITE: &str = "A spec that tells the worker to run the whole test suite in one foreground command, or to prove the whole suite itself, is a finding: the whole suite is the control plane's verify, so the spec should name the tests to run and say that the whole-suite evidence is the commander's verify.";
 
-/// SR-3: the edit-mode paragraph's first sentence, pinned by tests.
-pub const EDIT_INTRO: &str = "Besides judging, you may change the spec directly: list every change in \"edits\" and thoth applies them in order; you write no file yourself.";
+/// SR-3: the start of the edit-mode paragraph's first sentence, pinned by tests.
+pub const EDIT_INTRO: &str = "Besides judging, you may change the spec directly: list every change in \"edits\" and thoth applies them in order";
 
 /// SR-4: how thoth finds the entry a replace or delete names; the CLI tests
 /// read it in the prompt the fake reviewer was handed.
@@ -61,10 +61,34 @@ pub const EDIT_REFUSAL: &str = "An edit that breaks a rule is refused on its own
 /// SR-4: the author's edit list keeps the reviewer's indices.
 pub const CONFIRM_INDICES: &str = "edits.json lists only the edits thoth applied, each with the index it had in the reviewer's list; an edit thoth refused is not there and is not yours to judge, so the indices may have gaps (for example 0, 2, 3).";
 
+fn checkout(how: How) -> &'static str {
+    match how {
+        How::ShellRedirect => "a checkout",
+        How::FinalMessageWithShell | How::FinalMessageNoShell => "a read-only checkout",
+    }
+}
+
+pub fn rule_read_only(how: How) -> &'static str {
+    match how {
+        How::ShellRedirect => RULE_READ_ONLY_CLAUDE,
+        How::FinalMessageWithShell | How::FinalMessageNoShell => RULE_READ_ONLY,
+    }
+}
+
+fn edit_intro_end(how: How) -> String {
+    match how {
+        How::ShellRedirect => format!("; you do not edit the spec file yourself, and the only file you write is your report, {OUTPUT_FILE}."),
+        How::FinalMessageWithShell | How::FinalMessageNoShell => "; you write no file yourself.".to_string(),
+    }
+}
+
 fn opening(how: How) -> String {
     let mut s = String::new();
     match how {
-        How::ShellRedirect => {}
+        How::ShellRedirect => {
+            s.push(' ');
+            s.push_str(&crate::adapter::claude_code::reviewer_tools_paragraph(OUTPUT_FILE));
+        }
         How::FinalMessageWithShell => s.push_str(
             " It is a read-only sandbox: you cannot change any file, and you do not need to.",
         ),
@@ -76,7 +100,8 @@ fn opening(how: How) -> String {
 
 fn read_verb(how: How) -> &'static str {
     match how {
-        How::ShellRedirect | How::FinalMessageWithShell => "Read it with cat or your file tool",
+        How::ShellRedirect => "Read it with the Read tool",
+        How::FinalMessageWithShell => "Read it with cat or your file tool",
         How::FinalMessageNoShell => "Open it with your file-viewing tool",
     }
 }
@@ -84,7 +109,7 @@ fn read_verb(how: How) -> &'static str {
 fn output_paragraph(how: How) -> String {
     match how {
         How::ShellRedirect => format!(
-            "You have no Write tool, so create the file with a shell redirect (a Bash heredoc works). Write {OUTPUT_FILE} in the current directory with exactly this shape:\n"
+            "Write {OUTPUT_FILE} in the current directory with the Write tool, with exactly this shape:\n"
         ),
         How::FinalMessageWithShell | How::FinalMessageNoShell => format!(
             "Your final message is the spec review document: a JSON object in the output schema you were given, and nothing else. thoth stores it as {OUTPUT_FILE}; do not try to write that file yourself. For example:\n"
@@ -96,8 +121,9 @@ pub fn build(task_id: &str, spec: &TaskSpec, criterion_ids: &[String], how: How,
     if mode == ReviewMode::Confirm {
         return build_confirm(task_id, how);
     }
-    let mut s = String::from(
-        "You are an independent spec reviewer. The current directory is a read-only checkout of the repository at the commit the task will be implemented against.",
+    let mut s = format!(
+        "You are an independent spec reviewer. The current directory is {} of the repository at the commit the task will be implemented against.",
+        checkout(how)
     );
     s.push_str(&opening(how));
 
@@ -121,13 +147,14 @@ pub fn build(task_id: &str, spec: &TaskSpec, criterion_ids: &[String], how: How,
     s.push_str(&format!("1. {RULE_READ_BODIES}\n"));
     s.push_str(&format!("2. {RULE_EDGE_CASES}\n"));
     s.push_str(&format!("3. {RULE_ACTIONS}\n"));
-    s.push_str(&format!("4. {RULE_READ_ONLY}\n"));
+    s.push_str(&format!("4. {}\n", rule_read_only(how)));
     s.push_str(&format!("5. {RULE_SUITE}\n"));
     s.push_str("6. APPROVE only when every criterion is ok. REVISE when any criterion needs a change; a revise criterion needs at least one finding. Every finding has a check (one of verifiable, exists, consistent, steps), a location (file:line in this checkout, or spec) and a note that says what to change.\n");
 
     if mode == ReviewMode::Edit {
         s.push_str("\n## You may edit the spec\n");
         s.push_str(EDIT_INTRO);
+        s.push_str(&edit_intro_end(how));
         s.push_str(&format!(" A change you are sure of (a wrong name, a missing step, a sentence that contradicts another, a scope line that was forgotten) goes in \"edits\"; a question only the author can settle stays a finding. Each edit has these keys, all present: \"field\" (one of goal, acceptance_criteria, constraints, non_goals, excluded_alternatives; nothing else can be edited), \"op\" (replace, insert or delete; goal and acceptance_criteria allow only replace, and a replaced acceptance criterion keeps the id before its colon), \"at\" (the entry's position from 0 in that list, counted after the earlier applied edits; for insert it may equal the list's length to append; 0 for goal), \"anchor\" (for replace and delete: the start of the entry at \"at\" as it is now, of any length, a few words are enough; \"\" for insert), \"text\" (the whole new entry for replace and insert; \"\" for delete), \"criterion\" (the acceptance criterion this edit serves, one of the ids below) and \"reason\" (why, one sentence). {ANCHOR_RULE} With edits the verdict is REVISE, even when every criterion is ok; APPROVE proposes no edits. The author checks each edit before it lands, so keep each one small and explain it.\n"));
         s.push_str(&format!("{EDIT_REFUSAL}\n"));
     }
@@ -160,8 +187,9 @@ pub fn build(task_id: &str, spec: &TaskSpec, criterion_ids: &[String], how: How,
 /// SR-3: the author's check. The spec, the proposed spec and the edits are
 /// only in the files, never in the prompt.
 fn build_confirm(task_id: &str, how: How) -> String {
-    let mut s = String::from(
-        "You are the author of this task's spec, checking the edits a reviewer proposed. The current directory is a read-only checkout of the repository at the commit the task will be implemented against.",
+    let mut s = format!(
+        "You are the author of this task's spec, checking the edits a reviewer proposed. The current directory is {} of the repository at the commit the task will be implemented against.",
+        checkout(how)
     );
     s.push_str(&opening(how));
 
@@ -175,7 +203,7 @@ fn build_confirm(task_id: &str, how: How) -> String {
     s.push_str("Only the edits, one by one. For each edit: (1) open in this checkout every function, file, test or command the edit names and read its body; the edit has to match the code, a name that exists is not enough. (2) Check that it contradicts nothing else in the spec: the other criteria, the constraints, the non-goals, the excluded alternatives. (3) Check that it keeps the original intent of the entry it changes. Do not review the rest of the spec again, and do not add findings of your own: an edit you cannot accept is revise, with a note that says why; every other edit is ok.\n");
 
     s.push_str("\n## Rules\n");
-    s.push_str(&format!("1. {RULE_READ_ONLY}\n"));
+    s.push_str(&format!("1. {}\n", rule_read_only(how)));
     s.push_str("2. APPROVE only when every edit is ok; REVISE when any edit is revise, and every revise has a note. On APPROVE thoth replaces the task's spec with the proposed spec; on REVISE the spec stays as it is.\n");
 
     s.push_str("\n## Output\n");
@@ -206,6 +234,16 @@ mod tests {
     /// changed test cannot drift together unnoticed.
     const SUITE_RULE: &str = "A spec that tells the worker to run the whole test suite in one foreground command, or to prove the whole suite itself, is a finding: the whole suite is the control plane's verify, so the spec should name the tests to run and say that the whole-suite evidence is the commander's verify.";
 
+    const CLAUDE_READ_ONLY_RULE: &str = "Change no file but your report, .agent/spec-review.json; do not run cargo build or cargo test, and do not run thoth: judge against the source in this checkout, not against an installed binary.";
+    const OTHER_READ_ONLY_RULE: &str = "Do not modify any file, do not run cargo build or cargo test, and do not run thoth: judge against the source in this checkout, not against an installed binary.";
+
+    fn expected_read_only_rule(how: How) -> &'static str {
+        match how {
+            How::ShellRedirect => CLAUDE_READ_ONLY_RULE,
+            How::FinalMessageWithShell | How::FinalMessageNoShell => OTHER_READ_ONLY_RULE,
+        }
+    }
+
     const HOWS: [How; 3] = [How::ShellRedirect, How::FinalMessageWithShell, How::FinalMessageNoShell];
 
     #[test]
@@ -218,13 +256,14 @@ mod tests {
                 assert!(p.contains(RULE_READ_BODIES), "{how:?} {mode:?}");
                 assert!(p.contains(RULE_EDGE_CASES), "{how:?} {mode:?}");
                 assert!(p.contains(RULE_ACTIONS), "{how:?} {mode:?}");
-                assert!(p.contains(RULE_READ_ONLY), "{how:?} {mode:?}");
+                assert!(p.contains(expected_read_only_rule(how)), "{how:?} {mode:?}");
                 // TESTS-1 (AC6): rule 5 is the suite rule, once, between the
                 // read-only rule and the verdict rule, inside ## Rules
                 assert_eq!(p.matches(SUITE_RULE).count(), 1, "{how:?} {mode:?}: {p}");
                 assert!(
                     p.contains(&format!(
-                        "\n4. {RULE_READ_ONLY}\n5. {SUITE_RULE}\n6. APPROVE only when every criterion is ok."
+                        "\n4. {}\n5. {SUITE_RULE}\n6. APPROVE only when every criterion is ok.",
+                        expected_read_only_rule(how)
                     )),
                     "{how:?} {mode:?}: {p}"
                 );
@@ -250,14 +289,22 @@ mod tests {
     fn the_output_paragraph_matches_the_harness() {
         let spec = spec();
         let ids = ids();
-        let redirect = build("T1", &spec, &ids, How::ShellRedirect, ReviewMode::Review);
-        assert!(redirect.contains("shell redirect"));
-        assert!(redirect.contains("Write .agent/spec-review.json"));
-        assert!(!redirect.contains("final message"));
+        for mode in [ReviewMode::Review, ReviewMode::Edit] {
+            let redirect = build("T1", &spec, &ids, How::ShellRedirect, mode);
+            assert!(redirect.contains("with the Write tool"));
+            assert!(redirect.contains("The only file you write is your report, .agent/spec-review.json; change nothing else."));
+            assert!(redirect.contains("Any write outside .agent/, by any tool including Bash, is refused."));
+            assert!(!redirect.contains("shell redirect") && !redirect.contains("heredoc") && !redirect.contains("cat "));
+            assert!(!redirect.contains("Do not modify any file") && !redirect.contains("you write no file yourself"), "{redirect}");
+            assert!(!redirect.contains("read-only checkout"), "{redirect}");
+            assert!(redirect.contains("Write .agent/spec-review.json"));
+            assert!(!redirect.contains("final message"));
+        }
         let with_shell = build("T1", &spec, &ids, How::FinalMessageWithShell, ReviewMode::Review);
         assert!(with_shell.contains("Your final message is the spec review document"));
         assert!(with_shell.contains("read-only sandbox"));
-        assert!(!with_shell.contains("shell redirect"));
+        assert!(with_shell.contains(OTHER_READ_ONLY_RULE));
+        assert!(!with_shell.contains("Write tool"));
         let no_shell = build("T1", &spec, &ids, How::FinalMessageNoShell, ReviewMode::Review);
         assert!(no_shell.contains("Your final message is the spec review document"));
         assert!(no_shell.contains("You have no shell"));
@@ -299,7 +346,7 @@ mod tests {
             }
             assert!(p.contains("Only the edits"), "{how:?}");
             assert!(p.contains("Do not review the rest of the spec again"), "{how:?}");
-            assert!(p.contains(RULE_READ_ONLY), "{how:?}");
+            assert!(p.contains(&format!("\n1. {}\n", expected_read_only_rule(how))), "{how:?}");
             assert!(!p.contains(RULE_EDGE_CASES), "{how:?}");
             // TESTS-1 (AC6): the author check judges only the edits, so it
             // carries no whole-spec rule such as the suite rule
@@ -309,7 +356,13 @@ mod tests {
             assert!(p.contains("{\"verdict\":\"REVISE\",\"edits\":[{\"index\":0"), "{how:?}");
             assert_eq!(p.lines().last(), Some("This author check is for task T1."), "{how:?}");
         }
-        assert!(build("T1", &spec, &ids, How::ShellRedirect, ReviewMode::Confirm).contains("shell redirect"));
+        let claude = build("T1", &spec, &ids, How::ShellRedirect, ReviewMode::Confirm);
+        assert!(claude.contains("Write .agent/spec-review.json in the current directory with the Write tool"));
+        assert!(claude.contains("The only file you write is your report, .agent/spec-review.json; change nothing else."));
+        assert!(claude.contains(&format!("\n1. {CLAUDE_READ_ONLY_RULE}\n")));
+        assert!(!claude.contains("shell redirect") && !claude.contains("heredoc"));
+        assert!(!claude.contains("Do not modify any file") && !claude.contains("read-only checkout"), "{claude}");
+        assert!(build("T1", &spec, &ids, How::FinalMessageWithShell, ReviewMode::Confirm).contains(OTHER_READ_ONLY_RULE));
         assert!(build("T1", &spec, &ids, How::FinalMessageNoShell, ReviewMode::Confirm).contains("You have no shell"));
     }
 

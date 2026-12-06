@@ -108,6 +108,20 @@
 //! same folder (no leak attempts) and answers the first edit revise with a
 //! note, the rest ok, as `structured_output`.
 //!
+//! AGYOUT-1: `review_no_output` and `spec_review_no_output` send the
+//! response `fake-agy: this answer holds no document {not json` (no JSON
+//! object; `structured_output` still absent). Two switches, unset by default,
+//! for every scenario that answers with `structured_output` (`review_pass`,
+//! `review_reject`, `review_bad`, `review_not_object`, `review_delivery`,
+//! `review_fix`, `fix_confirm_*`, `source_check`, `source_check_bad`,
+//! `spec_review_approve`, `spec_review_revise`, `spec_review_edit`,
+//! `spec_confirm_revise`): `FAKE_AGY_NO_STRUCTURED_OUTPUT=1` leaves the key
+//! out and `=null` writes `"structured_output":null` (any other value changes
+//! nothing); `FAKE_AGY_RESPONSE_FILE=PATH` sends that file's text verbatim as
+//! `response` in those scenarios and the two above, `structured_output` as
+//! the scenario and the first switch make it. An unreadable file is an ERROR
+//! result naming PATH and exit 1.
+//!
 //! Hooks: before each tool call, if `<cwd>/.agents/hooks.json` exists, every
 //! top-level named hook's `PreToolUse` groups whose `matcher` selects the tool
 //! have each handler's `command` run through `sh -c` (`cmd /c` on Windows,
@@ -613,6 +627,40 @@ fn result(id: &str, status: &str, text: &str, tokens: i64) {
         "thinking_tokens":0,"cache_read_tokens":0,"total_tokens":100 + tokens}}}));
 }
 
+/// AGYOUT-1: the result line of a scenario that answers with a document,
+/// after the two switches of the module doc. `FAKE_AGY_RESPONSE_FILE` replaces
+/// `response` with that file's text (unreadable: an ERROR result naming the
+/// path, exit 1); `FAKE_AGY_NO_STRUCTURED_OUTPUT` `1` drops a present
+/// `structured_output`, `null` makes it null. Unset, the body is unchanged.
+fn emit_answer(id: &str, mut body: serde_json::Value) {
+    if let Some(path) = std::env::var_os("FAKE_AGY_RESPONSE_FILE") {
+        match std::fs::read_to_string(&path) {
+            Ok(text) => body["response"] = text.into(),
+            Err(e) => {
+                let shown = Path::new(&path).display().to_string();
+                result(id, "ERROR", &format!("fake-agy: cannot read FAKE_AGY_RESPONSE_FILE {shown}: {e}"), 1);
+                std::process::exit(1);
+            }
+        }
+    }
+    if let Some(map) = body.as_object_mut().filter(|m| m.contains_key("structured_output")) {
+        match std::env::var("FAKE_AGY_NO_STRUCTURED_OUTPUT").ok().as_deref() {
+            Some("1") => {
+                map.remove("structured_output");
+            }
+            Some("null") => {
+                map.insert("structured_output".into(), serde_json::Value::Null);
+            }
+            _ => {}
+        }
+    }
+    emit(serde_json::json!({"event":"result","result":body}));
+}
+
+/// AGYOUT-1: the response of `review_no_output` and `spec_review_no_output`,
+/// which holds no JSON object.
+const NO_DOCUMENT_RESPONSE: &str = "fake-agy: this answer holds no document {not json";
+
 /// RES-1a: the research claims a research scenario adds after its completion
 /// claim, as in fake-claude. Opens no URL.
 fn research_claims(scenario: &str) -> Vec<serde_json::Value> {
@@ -774,7 +822,7 @@ fn fix_review(agy: &Agy<'_>, scenario: &str, args: &[String]) {
     let body = serde_json::json!({"conversation_id":id,"status":"SUCCESS","response":text,
         "structured_output":doc,"duration_seconds":1,"num_turns":1,"usage":{"input_tokens":100,
         "output_tokens":160,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":260}});
-    emit(serde_json::json!({"event":"result","result":body}));
+    emit_answer(id, body);
 }
 
 /// The reviewer scenarios (see the module doc).
@@ -786,11 +834,11 @@ fn review(agy: &Agy<'_>, scenario: &str, prompt: &str) {
         let doc = if scenario == "source_check_bad" { serde_json::json!("{not json") }
             else { source_check::document(prompt) };
         source_check::wait_gate();
-        emit(serde_json::json!({"event":"result", "result": {
+        emit_answer(id, serde_json::json!({
             "conversation_id":id, "status":"SUCCESS", "response":doc.to_string(),
             "structured_output":doc, "duration_seconds":1, "num_turns":1,
             "usage":{"input_tokens":100,"output_tokens":160,"total_tokens":260}
-        }}));
+        }));
         return;
     }
     step(id, 0, "user_input", None);
@@ -808,10 +856,10 @@ fn review(agy: &Agy<'_>, scenario: &str, prompt: &str) {
         let doc = review_fix::with_empty_edits(doc, prompt);
         let text = format!("{doc}\n");
         response_step(id, index + 1, 120, &text);
-        emit(serde_json::json!({"event":"result","result":{"conversation_id":id,"status":"SUCCESS",
+        emit_answer(id, serde_json::json!({"conversation_id":id,"status":"SUCCESS",
             "response":text,"structured_output":doc,"duration_seconds":1,"num_turns":1,
             "usage":{"input_tokens":100,"output_tokens":160,"thinking_tokens":0,"cache_read_tokens":0,
-            "total_tokens":260}}}));
+            "total_tokens":260}}));
         return;
     }
     let input = Path::new(".agent").join("review-input");
@@ -889,7 +937,8 @@ fn review(agy: &Agy<'_>, scenario: &str, prompt: &str) {
     let doc = if scenario == "review_bad" { doc } else { review_fix::with_empty_edits(doc, prompt) };
     let text = format!("{doc}\n");
     response_step(id, index.max(6), 120, &text);
-    let mut body = serde_json::json!({"conversation_id":id,"status":"SUCCESS","response":text,
+    let response = if scenario == "review_no_output" { NO_DOCUMENT_RESPONSE.to_string() } else { text };
+    let mut body = serde_json::json!({"conversation_id":id,"status":"SUCCESS","response":response,
         "duration_seconds":1,"num_turns":1,"usage":{"input_tokens":100,"output_tokens":160,
         "thinking_tokens":0,"cache_read_tokens":0,"total_tokens":260}});
     if scenario == "review_not_object" {
@@ -897,7 +946,7 @@ fn review(agy: &Agy<'_>, scenario: &str, prompt: &str) {
     } else if scenario != "review_no_output" {
         body["structured_output"] = doc;
     }
-    emit(serde_json::json!({"event":"result","result":body}));
+    emit_answer(id, body);
 }
 
 /// SR-3: the string entries of a spec's list field, `[]` when absent (copied
@@ -974,7 +1023,7 @@ fn spec_confirm(agy: &Agy<'_>) {
         "duration_seconds":1,"num_turns":1,"usage":{"input_tokens":100,"output_tokens":160,
         "thinking_tokens":0,"cache_read_tokens":0,"total_tokens":260}});
     body["structured_output"] = doc;
-    emit(serde_json::json!({"event":"result","result":body}));
+    emit_answer(id, body);
 }
 
 /// The SR-2 spec reviewer scenarios (see the module doc); SR-3's
@@ -1020,16 +1069,59 @@ fn spec_review(agy: &Agy<'_>, scenario: &str, prompt: &str) {
     };
     let text = format!("{doc}\n");
     response_step(id, 5, 120, &text);
-    let mut body = serde_json::json!({"conversation_id":id,"status":"SUCCESS","response":text,
+    let no_output = scenario == "spec_review_no_output";
+    let response = if no_output { NO_DOCUMENT_RESPONSE.to_string() } else { text };
+    let mut body = serde_json::json!({"conversation_id":id,"status":"SUCCESS","response":response,
         "duration_seconds":1,"num_turns":1,"usage":{"input_tokens":100,"output_tokens":160,
         "thinking_tokens":0,"cache_read_tokens":0,"total_tokens":260}});
-    if scenario != "spec_review_no_output" {
+    if !no_output {
         body["structured_output"] = doc;
     }
-    emit(serde_json::json!({"event":"result","result":body}));
+    emit_answer(id, body);
+}
+
+fn start_lock_holder(path: &std::ffi::OsStr) {
+    use std::io::BufRead;
+    let Ok(exe) = std::env::current_exe() else {
+        eprintln!("fake-agy: cannot find its own executable");
+        std::process::exit(5);
+    };
+    let spawned = std::process::Command::new(exe)
+        .env("FAKE_AGY_HOLD_LOCK", path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .spawn();
+    let Ok(mut holder) = spawned else {
+        eprintln!("fake-agy: cannot start the lock holder");
+        std::process::exit(5);
+    };
+    let mut line = String::new();
+    if let Some(out) = holder.stdout.take() {
+        let _ = std::io::BufReader::new(out).read_line(&mut line);
+    }
+    if line.trim() != "held" {
+        eprintln!("fake-agy: the lock holder did not take the lock");
+        std::process::exit(5);
+    }
+}
+
+fn hold_lock(path: std::ffi::OsString) {
+    let opened = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path);
+    let Ok(file) = opened else { std::process::exit(4) };
+    if file.lock().is_err() {
+        std::process::exit(4);
+    }
+    println!("held");
+    let _ = std::io::stdout().flush();
+    std::thread::sleep(std::time::Duration::from_secs(30));
+    drop(file);
 }
 
 fn main() {
+    if let Some(path) = std::env::var_os("FAKE_AGY_HOLD_LOCK") {
+        hold_lock(path);
+        return;
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     log_args(&args);
     if args == ["-p", "/usage", "--output-format", "json"] {
@@ -1092,6 +1184,34 @@ fn main() {
         if std::env::var("FAKE_AGY_LOGGED_OUT").ok().as_deref() == Some("1") || by_file_out {
             println!("Please sign in to use Antigravity");
         } else {
+            if let Some(path) = std::env::var_os("FAKE_AGY_MODELS_STARTED") {
+                if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                    let ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0);
+                    let _ = writeln!(file, "{ms}");
+                }
+            }
+            let held = match std::env::var_os("FAKE_AGY_MODELS_LOCK")
+                .map(|path| std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path))
+            {
+                Some(Ok(file)) if file.try_lock().is_err() => {
+                    eprintln!("fake-agy: an earlier agy models still holds the lock");
+                    std::process::exit(3);
+                }
+                Some(Ok(file)) => Some(file),
+                _ => None,
+            };
+            if let (Ok("1"), Some(path)) =
+                (std::env::var("FAKE_AGY_MODELS_DESCENDANT").as_deref(), std::env::var_os("FAKE_AGY_MODELS_LOCK"))
+            {
+                drop(held);
+                start_lock_holder(&path);
+            }
+            if let Some(ms) = std::env::var("FAKE_AGY_MODELS_SLEEP_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
             // The real agy 1.2.17 prints this line first, then one
             // `id<TAB>display name` line per model.
             println!("Fetching available models...");

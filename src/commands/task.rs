@@ -797,7 +797,12 @@ pub fn result(paths: &Paths, cwd: &Path, needle: &str, run: Option<&str>, json: 
         None => None,
     };
     let masker = crate::redact::Masker::load(Some(&paths.home));
-    let brief =crate::brief::for_result_event(&masker, &detail);
+    // SMALL-21: with --run the brief is whole; it is what every cut hint names.
+    let brief = if wanted_run.is_some() {
+        crate::brief::whole_for_result_event(&masker, &detail)
+    } else {
+        crate::brief::for_result_event(&masker, &detail)
+    };
     let mut v = serde_json::json!({
         "ok": true,
         "task_id": task_id,

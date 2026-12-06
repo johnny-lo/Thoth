@@ -64,7 +64,13 @@ pub(crate) fn find_profile_ignoring_case<'a>(profiles: &'a [Profile], id: &str) 
 
 pub fn add(paths: &Paths, args: AddArgs<'_>) -> Result<i32> {
     check_new_profile_id(args.id)?;
-    require_supported_harness("--harness", args.harness)?;
+    // DEMO-1: the demo harness is accepted only in a state directory `thoth
+    // demo` made; anywhere else it is refused like any unknown harness.
+    let demo_here = args.harness == crate::adapter::demo::HARNESS_NAME
+        && crate::adapter::demo::is_demo_home(&paths.home);
+    if !demo_here {
+        require_supported_harness("--harness", args.harness)?;
+    }
     if !args.config_dir.is_dir() {
         bail!("config dir does not exist: {}", args.config_dir.display());
     }
@@ -260,7 +266,18 @@ pub fn probe_auth(paths: &Paths, id: &str) -> Result<(Profile, crate::adapter::A
 /// `probe_auth` for a profile already in hand: no database, no writes, no
 /// output. `thoth doctor` calls it for every registered profile.
 pub fn probe_auth_profile(profile: &Profile) -> Result<crate::adapter::AuthStatus> {
+    probe_auth_profile_within(profile, None)
+}
+
+pub(crate) fn probe_auth_profile_within(
+    profile: &Profile,
+    limit: Option<std::time::Duration>,
+) -> Result<crate::adapter::AuthStatus> {
     let adapter = crate::adapter::for_harness(&profile.harness);
+    // DEMO-1: a harness with nothing to log in to answers without a program.
+    if let Some(status) = adapter.auth_without_program() {
+        return Ok(status);
+    }
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let plan = adapter.auth_command(&profile.config_dir, &cwd);
 
@@ -280,14 +297,30 @@ pub fn probe_auth_profile(profile: &Profile) -> Result<crate::adapter::AuthStatu
     for (k, v) in &plan.env {
         cmd.env(k, v);
     }
-    let out = cmd.output().map_err(|e| {
+    let spawn_error = |e: std::io::Error| {
         let hint = if e.kind() == std::io::ErrorKind::NotFound {
             "; set THOTH_CODEX_BIN or THOTH_CLAUDE_BIN to the real executable"
         } else {
             ""
         };
         anyhow::anyhow!("could not run {}: {e}{hint}", plan.program)
-    })?;
+    };
+    let out = match limit {
+        None => cmd.output().map_err(spawn_error)?,
+        Some(limit) => {
+            use crate::commands::bounded_output::{output_within, TreeNotStopped, Waited};
+            output_within(&mut cmd, limit).map_err(|e| match e {
+                Waited::Spawn(e) => spawn_error(e),
+                Waited::TimedOut => anyhow::anyhow!("timed out"),
+                Waited::Wait(e) => anyhow::anyhow!("could not wait for {}: {e}", plan.program),
+                Waited::NotStopped { timed_out, detail } => anyhow::Error::new(TreeNotStopped(format!(
+                    "{}{} and what it started could not be stopped within the limit: {detail}",
+                    if timed_out { "timed out; " } else { "" },
+                    plan.program
+                ))),
+            })?
+        }
+    };
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     let status = adapter.parse_auth_output(out.status.success(), &stdout, &stderr).map_err(|e| {

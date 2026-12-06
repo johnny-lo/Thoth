@@ -991,7 +991,7 @@ fn render_window(h: &mut String, w: &Window) {
         let _ = writeln!(
             h,
             "<li><span class=\"wname\">{name}</span><span class=\"meter\"></span><span class=\"pct\">已重置</span>\
-             <span class=\"wdetail\">上次讀到 {}（{observed}），已在 {} 重置</span></li>",
+             <span class=\"wdetail\">上次讀到已用 {}（{observed}），已在 {} 重置</span></li>",
             percent(w.used),
             esc(&reset)
         );
@@ -1011,7 +1011,7 @@ fn render_window(h: &mut String, w: &Window) {
         let _ = writeln!(
             h,
             "<li><span class=\"wname\">{name}</span><span class=\"meter\"><span class=\"fill {class}\" style=\"width:{used:.0}%\"></span></span>\
-             <span class=\"pct\">{}</span><span class=\"wdetail\">{reset}資料讀於 {observed}</span></li>",
+             <span class=\"pct\">已用 {}</span><span class=\"wdetail\">{reset}資料讀於 {observed}</span></li>",
             percent(used)
         );
     }
@@ -1025,7 +1025,7 @@ fn render_extra_bucket(h: &mut String, b: &ExtraBucket) {
         let used = if w.is_reset() {
             "已重置".to_string()
         } else {
-            percent(w.used)
+            format!("已用 {}", percent(w.used))
         };
         let _ = writeln!(
             h,
@@ -1207,7 +1207,9 @@ fn write_atomically(target: &Path, page: &str) -> Result<()> {
     Ok(())
 }
 
-fn open_in_browser(path: &Path) -> Result<()> {
+/// Opens `path` in the default browser without waiting, as `thoth report
+/// --open` does; `thoth demo` opens its page the same way.
+pub(crate) fn open_in_browser(path: &Path) -> Result<()> {
     use std::process::{Command, Stdio};
 
     // Explorer opens a file with its default handler without going through

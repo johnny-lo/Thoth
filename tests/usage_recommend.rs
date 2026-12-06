@@ -845,7 +845,7 @@ fn profile_usage_human_output_uses_plain_strings() {
         "{text}"
     );
     assert!(
-        text.contains("five_hour: 42.0% resets_at=2100-01-01T00:00:00Z"),
+        text.contains("five_hour: 42.0% used resets_at=2100-01-01T00:00:00Z"),
         "{text}"
     );
     assert!(!text.contains('"'), "{text}");

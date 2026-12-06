@@ -383,6 +383,28 @@ fn forwardable_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<Stri
     .collect()
 }
 
+/// REVFIX-2: the `UnsetEnvironment=` property of a unit started while this
+/// process's state directory is one `thoth demo` made (it holds the
+/// `demo.json` that command writes); `None` for any other state directory,
+/// whose units get exactly the arguments they always had (an ordinary runner
+/// still gets what the user manager holds).
+///
+/// A unit does not start from the caller's environment but from the user
+/// manager's, with every `--setenv` on top, so a name the demo only drops
+/// from its own commands still reaches the runner when the manager holds it
+/// (a records folder, a machine name, an account folder, a git repository).
+/// systemd applies `UnsetEnvironment=` last, after the manager's environment
+/// and every `--setenv` (measured on systemd 259), so neither a value the
+/// manager holds nor one a stand-in adds survives, while what thoth forwards
+/// (THOTH_HOME, the round's git settings) is never named and stays. An empty
+/// value instead would not do: git takes an empty GIT_DIR or GIT_WORK_TREE as
+/// set (exit 128) and an empty GIT_INDEX_FILE as another index.
+fn demo_unset_environment() -> Option<String> {
+    let home = crate::config::Paths::from_env().ok()?.home;
+    crate::adapter::demo::is_demo_home(&home)
+        .then(|| format!("UnsetEnvironment={}", crate::commands::demo::unit_unset_names().join(" ")))
+}
+
 /// A `systemd-run` invocation that will start `unit` as a runner unit, with
 /// the caller's environment and `cwd`; the caller appends mode flags, `--` and
 /// the command.
@@ -400,6 +422,9 @@ fn systemd_run(unit: &str, cwd: &Path) -> Result<Command> {
     cmd.arg(wd);
     for p in UNIT_PROPERTIES {
         cmd.arg("-p").arg(p);
+    }
+    if let Some(unset) = demo_unset_environment() {
+        cmd.arg("-p").arg(unset);
     }
     for kv in forwardable_env(std::env::vars_os()) {
         cmd.arg(format!("--setenv={kv}"));
@@ -677,13 +702,31 @@ pub fn release_job(pid: u32) {
     }
 }
 
+/// CANCEL-1: the start of a just-started unit's main process `pid`, kept
+/// only when `pid` is, after the read, still the main process of `unit`: in
+/// that unit's `runner` subgroup. Read first, then checked, so a pid that
+/// passed to another process in between is never kept; a runner that has
+/// already exited (and was reaped by systemd) has no start to keep.
+fn start_in_unit(pid: u32, unit: &str) -> Option<super::start::Start> {
+    let start = super::start::of_pid(pid)?;
+    let cg = cgroup_path_of(&pid.to_string()).ok()??;
+    let dir = runner_unit_dir(&cg)?;
+    (dir.file_name().and_then(|n| n.to_str()) == Some(unit)).then_some(start)
+}
+
 impl ProcessController for LinuxProcessController {
     /// Starts `program` as the main process of a new runner unit and returns
-    /// its pid once it has `exec`'d. The process is systemd's child, not this
-    /// one's: nothing this process holds (pipes a test harness is reading,
-    /// a terminal) is inherited, which is what `clear_std_handle_inheritance`
-    /// has to arrange by hand on Windows.
-    fn spawn_detached(&self, program: &str, args: &[String], cwd: &Path) -> Result<u32> {
+    /// its pid once it has `exec`'d, with its start (`start_in_unit`). The
+    /// process is systemd's child, not this one's: nothing this process
+    /// holds (pipes a test harness is reading, a terminal) is inherited,
+    /// which is what `clear_std_handle_inheritance` has to arrange by hand
+    /// on Windows.
+    fn spawn_detached_started(
+        &self,
+        program: &str,
+        args: &[String],
+        cwd: &Path,
+    ) -> Result<(u32, Option<super::start::Start>)> {
         let program = resolve_program(program)?;
         let unit = new_unit_name();
         let pidfile = runtime_dir().join(format!("{unit}.pid"));
@@ -719,6 +762,7 @@ impl ProcessController for LinuxProcessController {
                 return Err(e);
             }
         };
+        let start = start_in_unit(pid, &unit);
         // Review finding 1: the whole design rests on the runner sitting in
         // its unit's `runner` subgroup (that is what `ensure_supervised` and
         // `spawn_child` check). A user manager that ignores `Delegate=`/
@@ -742,7 +786,7 @@ impl ProcessController for LinuxProcessController {
                 );
             }
         }
-        Ok(pid)
+        Ok((pid, start))
     }
 
     /// Starts the harness child inside its own `worker-<pid>` group; see

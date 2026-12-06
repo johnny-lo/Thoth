@@ -513,7 +513,7 @@ fn recommend_lists_account_facts_only() {
             // and `tables` is null without --tables.
             assert_eq!(
                 keys,
-                ["candidates", "live_quota_refresh", "model", "quota_reserve_percent", "role", "score_refresh", "tables", "task_history", "task_id", "unmatched"],
+                ["candidates", "live_quota_refresh", "model", "model_list_refresh", "quota_reserve_percent", "role", "score_refresh", "tables", "task_history", "task_id", "unmatched"],
                 "{v}"
             );
             assert!(v["tables"].is_null(), "{v}");

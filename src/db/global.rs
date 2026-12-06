@@ -172,6 +172,35 @@ pub fn set_profile_models(conn: &Connection, id: &str, models_json: &str, seen_a
     Ok(())
 }
 
+pub fn profile_models_row(conn: &Connection, id: &str) -> Result<Option<(Option<String>, Option<String>)>> {
+    if !crate::db::migrations::column_exists(conn, "profiles", "models")? {
+        let exists = conn
+            .query_row("SELECT 1 FROM profiles WHERE profile_id = ?1", params![id], |_| Ok(()))
+            .optional()?;
+        return Ok(exists.map(|()| (None, None)));
+    }
+    Ok(conn
+        .query_row("SELECT models, models_seen_at FROM profiles WHERE profile_id = ?1", params![id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?)
+}
+
+pub fn set_profile_models_if_unchanged(
+    conn: &Connection,
+    id: &str,
+    models_json: &str,
+    seen_at: &str,
+    observed: &(Option<String>, Option<String>),
+) -> Result<bool> {
+    let changed = conn.execute(
+        "UPDATE profiles SET models = ?2, models_seen_at = ?3 \
+         WHERE profile_id = ?1 AND models IS ?4 AND models_seen_at IS ?5",
+        params![id, models_json, seen_at, observed.0, observed.1],
+    )?;
+    Ok(changed > 0)
+}
+
 /// A stored model list and when it was read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredModels {
