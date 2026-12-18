@@ -1,13 +1,3 @@
-//! PANEL-3 AC1 and AC2: the login name (the part of the login email before
-//! `@`) that the login checks store on a profile, and where a person reads
-//! it: `thoth doctor`'s profile headings and the report page's account block.
-//! `profile list --json` gains `login_name` and `login_name_seen_at`; nothing
-//! else in `--json` changes, and the shared records never carry it.
-//!
-//! Every email here is made up (`FAKE_AUTH_EMAIL` sets the one fake-claude
-//! reports). Always the fakes and a temporary THOTH_HOME; the database is
-//! never opened: every row comes from the CLI.
-
 mod common;
 
 use common::Fixture;
@@ -16,18 +6,13 @@ use std::collections::BTreeSet;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
-/// The variable AC2's masking example sets, and its made-up value.
 const SECRET_VAR: &str = "PANEL3_TEST_TOKEN";
 const SECRET_VALUE: &str = "dummyLoginValue7";
 
-/// `f.cmd()` without any inherited variable whose name holds KEY, TOKEN,
-/// SECRET or PASSWORD (names only are read), without the two benchmark keys,
-/// and in English.
 fn cmd(f: &Fixture) -> assert_cmd::Command {
     let mut c = f.cmd();
     for name in std::env::vars_os().map(|(name, _)| name) {
         let upper = name.to_string_lossy().to_uppercase();
-        // GITENV-1: with GIT_CONFIG_KEY_n the count and values go too, so git never sees a count without its keys
         if ["KEY", "TOKEN", "SECRET", "PASSWORD"].iter().any(|w| upper.contains(w)) || upper == "GIT_CONFIG_COUNT" || upper.starts_with("GIT_CONFIG_VALUE_") {
             c.env_remove(&name);
         }
@@ -39,7 +24,6 @@ fn cmd(f: &Fixture) -> assert_cmd::Command {
     c
 }
 
-/// Exit code, stdout, stderr.
 fn run(c: &mut assert_cmd::Command) -> (i32, String, String) {
     let out = c.output().unwrap();
     (
@@ -70,7 +54,6 @@ fn setup(ids: &[&str]) -> Fixture {
     f
 }
 
-/// `profile check ID --json` with `vars` set; exit code and stdout.
 fn check(f: &Fixture, id: &str, vars: &[(&str, &str)]) -> (i32, String) {
     let mut c = cmd(f);
     for (k, v) in vars {
@@ -86,7 +69,6 @@ fn check_email(f: &Fixture, id: &str, email: &str) {
     assert_eq!(code, 0, "{stdout}");
 }
 
-/// `login_name` and `login_name_seen_at` of one profile in `profile list --json`.
 fn stored(f: &Fixture, id: &str) -> (Value, Value) {
     let mut c = cmd(f);
     c.args(["profile", "list", "--json"]);
@@ -117,7 +99,6 @@ fn line_starting<'a>(text: &'a str, prefix: &str) -> &'a str {
         .unwrap_or_else(|| panic!("no line starting with {prefix:?}:\n{text}"))
 }
 
-/// `thoth doctor` (any exit code) with `vars` set; stdout.
 fn doctor(f: &Fixture, vars: &[(&str, &str)], json: bool) -> String {
     let mut c = cmd(f);
     for (k, v) in vars {
@@ -158,11 +139,9 @@ fn login_name_check_stores_overwrites_and_keeps_the_old_one() {
     assert_eq!(name(&f, "claude-a"), "bob");
     let bob = stored(&f, "claude-a");
 
-    // No email this time: the old name and its time stay.
     check_email(&f, "claude-a", "none");
     assert_eq!(stored(&f, "claude-a"), bob);
 
-    // Logged out, or the check failed: the old name stays.
     let logout = f.home_path().join("logout.marker");
     std::fs::write(&logout, "x").unwrap();
     let (code, _) = check(&f, "claude-a", &[("FAKE_AUTH_EMAIL", "eve@example.org"), ("FAKE_LOGOUT_MARKER", logout.to_str().unwrap())]);
@@ -189,7 +168,6 @@ fn login_name_takes_the_part_before_the_first_at() {
     check_email(&f, "claude-e", "  carol@example.org  ");
     assert_eq!(name(&f, "claude-e"), "carol");
 
-    // An email without a name keeps the one stored before.
     check_email(&f, "claude-d", "noatsign");
     assert_eq!(name(&f, "claude-d"), "alice");
 }
@@ -216,7 +194,6 @@ fn login_name_dispatch_stores_it_codex_has_none_and_records_never_carry_it() {
     c.args(["wait", "--run", &run_id, "--timeout", "180s", "--json"]);
     f.run_ok(c, "wait --run");
 
-    // codex reports no email: never a name.
     let _ = check(&f, "codex-a", &[]);
     assert_eq!(stored(&f, "codex-a"), (Value::Null, Value::Null));
 
@@ -244,15 +221,12 @@ fn login_name_doctor_heading_uses_its_own_check_then_the_stored_name() {
     let zh = doctor(&f, &[("FAKE_AUTH_EMAIL", "alice@example.org"), ("THOTH_LANG", "zh-TW")], false);
     line_starting(&zh, "帳號 claude-a（alice，Pro） … ");
 
-    // doctor's own check first; it never writes the name.
     let fresh = doctor(&f, &[("FAKE_AUTH_EMAIL", "carol@example.org")], false);
     line_starting(&fresh, "Profile claude-a (carol, Pro) … ");
     assert_eq!(name(&f, "claude-a"), "alice");
-    // No email from its check: the stored name.
     let kept = doctor(&f, &[("FAKE_AUTH_EMAIL", "none")], false);
     line_starting(&kept, "Profile claude-a (alice, Pro) … ");
 
-    // --json: the same keys in every item and in every item's data.
     let shape = |text: &str| -> Vec<(String, BTreeSet<String>, BTreeSet<String>)> {
         parse(text)["items"]
             .as_array()
@@ -299,8 +273,6 @@ fn login_name_equal_to_a_known_secret_is_masked() {
     assert!(!page.contains(SECRET_VALUE), "{page}");
 }
 
-/// A `thoth` child started in the background, with the environment
-/// `Fixture::cmd` sets for a foreground one (as tests/write_lock.rs does).
 fn spawn(f: &Fixture, args: &[&str], envs: &[(&str, &str)]) -> std::process::Child {
     let mut c = common::scrubbed(std::process::Command::new(env!("CARGO_BIN_EXE_thoth")));
     for var in [
@@ -336,14 +308,10 @@ fn spawn(f: &Fixture, args: &[&str], envs: &[(&str, &str)]) -> std::process::Chi
     c.spawn().expect("spawn thoth")
 }
 
-/// PANEL-3 AC2: a login check whose global database is locked by another
-/// writer still succeeds; it only warns on stderr, once, that the login name
-/// of that profile was not stored, and `--json` keeps `logged_in` true.
 #[test]
 fn login_name_a_locked_global_database_only_warns_on_stderr() {
     let f = setup(&["claude-a", "claude-b"]);
 
-    // claude-b is logged out through the CLI: a run whose session was rejected
     let spec = f.home_path().join("spec.json");
     std::fs::write(&spec, Fixture::SPEC).unwrap();
     let mut c = cmd(&f);
@@ -364,10 +332,8 @@ fn login_name_a_locked_global_database_only_warns_on_stderr() {
         v["profiles"].as_array().unwrap().iter().find(|p| p["profile_id"] == id).unwrap()["status"].as_str().unwrap().to_string()
     };
     assert_eq!(status_of("claude-b"), "logged_out");
-    // the person logs in again
     std::fs::remove_file(&marker).unwrap();
 
-    // a check of claude-b that logs it in again holds global.db's write lock
     let hold = f.home_path().join("hold");
     let hold_s = hold.display().to_string();
     let holder = spawn(
@@ -381,16 +347,11 @@ fn login_name_a_locked_global_database_only_warns_on_stderr() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 
-    // meanwhile claude-a's check cannot store its login name. The holder
-    // keeps the lock until this command has exited, so every write it tries
-    // is refused however long it waits: the debug-only busy-timeout switch
-    // only shortens a wait for a lock it can never get (5 s each without it).
     let mut c = cmd(&f);
     c.env("FAKE_AUTH_EMAIL", "alice@example.org")
         .env("THOTH_TEST_BUSY_TIMEOUT_MS", "300")
         .args(["profile", "check", "claude-a", "--json"]);
     let (code, stdout, stderr) = run(&mut c);
-    // release the holder before any assertion can end the test
     std::fs::remove_file(&hold).unwrap();
     let held = holder.wait_with_output().unwrap();
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");

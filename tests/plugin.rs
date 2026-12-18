@@ -120,7 +120,6 @@ fn ac4_skill_keeps_the_workflow_steps_and_details() {
         "new evidence codes the reviewer can cite",
         "leaves `thoth status`",
         "`runs[].worktree`",
-        // RJ-3: the commander chooses and says why on every launch
         "--reason \"...\"",
         "task_history",
         "unmatched",
@@ -130,8 +129,6 @@ fn ac4_skill_keeps_the_workflow_steps_and_details() {
     }
 }
 
-/// RJ-3: Thoth no longer picks, hands over or recommends, and reviews never
-/// wait for a reset; the skill must not teach any of it.
 #[test]
 fn ac5_skill_teaches_nothing_thoth_no_longer_does() {
     let skill = fs::read_to_string(SKILL).unwrap();
@@ -177,7 +174,6 @@ fn ac4_skill_starts_with_required_frontmatter() {
 }
 
 fn portability_violations(text: &str) -> Vec<String> {
-    // The public repository's own name is not a private path.
     let lower = text.to_ascii_lowercase().replace("johnny-lo/thoth", "");
     let mut found = Vec::new();
     for forbidden in [

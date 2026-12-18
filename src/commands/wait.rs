@@ -9,25 +9,22 @@ use anyhow::Result;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// Exit code when the wait times out. Distinct from 1 (a real error) so a
-/// Supervisor script can tell "still running" from "something broke".
 pub const TIMEOUT_EXIT_CODE: i32 = 3;
 
 pub fn run(paths: &Paths, cwd: &Path, task: &str, timeout_seconds: u64, json: bool) -> Result<i32> {
     let (_repo_id, _root, conn) = crate::commands::task::open_repo(paths, cwd)?;
     let task_id = ids::resolve_prefix(&state::list_task_ids(&conn)?, task)?;
     let deadline = Instant::now() + Duration::from_secs(timeout_seconds);
+    let mut settler = Settler::default();
 
     loop {
+        settler.settle(paths, &conn);
         let t = state::get_task(&conn, &task_id)?
             .ok_or_else(|| anyhow::anyhow!("task {task_id} disappeared"))?;
         let reached = TaskStatus::parse(&t.status)
             .map(|s| s.is_wait_terminal())
             .unwrap_or(false);
         if reached {
-            // BRIEF-1: the task's last implementer run, by run id, and what
-            // its own newest delivery says; another run's result never
-            // stands in for it.
             let run_id = state::list_runs_for_task(&conn, &task_id)?
                 .into_iter()
                 .filter(|r| r.role == crate::model::role::IMPLEMENTER)
@@ -45,10 +42,24 @@ pub fn run(paths: &Paths, cwd: &Path, task: &str, timeout_seconds: u64, json: bo
                 "run_id": run_id,
             });
             delivery.insert_keys(&mut v);
+            let any_result = state::latest_event_of_type(&conn, event_type::RESULT_INGESTED, Some(&task_id))?.is_some();
+            let (headline, commands) = match (&run_id, delivery.brief.is_some(), any_result) {
+                (Some(r), true, _) => (
+                    format!("Task {task_id} is {} after run {r}{}; the commander reads that run's result.", t.status, delivery.judged()),
+                    vec![format!("thoth task result {task_id} --run {r} --json")],
+                ),
+                (None, _, true) => (
+                    format!("Task {task_id} is {}; the commander reads its newest result.", t.status),
+                    vec![format!("thoth task result {task_id} --json")],
+                ),
+                _ => (
+                    format!("Task {task_id} is {} with no ingested result; the commander reads its events to find out why.", t.status),
+                    vec![format!("thoth events --task {task_id} --json")],
+                ),
+            };
+            crate::commands::hints::attach(&mut v, &headline, commands);
             let mut human = format!("{task_id} {}", t.status);
             if let Some(b) = &delivery.brief {
-                // SMALL-21: the hint names the run the brief came from, whose
-                // `task result --run` form shows it whole.
                 let full_text = match &run_id {
                     Some(r) => format!("thoth task result {task_id} --run {r}"),
                     None => format!("thoth task result {task_id}"),
@@ -56,6 +67,7 @@ pub fn run(paths: &Paths, cwd: &Path, task: &str, timeout_seconds: u64, json: bo
                 human.push('\n');
                 human.push_str(&brief::human_lines(b, &full_text));
             }
+            human.push_str(&delivery.unsettled());
             output::emit(json, &v, &human);
             return Ok(0);
         }
@@ -68,6 +80,14 @@ pub fn run(paths: &Paths, cwd: &Path, task: &str, timeout_seconds: u64, json: bo
                 "run_id": serde_json::Value::Null,
             });
             Delivery::default().insert_keys(&mut v);
+            crate::commands::hints::attach(
+                &mut v,
+                &format!("Task {task_id} is still {} after the wait timed out; the commander waits again.", t.status),
+                vec![format!(
+                    "thoth wait {task_id} --timeout {} --json",
+                    crate::commands::hints::duration(timeout_seconds)
+                )],
+            );
             output::emit(
                 json,
                 &v,
@@ -79,19 +99,35 @@ pub fn run(paths: &Paths, cwd: &Path, task: &str, timeout_seconds: u64, json: bo
     }
 }
 
-/// BRIEF-1: what a wait reports about one run's outcome: the delivery's
-/// `result_status` and `claim_count` (an implementer's) and the short
-/// conclusion (an implementer's delivery or a reviewer's judgement). Each is
-/// null when the run has none.
+#[derive(Default)]
+struct Settler {
+    warned: bool,
+}
+
+impl Settler {
+    fn settle(&mut self, paths: &Paths, conn: &rusqlite::Connection) {
+        let now = ids::now_rfc3339();
+        match crate::runner::settle_dead_runners(conn, &now, crate::runner::SettledBy::Wait) {
+            Ok(settled) if !settled.is_empty() => crate::commands::report::refresh_if_present(paths),
+            Ok(_) => {}
+            Err(e) if !self.warned => {
+                self.warned = true;
+                masked_eprintln!("warning: could not settle runs whose runner is gone: {e:#}");
+            }
+            Err(_) => {}
+        }
+    }
+}
+
 #[derive(Default)]
 struct Delivery {
     result_status: serde_json::Value,
     claim_count: serde_json::Value,
     brief: Option<Brief>,
+    batch: Option<Vec<serde_json::Value>>,
 }
 
 impl Delivery {
-    /// An implementer run's newest `result_ingested` event.
     fn of_run(conn: &rusqlite::Connection, task_id: &str, run_id: &str) -> Result<Delivery> {
         let detail = state::events_since(conn, 0, Some(task_id))?
             .into_iter()
@@ -105,12 +141,26 @@ impl Delivery {
             result_status: d["result_json"]["status"].clone(),
             claim_count: d["claim_count"].clone(),
             brief: Some(brief::for_result_event(&Masker::current(), &d)),
+            batch: crate::batch_review::verdicts_of(&d),
         })
     }
 
-    /// A reviewer run's own judgement; no `result_status` or `claim_count`.
     fn of_judgement(brief: Option<Brief>) -> Delivery {
         Delivery { brief, ..Delivery::default() }
+    }
+
+    fn unsettled(&self) -> String {
+        crate::batch_review::unsettled_lines(self.batch.as_deref().unwrap_or_default())
+            .iter()
+            .map(|line| format!("\n{line}"))
+            .collect()
+    }
+
+    fn judged(&self) -> String {
+        match &self.batch {
+            Some(list) => format!(", {}", crate::batch_review::settled_count(list)),
+            None => String::new(),
+        }
     }
 
     fn insert_keys(&self, v: &mut serde_json::Value) {
@@ -122,8 +172,6 @@ impl Delivery {
     }
 }
 
-/// BRIEF-1: a run's own outcome for `wait --run`, by its role, and the
-/// command that shows the full text behind its brief.
 fn run_delivery(conn: &rusqlite::Connection, r: &state::Run) -> Result<(Delivery, String)> {
     let masker = Masker::current();
     Ok(match r.role.as_str() {
@@ -149,13 +197,6 @@ fn run_delivery(conn: &rusqlite::Connection, r: &state::Run) -> Result<(Delivery
     })
 }
 
-/// AGY-1 (AC2): the `tools_unknown` of a run's newest `run_usage` event:
-/// the agy tool names its tool lock denied that Thoth does not know. `[]`
-/// when the run has no `run_usage` yet (still running, crashed before its
-/// result), when the event has no such key (a Claude or codex run, or one
-/// written before AGY-1), or when the key is not an array of strings. Only
-/// this run's own events count, and only its newest usage: a resume's
-/// usage replaces the interrupted launch's.
 fn tools_unknown_for_run(conn: &rusqlite::Connection, task_id: &str, run_id: &str) -> Vec<String> {
     let newest = state::events_since(conn, 0, Some(task_id))
         .unwrap_or_default()
@@ -166,9 +207,6 @@ fn tools_unknown_for_run(conn: &rusqlite::Connection, task_id: &str, run_id: &st
     tools_unknown_of(newest.as_ref())
 }
 
-/// `detail.tools_unknown` of one `run_usage` detail as a list of strings;
-/// `[]` for no detail, no key, or anything but an array whose every
-/// element is a string.
 fn tools_unknown_of(detail: Option<&serde_json::Value>) -> Vec<String> {
     detail
         .and_then(|d| d.get("tools_unknown"))
@@ -177,8 +215,6 @@ fn tools_unknown_of(detail: Option<&serde_json::Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// AGY-1 (AC2): the line a human sees under `wait --run`'s first line when
-/// `tools_unknown` is not empty; `None` when it is.
 fn tools_unknown_line(tools_unknown: &[String]) -> Option<String> {
     if tools_unknown.is_empty() {
         return None;
@@ -189,20 +225,6 @@ fn tools_unknown_line(tools_unknown: &[String]) -> Option<String> {
     ))
 }
 
-/// Open question 6's ruling: block on one **run**'s terminal status.
-///
-/// `TaskStatus::is_wait_terminal` deliberately excludes `pass` and `reject`, so
-/// the task-level `wait` returns `in_review` the moment `review start` does and
-/// can never carry a verdict. A reviewer *run*, though, does reach a terminal
-/// status, so this is the handle: `thoth review start --json` hands back the
-/// reviewer `run_id` and the Supervisor chains `thoth wait --run <id>`.
-///
-/// Uses `RunStatus::is_terminal` (commit 6153a9b consolidated that predicate;
-/// `runner::is_run_status_terminal` already defers to it) rather than spelling
-/// the set out a third time.
-///
-/// SR-2: for a spec reviewer run, `verdict` is its spec review verdict
-/// (`APPROVE` or `REVISE`), read from the `spec_review` event it wrote.
 pub fn for_run(
     paths: &Paths,
     cwd: &Path,
@@ -213,17 +235,20 @@ pub fn for_run(
     let (_repo_id, root, conn) = crate::commands::task::open_repo(paths, cwd)?;
     let run_id = ids::resolve_prefix(&state::list_run_ids(&conn)?, needle)?;
     let deadline = Instant::now() + Duration::from_secs(timeout_seconds);
+    let mut settler = Settler::default();
 
     loop {
+        settler.settle(paths, &conn);
         let r = state::get_run(&conn, &run_id)?
             .ok_or_else(|| anyhow::anyhow!("run {run_id} disappeared"))?;
         let reached = crate::model::RunStatus::parse(&r.status)
             .map(|s| s.is_terminal())
             .unwrap_or(false);
         if reached {
-            // For a reviewer run the answer the caller wants is the verdict,
-            // not the process outcome - a reviewer that REJECTs still exits 0.
-            let mut verdict = state::get_review_for_run(&conn, &run_id)?.map(|rev| rev.verdict);
+            let mut verdict = match r.role.as_str() {
+                crate::model::role::IMPLEMENTER => None,
+                _ => state::get_review_for_run(&conn, &run_id)?.map(|rev| rev.verdict),
+            };
             if verdict.is_none() && r.role == crate::model::role::SPEC_REVIEWER {
                 verdict = crate::commands::spec_review::verdict_for_run(&conn, &run_id)?;
             }
@@ -246,12 +271,11 @@ pub fn for_run(
                 human.push('\n');
                 human.push_str(&brief::human_lines(b, &full_text));
             }
+            human.push_str(&delivery.unsettled());
             if let Some(line) = tools_unknown_line(&tools_unknown) {
                 human.push('\n');
                 human.push_str(&line);
             }
-            // RFIX-1: whether this run's fix waits for verify and confirm,
-            // and what to merge once a PASS lands.
             let pending_fix = crate::commands::review_fix::pending_fix_for_run(&conn, &r)?;
             if pending_fix == serde_json::json!(true) {
                 if let Some(line) = fix_hint(&conn, &r)? {
@@ -286,13 +310,12 @@ pub fn for_run(
                 "pending_fix": pending_fix,
             });
             delivery.insert_keys(&mut v);
+            let (headline, commands) = run_hints(&conn, &r, &delivery, pending_fix == serde_json::json!(true))?;
+            crate::commands::hints::attach(&mut v, &headline, commands);
             output::emit(json, &v, &human);
             return Ok(0);
         }
         if Instant::now() >= deadline {
-            // AGY-1: the same additive key on the timeout branch, from the
-            // run's newest usage so far (a resume that has not written one
-            // yet still shows the previous launch's).
             let tools_unknown = tools_unknown_for_run(&conn, &r.task_id, &run_id);
             let pending_fix = crate::commands::review_fix::pending_fix_for_run(&conn, &r)?;
             let mut human = format!("timed out waiting for run {run_id}; still {}", r.status);
@@ -302,15 +325,6 @@ pub fn for_run(
             }
             output::emit(
                 json,
-                // Whole-branch review Minor 1: the same key set as the
-                // terminal branch above, which is what `docs/phase2/usage.md`
-                // promises unconditionally. A script that reads
-                // `v["task_status"]` should not have to know which branch
-                // produced the document. The three extra keys are `null`
-                // rather than the run's current values on purpose: this run
-                // has not finished, so it has no `interrupted_reason` or
-                // `exit_code` yet, and reporting a `task_status` here would
-                // read like a settled answer.
                 &{
                     let mut v = serde_json::json!({
                         "ok": false,
@@ -326,8 +340,18 @@ pub fn for_run(
                         "tools_unknown": tools_unknown,
                         "pending_fix": pending_fix,
                     });
-                    // BRIEF-1: null like the verdict: nothing is settled yet.
                     Delivery::default().insert_keys(&mut v);
+                    crate::commands::hints::attach(
+                        &mut v,
+                        &format!(
+                            "Run {run_id} of task {} is still {} after the wait timed out; the commander waits again.",
+                            r.task_id, r.status
+                        ),
+                        vec![format!(
+                            "thoth wait --run {run_id} --timeout {} --json",
+                            crate::commands::hints::duration(timeout_seconds)
+                        )],
+                    );
                     v
                 },
                 &human,
@@ -338,7 +362,49 @@ pub fn for_run(
     }
 }
 
-/// RFIX-1: the next step for a run whose fix is pending.
+fn edit_run_of(conn: &rusqlite::Connection, r: &state::Run) -> Result<Option<String>> {
+    let Some(task) = state::get_task(conn, &r.task_id)? else { return Ok(None) };
+    let st = crate::commands::review_fix::state(conn, &task)?;
+    Ok(st.applied.as_ref().and_then(|(row, _)| row.reviewer_run_id.clone()))
+}
+
+fn run_hints(
+    conn: &rusqlite::Connection,
+    r: &state::Run,
+    delivery: &Delivery,
+    pending_fix: bool,
+) -> Result<(String, Vec<String>)> {
+    let (run, task) = (&r.run_id, &r.task_id);
+    Ok(match r.role.as_str() {
+        crate::model::role::REVIEWER => match edit_run_of(conn, r)?.filter(|_| pending_fix) {
+            Some(edit_run) => {
+                let next = crate::commands::hints::fix_pair(conn, task, &edit_run);
+                let approve = if next.len() > 2 { " and approves its protected changes" } else { "" };
+                (
+                    format!("Reviewer run {run} of task {task} ended {} with a pending fix; the commander verifies the fix{approve}, then confirms it with another model or effort.", r.status),
+                    next,
+                )
+            }
+            None => (
+                format!("Reviewer run {run} of task {task} ended {}; the commander reads the review.", r.status),
+                vec![format!("thoth review show {task} --json")],
+            ),
+        },
+        crate::model::role::SPEC_REVIEWER => (
+            format!("Spec reviewer run {run} of task {task} ended {}; the commander reads the spec review.", r.status),
+            vec![format!("thoth spec review show {task} --json")],
+        ),
+        _ if delivery.brief.is_some() => (
+            format!("Run {run} of task {task} ended {}{}; the commander reads its result.", r.status, delivery.judged()),
+            vec![format!("thoth task result {task} --run {run} --json")],
+        ),
+        _ => (
+            format!("Run {run} of task {task} ended {} with no ingested result; the commander reads the task's events to find out why.", r.status),
+            vec![format!("thoth events --task {task} --json")],
+        ),
+    })
+}
+
 fn fix_hint(conn: &rusqlite::Connection, r: &state::Run) -> Result<Option<String>> {
     let Some(task) = state::get_task(conn, &r.task_id)? else { return Ok(None) };
     let st = crate::commands::review_fix::state(conn, &task)?;

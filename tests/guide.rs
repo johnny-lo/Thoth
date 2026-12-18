@@ -53,8 +53,6 @@ fn ac3c_json_guide_equals_plain_guide() {
     assert_eq!(doc["guide"].as_str().unwrap().trim_end(), plain_guide().trim_end());
 }
 
-/// RJ-3: the guide is the plugin's skill as it is now (it has no comment
-/// lines), so the commander reads the choose-yourself rules from either.
 #[test]
 fn the_guide_is_the_current_plugin_skill() {
     let skill = std::fs::read_to_string(concat!(

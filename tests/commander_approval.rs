@@ -1,6 +1,3 @@
-//! LESS-5: the commander approves checks and protected test changes with a
-//! reason; review start and a PASS review record wait for those approvals.
-
 mod common;
 
 use common::Fixture;
@@ -8,8 +5,6 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-
-// --- an MCP server, as in tests/mcp_jobs.rs ----------------------------------
 
 struct Server {
     child: Child,
@@ -23,7 +18,6 @@ impl Server {
         Self::start_with_env(f, &[])
     }
 
-    /// The server with `envs` set in its own environment (after the removals).
     fn start_with_env(f: &Fixture, envs: &[(&str, &str)]) -> Self {
         let mut c = common::scrubbed(Command::new(env!("CARGO_BIN_EXE_thoth")));
         c.arg("mcp")
@@ -49,7 +43,6 @@ impl Server {
         Self { child, input, output, next_id: 1 }
     }
 
-    /// One request; returns the whole response.
     fn send(&mut self, method: &str, params: Value) -> Value {
         let id = self.next_id;
         self.next_id += 1;
@@ -64,7 +57,6 @@ impl Server {
         v
     }
 
-    /// One tools/call; returns the `result` member (panics on a protocol error).
     fn call(&mut self, name: &str, arguments: Value) -> Value {
         let v = self.send("tools/call", json!({"name": name, "arguments": arguments}));
         assert!(v.get("error").is_none(), "{v}");
@@ -79,8 +71,6 @@ impl Drop for Server {
     }
 }
 
-// --- helpers -------------------------------------------------------------------
-
 struct Out {
     code: i32,
     stdout: String,
@@ -93,7 +83,6 @@ impl Out {
             .unwrap_or_else(|e| panic!("stdout is not JSON ({e}): {}\nstderr: {}", self.stdout, self.stderr))
     }
 
-    /// The `error` of a `--json` refusal (the last stderr line), or all of stderr.
     fn error(&self) -> String {
         self.stderr
             .lines()
@@ -140,7 +129,6 @@ fn check_status(f: &Fixture, id: &str) -> String {
         .to_string()
 }
 
-/// Every event of `type`, from `events --since 0` (check approvals name no task).
 fn events_of_type(f: &Fixture, ty: &str) -> Vec<Value> {
     ok(f, &["events", "--since", "0", "--json"], &[]).json()["events"]
         .as_array()
@@ -189,8 +177,6 @@ fn packet_md(f: &Fixture, task: &str) -> String {
     ok(f, &["review", "packet", task], &[]).stdout
 }
 
-/// The packet's Approvals section, checked to sit between the worker claims
-/// and the reviews.
 fn approvals_section(md: &str) -> String {
     let claims = md.find("## Worker claims").expect("claims section");
     let at = md.find("## Approvals during this task").expect("approvals section");
@@ -217,8 +203,6 @@ fn review_doc(f: &Fixture, verdict: &str, criterion: &str, code: &str) -> String
 
 const PROTECTED_CLAIM: &str = "a.txt: the task asked for the new wording";
 
-/// P: init, two profiles, `a.txt` protected, a task, and a hooks run that
-/// modifies and declares `a.txt`, left `in_review`. Returns (task, run).
 fn prelude(f: &Fixture, before_task: impl FnOnce(&Fixture)) -> (String, String) {
     ok(f, &["init"], &[]);
     f.add_profile("claude-b");
@@ -249,10 +233,6 @@ fn dispatch_writing_a(f: &Fixture, task: &str) -> String {
 
 const BOGUS_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
-/// t8-t10's start: a seeded run whose worktree commit modifies the protected
-/// `a.txt`, completed (setup only, as tests/antigravity.rs does), then brought
-/// to `in_review` by `thoth submit`, which records no diff evidence.
-/// Returns (task, run, run's base_commit).
 fn submitted_run(f: &Fixture) -> (String, String, String) {
     ok(f, &["init"], &[]);
     f.add_profile("claude-b");
@@ -293,7 +273,6 @@ fn set_run_base(f: &Fixture, run: &str, base: &str) {
         .unwrap();
 }
 
-/// The run's newest diff evidence code (largest number).
 fn newest_diff(f: &Fixture, task: &str, run: &str) -> String {
     evidence_of_kind(f, task, "diff")
         .into_iter()
@@ -303,8 +282,6 @@ fn newest_diff(f: &Fixture, task: &str, run: &str) -> String {
         .expect("a diff evidence")
 }
 
-/// Rewrites one diff evidence's `protected_changes` (setup only: no command
-/// writes an old-style or damaged diff evidence).
 fn set_protected_changes(f: &Fixture, task: &str, code: &str, value: Option<Value>) {
     let conn = f.state_conn();
     let detail: String = conn
@@ -339,10 +316,6 @@ fn review_start(f: &Fixture, task: &str, profile: &str, envs: &[(&str, &str)]) -
     run(f, &["review", "start", task, "--profile", profile, "--model", "haiku", "--json"], envs)
 }
 
-// --- tests ---------------------------------------------------------------------
-
-/// AC1, AC2: without a terminal the reason is required, blank is refused, and
-/// who and why are recorded; a run's environment is still refused.
 #[test]
 fn commander_approval_cli_needs_a_reason_and_records_who() {
     let f = common::fixture();
@@ -386,7 +359,6 @@ fn commander_approval_cli_needs_a_reason_and_records_who() {
     assert_eq!(events_of_type(&f, "check_approved").len(), before);
 }
 
-/// AC5: the MCP tool needs a reason and records commander_mcp.
 #[test]
 fn commander_approval_mcp_tool_requires_a_reason() {
     let f = common::fixture();
@@ -423,9 +395,6 @@ fn commander_approval_mcp_tool_requires_a_reason() {
     assert_eq!(ev.last().unwrap()["detail"]["approved_by"], "commander_mcp");
 }
 
-/// AC3, AC4, AC7: a declared test change blocks review start and a PASS
-/// record until `checks approve --run` approves it, once; the packet and the
-/// reviewer's prompt show who approved it and why.
 #[test]
 fn commander_approval_a_declared_test_change_waits_for_the_commander() {
     let f = common::fixture();
@@ -495,7 +464,6 @@ fn commander_approval_a_declared_test_change_waits_for_the_commander() {
     assert!(line.contains("approved by commander_cli: R3"), "{line}");
 }
 
-/// AC4: a REJECT needs no approval.
 #[test]
 fn commander_approval_reject_needs_no_approval() {
     let f = common::fixture();
@@ -505,7 +473,6 @@ fn commander_approval_reject_needs_no_approval() {
     assert_eq!(f.task_status(&task), "reject");
 }
 
-/// AC7: the packet lists check approvals made after the task was created only.
 #[test]
 fn commander_approval_packet_lists_check_approvals_since_the_task_was_created() {
     let f = common::fixture();
@@ -528,8 +495,6 @@ fn commander_approval_packet_lists_check_approvals_since_the_task_was_created() 
     assert!(!md.contains("reason-pre-7f"), "{md}");
 }
 
-/// AC13: a live run of another task does not block `--run`, one of the same
-/// task does; every approval records the live runs.
 #[test]
 fn commander_approval_live_runs_block_only_their_own_task() {
     let f = common::fixture();
@@ -607,8 +572,6 @@ fn commander_approval_live_runs_block_only_their_own_task() {
     }
 }
 
-/// AC3, AC4: an approval belongs to its run; the rework run with the same
-/// change waits again.
 #[test]
 fn commander_approval_binds_to_the_run() {
     let f = common::fixture();
@@ -626,7 +589,6 @@ fn commander_approval_binds_to_the_run() {
     assert!(!err.contains(&run1), "{err}");
 }
 
-/// AC4 (a): a run without diff evidence gets one recorded before it is judged.
 #[test]
 fn commander_approval_records_a_missing_diff_before_judging() {
     let f = common::fixture();
@@ -643,8 +605,6 @@ fn commander_approval_records_a_missing_diff_before_judging() {
     assert_eq!(reviewer_runs(&f, &task), 0);
 }
 
-/// AC4 (a): a diff that cannot be recorded refuses the review; UNVERIFIED is
-/// still recorded.
 #[test]
 fn commander_approval_fails_closed_when_the_diff_cannot_be_recorded() {
     let f = common::fixture();
@@ -675,9 +635,6 @@ fn commander_approval_fails_closed_when_the_diff_cannot_be_recorded() {
     assert_eq!(f.task_status(&task), "unverified");
 }
 
-/// AC3, AC4 (a2): an old-style or damaged diff evidence is "not known", never
-/// "nothing changed": approve writes nothing for it, and the gates record the
-/// diff again or refuse.
 #[test]
 fn commander_approval_does_not_read_an_old_or_broken_diff_as_empty() {
     let f = common::fixture();
@@ -730,8 +687,6 @@ fn commander_approval_does_not_read_an_old_or_broken_diff_as_empty() {
     assert_eq!(reviewer_runs(&f, &task), 0);
 }
 
-/// A script that exits 1 when THOTH_VIA_MCP is set in its environment, and
-/// the check's shell and cmd.
 #[cfg(windows)]
 const VIA_MCP_PROBE: (&str, &str, &str, &str) = (
     "probe.ps1",
@@ -743,7 +698,6 @@ const VIA_MCP_PROBE: (&str, &str, &str, &str) = (
 const VIA_MCP_PROBE: (&str, &str, &str, &str) =
     ("probe.sh", "#!/bin/sh\ntest -z \"$THOTH_VIA_MCP\"\n", "sh", "./probe.sh");
 
-/// Commits the probe script the way tests/mcp_jobs.rs commits its slow script.
 fn commit_probe_script(f: &Fixture) {
     let repo = f.repo_path();
     let (name, body, _, _) = VIA_MCP_PROBE;
@@ -759,7 +713,6 @@ fn commit_probe_script(f: &Fixture) {
     common::git(&repo, &["checkout", "HEAD", "--", name]);
 }
 
-/// The probe check's exit code in a verify document.
 fn probe_exit(doc: &Value) -> Value {
     doc["results"]
         .as_array()
@@ -770,8 +723,6 @@ fn probe_exit(doc: &Value) -> Value {
         .clone()
 }
 
-/// AC5: only thoth_checks_approve's child carries THOTH_VIA_MCP; a verify job
-/// started by a server that has it in its own environment does not pass it on.
 #[test]
 fn commander_approval_verify_jobs_do_not_carry_the_mcp_marker() {
     let f = common::fixture();
@@ -787,7 +738,6 @@ fn commander_approval_verify_jobs_do_not_carry_the_mcp_marker() {
     ok(&f, &["checks", "add", "via", "--shell", shell, "--cmd", cmd, "--json"], &[]);
     ok(&f, &["checks", "approve", "--reason", "probe", "--json"], &[]);
 
-    // The probe sees the marker when verify's environment has it.
     let o = run(&f, &["verify", &run_id, "--json"], &[("THOTH_VIA_MCP", "1")]);
     assert_eq!(probe_exit(&o.json()), 1, "{}", o.stdout);
 

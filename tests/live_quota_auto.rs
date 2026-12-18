@@ -1,10 +1,3 @@
-//! QR-1: with the `live-quota` switch on, `recommend` refreshes the agy and
-//! codex readings that are older than 10 minutes (or missing) before ranking,
-//! against fake-codex's app-server mode and fake-agy's `/usage`; since RJ-1
-//! the launch commands never do.
-//! Each test is named after the acceptance criterion and case it covers
-//! (`ac10_b_...` is AC10 case (b)).
-
 mod common;
 
 use common::Fixture;
@@ -13,8 +6,6 @@ use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
-
-// --- copied from tests/live_quota_codex.rs ------------------------------------
 
 fn parse(bytes: &[u8]) -> Value {
     serde_json::from_slice(bytes).expect("valid json")
@@ -54,7 +45,6 @@ fn enable(f: &Fixture) {
     f.cmd().args(["config", "set", "live-quota", "on"]).assert().success();
 }
 
-/// The element of `list` whose `profile_id` is `id`.
 fn entry<'a>(list: &'a Value, id: &str) -> &'a Value {
     list.as_array()
         .unwrap()
@@ -63,7 +53,6 @@ fn entry<'a>(list: &'a Value, id: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no {id} in {list}"))
 }
 
-/// Whether one of the candidate's reasons contains `needle`.
 fn has_reason(candidate: &Value, needle: &str) -> bool {
     candidate["reasons"].as_array().unwrap().iter().filter_map(Value::as_str).any(|r| r.contains(needle))
 }
@@ -83,8 +72,6 @@ fn insert_detail(f: &Fixture, profile: &str, ts: &str, detail: &str) {
         .unwrap();
 }
 
-/// Writes one codex live reading straight into global.db: one five_hour
-/// window resetting tomorrow, and `allowed` as `ordinary_usage_allowed`.
 fn insert_codex_reading(f: &Fixture, profile: &str, ts: &str, used: f64, allowed: Value) {
     let detail = json!({"source": "codex_app_server", "windows": [
         {"name": "five_hour", "used_percent": used, "resets_at": at(Duration::days(1))}
@@ -106,8 +93,6 @@ fn write_rollout(dir: &Path, lines: &[String]) {
     fs::write(dir.join("sessions").join("rollout.jsonl"), lines.join("\n") + "\n").unwrap();
 }
 
-// --- this file's own helpers --------------------------------------------------
-
 fn codex_log(f: &Fixture) -> PathBuf {
     f.home_path().join("fake-codex-args.jsonl")
 }
@@ -116,14 +101,12 @@ fn agy_log(f: &Fixture) -> PathBuf {
     f.home_path().join("fake-agy-args.jsonl")
 }
 
-/// A `thoth` command whose codex and agy launches are recorded.
 fn thoth(f: &Fixture) -> assert_cmd::Command {
     let mut c = f.cmd();
     c.env("FAKE_CODEX_ARGS_LOG", codex_log(f)).env("FAKE_AGY_ARGS_LOG", agy_log(f));
     c
 }
 
-/// The `args` of every launch logged in `log`, in order.
 fn logged_args(log: &Path) -> Vec<Vec<String>> {
     fs::read_to_string(log)
         .unwrap_or_default()
@@ -136,17 +119,14 @@ fn logged_args(log: &Path) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// Lines in the codex log whose first argument is `app-server`.
 fn app_server_count(f: &Fixture) -> usize {
     logged_args(&codex_log(f)).iter().filter(|a| a.first().map(String::as_str) == Some("app-server")).count()
 }
 
-/// Lines in the agy log whose arguments contain `/usage`.
 fn usage_count(f: &Fixture) -> usize {
     logged_args(&agy_log(f)).iter().filter(|a| a.iter().any(|x| x == "/usage")).count()
 }
 
-/// `recommend --role implementer --json` with `env`; exit 0. (stdout, stderr)
 fn recommend(f: &Fixture, env: impl FnOnce(&mut assert_cmd::Command)) -> (Value, String) {
     let mut c = thoth(f);
     env(&mut c);
@@ -166,14 +146,11 @@ fn s(v: &Value) -> String {
     v.as_str().unwrap().to_string()
 }
 
-/// `TASK ARGS... --json` launch with the fakes' logs and a scenario.
 fn launch(f: &Fixture, task: &str, scenario: &str, args: &[&str]) -> assert_cmd::Command {
     let mut c = thoth(f);
     c.env("FAKE_SCENARIO", scenario).env("FAKE_TASK_ID", task).args(args);
     c
 }
-
-// ---- AC10: recommend, and the commands that do not refresh ----
 
 #[test]
 fn ac10_a_switch_off_refreshes_nothing() {
@@ -282,7 +259,6 @@ fn ac10_g_a_failed_query_does_not_block() {
     assert_eq!(results[0]["profile_id"], "codex-a", "{v}");
     assert_eq!(results[0]["status"], "failed", "{v}");
     assert!(results[0]["error"].as_str().unwrap().contains("authentication required"), "{v}");
-    // IMP-C6: with --json the failure is only in the document, not on stderr.
     assert!(!stderr.lines().any(|l| l.starts_with("warning:")), "{stderr}");
     assert_eq!(stderr_lines_with(&stderr, "live quota refresh for"), 0, "{stderr}");
     assert_eq!(live_quota_rows(&f), 1);
@@ -302,7 +278,6 @@ fn ac10_h_a_timeout_does_not_block() {
     let codex = entry(&refresh_of(&v)["results"], "codex-a");
     assert_eq!(codex["status"], "failed", "{v}");
     assert!(codex["error"].as_str().unwrap().contains("timed out"), "{v}");
-    // IMP-C6: with --json the failure is only in the document, not on stderr.
     assert!(!stderr.lines().any(|l| l.starts_with("warning:")), "{stderr}");
     assert_eq!(stderr_lines_with(&stderr, "live quota refresh for"), 0, "{stderr}");
     assert_eq!(live_quota_rows(&f), 0);
@@ -420,9 +395,6 @@ fn ac3_a_failed_repo_listing_refreshes_nothing() {
     add_profile(&f, "codex-a", "codex");
     add_profile(&f, "agy-a", "antigravity");
     enable(&f);
-    // Renaming the table is the cheapest way to make the repo listing fail
-    // while the profile listing still works. An empty repo list would count
-    // codex's live runs as zero, so nothing may be refreshed.
     f.global_conn().execute("ALTER TABLE repos RENAME TO repos_hidden", []).unwrap();
     let out = thoth(&f).args(["recommend", "--role", "implementer", "--json"]).output().unwrap();
     assert!(logged_args(&codex_log(&f)).is_empty(), "{}", String::from_utf8_lossy(&out.stdout));
@@ -430,10 +402,6 @@ fn ac3_a_failed_repo_listing_refreshes_nothing() {
     assert_eq!(live_quota_rows(&f), 0);
 }
 
-// ---- AC11: the three launch commands ----
-
-/// RJ-1: only `recommend` refreshes; a dispatch neither refreshes nor
-/// reports a `live_quota_refresh`.
 #[test]
 fn ac11_b_a_named_profile_does_not_refresh() {
     let f = setup();

@@ -1,7 +1,3 @@
-//! RFIX-1: `review start --edit`, the fix Thoth applies and bounds, `verify`
-//! on it, and `review confirm`. Everything is read through the CLI (and
-//! MCP), the run dirs and git.
-
 mod common;
 
 use common::Fixture;
@@ -14,12 +10,10 @@ const RESEARCH_SPEC: &str = r#"{"goal":"research retries","task_type":"research"
 const CODEX_MODEL: &str = "gpt-5.6-luna";
 const AGY_MODEL: &str = "gemini-3.8-flash-low";
 
-/// `count` numbered lines, `prefix N`.
 fn lines(prefix: &str, count: usize) -> String {
     (1..=count).map(|i| format!("{prefix} {i}\n")).collect()
 }
 
-/// The files every candidate starts with.
 fn base_files() -> Vec<(String, Vec<u8>)> {
     let text = |p: &str, c: String| (p.to_string(), c.into_bytes());
     vec![
@@ -72,14 +66,11 @@ fn json_out(out: &[u8]) -> Value {
         .unwrap_or_else(|e| panic!("not JSON ({e}): {}", String::from_utf8_lossy(out)))
 }
 
-/// The detached-descendant script `verify` sees as an incomplete output:
-/// it exits 0 while a child still holds its output pipe past the grace.
 #[cfg(windows)]
 const DETACHED: (&str, &str, &str, &str) = ("detached.cmd", "@echo off\r\nstart /b ping -n 5 127.0.0.1\r\n", "cmd", r".\detached.cmd");
 #[cfg(not(windows))]
 const DETACHED: (&str, &str, &str, &str) = ("detached.sh", "#!/bin/sh\nsleep 4 &\n", "sh", "./detached.sh");
 
-/// Writes `files` into the fixture repo, lets `more` add to it, and commits.
 fn commit_files(f: &Fixture, files: &[(String, Vec<u8>)], more: impl Fn(&Path)) {
     let repo = f.repo_path();
     for (p, c) in files {
@@ -100,14 +91,11 @@ fn commit_files(f: &Fixture, files: &[(String, Vec<u8>)], more: impl Fn(&Path)) 
     common::git(&repo, &["commit", "-m", "candidate files"]);
 }
 
-/// A task of `spec` at `in_review` whose candidate holds `base_files()`
-/// plus `extra`.
 fn setup_with(spec: &str, extra: &[(&str, &str)]) -> Setup {
     let extra: Vec<(String, Vec<u8>)> = extra.iter().map(|(p, c)| (p.to_string(), c.as_bytes().to_vec())).collect();
     setup_files(spec, &extra, |_| {})
 }
 
-/// `setup_with`, with `more` run on the repo before the commit.
 #[cfg(unix)]
 fn setup_custom(spec: &str, more: impl Fn(&Path)) -> Setup {
     setup_files(spec, &[], more)
@@ -140,8 +128,6 @@ fn setup() -> Setup {
     setup_with(SPEC, &[])
 }
 
-/// A review document: AC1 unmet with `size`, AC2 met, the given extras
-/// (`(note, size)`), and `edits`.
 fn doc(st: &Setup, size: Option<&str>, extras: &[(&str, Option<&str>)], edits: Value) -> Value {
     let mut ac1 = json!({"id": "AC1", "verdict": "unmet", "evidence": [st.code], "note": "the greeting is wrong", "category": "spec_mismatch"});
     if let Some(sz) = size {
@@ -168,12 +154,10 @@ fn edit(path: &str, old: &str, new: &str, criterion: &str) -> Value {
     json!({"path": path, "old": old, "new": new, "criterion": criterion, "reason": "fixes the finding"})
 }
 
-/// A REJECT of AC1 (size S) with these edits, all bound to AC1.
 fn fix_of(st: &Setup, edits: Value) -> Value {
     json!({"document": doc(st, Some("S"), &[], edits)})
 }
 
-/// A one-edit fix of AC1: line 1 of src/greet.rs.
 fn small_fix(st: &Setup) -> Value {
     fix_of(st, json!([edit("src/greet.rs", "line 1\n", "line one\n", "AC1")]))
 }
@@ -192,7 +176,6 @@ fn agy_data(st: &Setup) -> String {
     st.f.home_path().join("profiles").join("agy-a").display().to_string()
 }
 
-/// The model and effort flags for a profile.
 fn launch(profile: &str) -> Vec<&'static str> {
     match profile {
         "codex-a" => vec!["--model", CODEX_MODEL, "--effort", "medium"],
@@ -217,7 +200,6 @@ fn review_cmd(st: &Setup, verb: &str, profile: &str, scenario: &str, plan: Optio
     c
 }
 
-/// `review start --edit` with `plan`; waits for the run.
 fn edit_review(st: &Setup, profile: &str, plan: &Value) -> (String, Value) {
     let p = plan_file(st, plan);
     let c = review_cmd(st, "start", profile, "review_fix", Some(&p), &["--edit"]);
@@ -274,8 +256,6 @@ fn fix_worktree(st: &Setup) -> PathBuf {
     st.f.home_path().join("repos").join(st.f.repo_id()).join("worktrees").join(format!("{}-a1-fix", st.task))
 }
 
-/// Every change in the fix worktree outside `.agent/` and `.agents/`,
-/// ignored files included.
 fn dirty(wt: &Path) -> Vec<String> {
     common::git(wt, &["status", "--porcelain", "--ignored", "--untracked-files=all"])
         .lines()
@@ -284,7 +264,6 @@ fn dirty(wt: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Approved checks: `true` passes (`git --version`), `false` fails.
 fn add_checks(st: &Setup, ids: &[(&str, bool)]) {
     for (id, passes) in ids {
         let cmd = if *passes { "git --version" } else { "git no-such-subcommand-rfix" };
@@ -316,7 +295,6 @@ fn confirm_with(st: &Setup, profile: &str, scenario: &str, envs: &[(&str, &str)]
     json_out(&st.f.run_ok(c, "review confirm"))
 }
 
-/// `review confirm` that must exit 1 and start nothing; its stderr.
 fn confirm_err(st: &Setup, profile: &str, extra: &[&str]) -> String {
     let before = run_count(st);
     let out = review_cmd(st, "confirm", profile, "fix_confirm_approve", None, extra).output().unwrap();
@@ -330,7 +308,6 @@ fn run_count(st: &Setup) -> usize {
     json_out(&out.stdout)["runs"].as_array().unwrap().len()
 }
 
-/// An applied fix: REJECT recorded, task still `in_review`, pending.
 fn assert_applied(st: &Setup, plan: &Value) -> (String, Value) {
     let (run, w) = edit_review(st, "claude-a", plan);
     assert_eq!(w["verdict"], "REJECT", "{}", st.f.explain_task(&st.task));
@@ -341,9 +318,6 @@ fn assert_applied(st: &Setup, plan: &Value) -> (String, Value) {
     (run, applied)
 }
 
-/// A refused fix at `stage`: the REJECT settles the task `reject`, the fix
-/// worktree is back at the candidate with nothing else in it, the fix
-/// branch is where it was and the implementer's branch is untouched.
 fn assert_refused(st: &Setup, plan: &Value, stage: &str) -> Value {
     let branch_before = branch_sha(st, &fix_branch(st));
     let (run, w) = edit_review(st, "claude-a", plan);
@@ -378,7 +352,6 @@ macro_rules! refusals {
     };
 }
 
-// AC9 (a): the bounds.
 refusals! {
     bounds_refuses_twenty_one_replaced_lines: "bounds" => |st| fix_of(&st, json!([edit("src/greet.rs", &lines("line", 21), &lines("LINE", 21), "AC1")]));
     bounds_refuses_twenty_deleted_and_twenty_one_added: "bounds" => |st| fix_of(&st, json!([edit("src/greet.rs", &lines("line", 20), &lines("LINE", 21), "AC1")]));
@@ -389,14 +362,12 @@ refusals! {
     bounds_refuses_a_file_with_nul: "bounds" => |st| fix_of(&st, json!([edit("src/blob.dat", "", "a\u{0}b\n", "AC1")]));
 }
 
-// AC9 (b): spec files.
 refusals! {
     spec_file_refuses_a_spec_in_the_candidate: "spec_file" => |st| fix_of(&st, json!([edit("plans/spec.json", "keep the greeting right", "keep it right", "AC1")]));
     spec_file_refuses_a_file_that_becomes_a_spec: "spec_file" => |st| fix_of(&st, json!([edit("config/data.json", "{\"name\": \"x\"}\n", &format!("{SPEC}\n"), "AC1")]));
     spec_file_refuses_a_new_spec: "spec_file" => |st| fix_of(&st, json!([edit("plans/new.json", "", &format!("{SPEC}\n"), "AC1")]));
 }
 
-// AC9 (c): tests.
 refusals! {
     tests_refuses_changing_a_line_of_an_existing_test: "tests" => |st| fix_of(&st, json!([edit("tests/greet_check.rs", "let x = 1;", "let x = 2;", "AC1")]));
     tests_refuses_deleting_an_assert_line_from_any_file: "tests" => |st| fix_of(&st, json!([edit("src/guarded.rs", "fn guarded() { assert_eq!(1, 1); }\n", "fn guarded() {}\n", "AC1")]));
@@ -405,13 +376,11 @@ refusals! {
     tests_refuses_adding_ignore: "tests" => |st| fix_of(&st, json!([edit("src/guarded.rs", "plain line\n", "plain line\n#[ignore]\n", "AC1")]));
 }
 
-// AC9 (d): size and binding.
 refusals! {
     size_refuses_an_l_finding: "size" => |st| json!({"document": doc(&st, Some("L"), &[], json!([edit("src/greet.rs", "line 1\n", "x\n", "AC1")]))});
     size_refuses_an_unsized_finding: "size" => |st| json!({"document": doc(&st, None, &[], json!([edit("src/greet.rs", "line 1\n", "x\n", "AC1")]))});
     size_refuses_a_second_unmet_criterion_without_an_edit: "size" => |st| {
         let mut d = doc(&st, Some("S"), &[], json!([edit("src/greet.rs", "line 1\n", "x\n", "AC1")]));
-        // REV-2: an advisory (docs) AC2 needs no edit; error_path blocks.
         d["findings"]["criteria"][1] = json!({"id": "AC2", "verdict": "unmet", "evidence": [st.code], "note": "n", "fix_size": "S", "category": "error_path"});
         json!({"document": d})
     };
@@ -421,7 +390,6 @@ refusals! {
         edit("src/greet.rs", "line 1\n", "x\n", "AC1"), edit("src/other.rs", "other 1\n", "y\n", "extra_findings[1]")]))});
 }
 
-// AC9 (f): the reviewer left the fix worktree changed.
 refusals! {
     worktree_refuses_a_tracked_change: "worktree" => |st| { let mut p = small_fix(&st); p["write"] = json!([{"path": "src/other.rs", "content": "changed\n"}]); p };
     worktree_refuses_an_untracked_file: "worktree" => |st| { let mut p = small_fix(&st); p["write"] = json!([{"path": "made_by_reviewer.txt", "content": "x\n"}]); p };
@@ -429,7 +397,6 @@ refusals! {
     worktree_refuses_a_moved_head: "worktree" => |st| { let mut p = small_fix(&st); p["git"] = json!([["commit", "--allow-empty", "-m", "moved"]]); p };
 }
 
-// AC9 (g): AC2's apply and field rules, one case each.
 refusals! {
     apply_refuses_old_not_found: "apply" => |st| fix_of(&st, json!([edit("src/greet.rs", "no such text", "x", "AC1")]));
     apply_refuses_old_found_twice: "apply" => |st| fix_of(&st, json!([edit("src/greet.rs", "line 2", "x", "AC1")]));
@@ -445,8 +412,6 @@ refusals! {
     edits_refuses_an_empty_new_file: "edits" => |st| fix_of(&st, json!([edit("src/empty.rs", "", "", "AC1")]));
 }
 
-/// AC9 (g): the second edit failing rolls the first back, and (AC4) a fix
-/// branch an earlier applied fix made stays where it was.
 #[test]
 fn a_failing_second_edit_rolls_back_the_first_and_keeps_the_existing_fix_branch() {
     let st = setup();
@@ -462,8 +427,6 @@ fn a_failing_second_edit_rolls_back_the_first_and_keeps_the_existing_fix_branch(
     assert_eq!(branch_sha(&st, &fix_branch(&st)).as_deref(), Some(fix.as_str()), "a refused fix leaves the earlier fix ref alone");
 }
 
-/// AC9 (g): a path through a symlink (or, on Windows, a junction: see
-/// `fix_edits`' unit tests, git cannot commit one) is refused.
 #[cfg(unix)]
 #[test]
 fn edits_refuses_a_path_through_a_symlink() {
@@ -480,8 +443,6 @@ fn edits_refuses_a_path_through_a_symlink() {
     assert!(s(&refused["reason"]).contains("symlink"), "{refused}");
 }
 
-/// AC9 (a) (b) (c) (d) (e): the cases that are inside every bound, each
-/// applied in turn (a new edit review supersedes the pending one).
 #[test]
 fn fixes_inside_every_bound_are_applied() {
     let st = setup();
@@ -521,8 +482,6 @@ fn fixes_inside_every_bound_are_applied() {
     assert!(events(&st, "verdict").is_empty());
 }
 
-/// AC9 (e): check inputs (approved or not) and check-word files are
-/// refused, a test that is also a check word too.
 #[test]
 fn protected_refuses_an_unapproved_check_input() {
     let st = setup();
@@ -544,11 +503,8 @@ fn protected_refuses_a_test_that_is_also_a_check_word() {
     assert_refused(&st, &fix_of(&st, json!([edit("tests/git.rs", "fn v() {}\n", "fn v() {}\nfn w() {}\n", "AC1")])), "protected");
 }
 
-/// A document built from a setup.
 type DocCase = dyn Fn(&Setup) -> Value + Sync;
 
-/// AC9 (h): `edits` missing or null, or carried by a PASS or UNVERIFIED, is
-/// an invalid edit-mode report.
 #[test]
 fn an_edit_report_without_edits_or_with_edits_on_a_pass_is_invalid() {
     let cases: Vec<Box<DocCase>> = vec![
@@ -572,8 +528,6 @@ fn an_edit_report_without_edits_or_with_edits_on_a_pass_is_invalid() {
     });
 }
 
-/// AC9 (h): a plain review (RFIX-2: `--no-edit`, since a code task gets edit
-/// mode by default) ignores edits: a plain REJECT.
 #[test]
 fn a_plain_review_ignores_edits_and_rejects() {
     let st = setup();
@@ -590,15 +544,11 @@ fn a_plain_review_ignores_edits_and_rejects() {
     assert_eq!(show(&st)["mode"], "review");
 }
 
-/// A research task at `in_review` whose implementer ran the fake's
-/// `research_ok` (one sourced claim, read back through `task result`).
 fn research_candidate() -> (Fixture, String) {
     let f = common::fixture();
     f.cmd().arg("init").assert().success();
     f.add_profile("claude-b");
     f.add_profile("claude-a");
-    // two sources: research_ok gives the first to claim 1 and the rest to
-    // claim 2
     let sources: Vec<Value> = (1..=2)
         .map(|i| {
             let page = f.home_path().join(format!("page{i}.txt"));
@@ -629,8 +579,6 @@ fn research_candidate() -> (Fixture, String) {
     (f, task)
 }
 
-/// `status TASK --json`'s run count and `events --task TASK --json`'s event
-/// count.
 fn counts(f: &Fixture, task: &str) -> (usize, usize) {
     let mut c = f.cmd();
     c.args(["status", task, "--json"]);
@@ -638,10 +586,6 @@ fn counts(f: &Fixture, task: &str) -> (usize, usize) {
     (runs, f.events_json(task).len())
 }
 
-/// AC1, AC9 (h); RFIX-2 AC5, AC7 (c): a research task's review is a source
-/// check, so `--edit` (CLI) and `edit` true (MCP) are refused before anything
-/// is written, while a start with neither, or with `--no-edit`, launches the
-/// plain source check. (RFIX-2: docs and review tasks now take `--edit`.)
 #[test]
 fn edit_on_a_research_task_is_refused_and_writes_nothing() {
     let (f, task) = research_candidate();
@@ -669,22 +613,17 @@ fn edit_on_a_research_task_is_refused_and_writes_nothing() {
     assert_eq!(r["structuredContent"]["exit_code"], 1, "{r}");
     let message = s(&r["structuredContent"]["error"]);
     assert!(message.contains("research task") && message.contains("cannot attach fixes"), "{message}");
-    // the server is still there and answers the next call
     let st = m.call("thoth_status", json!({"task": task}));
     assert_eq!(st["isError"], false, "{st}");
     assert_eq!(st["structuredContent"]["status"], "in_review", "{st}");
     drop(m);
     assert_eq!(counts(&f, &task), before, "the MCP refusal wrote nothing either");
 
-    // neither flag (this task), then --no-edit (a fresh one): the plain
-    // source check
     source_check_starts(&f, &task, &[]);
     let (f2, task2) = research_candidate();
     source_check_starts(&f2, &task2, &["--no-edit"]);
 }
 
-/// `review start` of a research task with `flags` launches the plain source
-/// check: mode `review`, no fix branch, the review worktree, and a verdict.
 fn source_check_starts(f: &Fixture, task: &str, flags: &[&str]) {
     let mut c = f.cmd();
     c.env("FAKE_SCENARIO", "source_check")
@@ -703,7 +642,6 @@ fn source_check_starts(f: &Fixture, task: &str, flags: &[&str]) {
     assert!(["pass", "reject"].contains(&w["task_status"].as_str().unwrap_or("")), "{flags:?}: {w}\n{}", f.explain_task(task));
 }
 
-/// Waits until `path` exists (a runner writes it before launching).
 fn wait_file(path: &Path) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while !path.exists() {
@@ -718,10 +656,6 @@ fn cancel(st: &Setup, run: &str) {
     assert_eq!(w["status"], "cancelled", "{w}");
 }
 
-/// AC1: each harness in both modes: the mode, the worktree, the prompt's
-/// edit section, the schema's `edits`, and the same tool list. The runs are
-/// held at `FAKE_REVIEW_GATE` and cancelled, which leaves the task
-/// `in_review`.
 #[test]
 fn each_harness_gets_the_edit_section_and_schema_only_in_edit_mode() {
     std::thread::scope(|scope| {
@@ -732,7 +666,6 @@ fn each_harness_gets_the_edit_section_and_schema_only_in_edit_mode() {
                 let mut tools = Vec::new();
                 for edit_mode in [false, true] {
                     let p = plan_file(&st, &small_fix(&st));
-                    // RFIX-2: a plain review of a code task needs --no-edit.
                     let flags: &[&str] = if edit_mode { &["--edit"] } else { &["--no-edit"] };
                     let mut c = review_cmd(&st, "start", profile, "review_fix", Some(&p), flags);
                     c.env("FAKE_REVIEW_GATE", &gate);
@@ -761,7 +694,8 @@ fn each_harness_gets_the_edit_section_and_schema_only_in_edit_mode() {
                             assert_eq!(item["required"], json!(["path", "old", "new", "criterion", "reason"]));
                         }
                     }
-                    tools.push(row["allowed_tools"].clone());
+                    let own = if edit_mode { "-a1-fix/.agent/**" } else { "-a1-review/.agent/**" };
+                    tools.push(s(&row["allowed_tools"]).replace(own, "-a1/.agent/**"));
                     cancel(&st, &run);
                     assert_eq!(st.f.task_status(&st.task), "in_review");
                 }
@@ -771,9 +705,6 @@ fn each_harness_gets_the_edit_section_and_schema_only_in_edit_mode() {
     });
 }
 
-/// AC6 (i): a codex edit review, an agy confirmer's REVISE: the task is
-/// rejected with the note, one REJECT verdict, and the next attempt starts
-/// from the implementer's candidate, not the fix.
 #[test]
 fn codex_fix_revised_by_agy_rejects_and_the_next_attempt_skips_the_fix() {
     let st = setup();
@@ -806,7 +737,6 @@ fn codex_fix_revised_by_agy_rejects_and_the_next_attempt_skips_the_fix() {
     assert!(!ancestor.success(), "attempt 2 must not contain the fix");
 }
 
-/// AC6 (i): an agy edit review, a Claude confirmer's APPROVE: PASS.
 #[test]
 fn agy_fix_confirmed_by_claude_passes() {
     let st = setup();
@@ -849,7 +779,12 @@ fn a_claude_confirm_launches_with_the_write_scope_lists_dont_ask_and_no_setting_
     let args = &launches[0];
     let after = |flag: &str| args[args.iter().position(|a| a == flag).unwrap_or_else(|| panic!("no {flag} in {args:?}")) + 1].clone();
     let thoth = env!("CARGO_BIN_EXE_thoth");
-    let allowed = format!("Read,Glob,Grep,Bash(\"{thoth}\" evidence show *),Write(./.agent/**),Edit(./.agent/**)");
+    let wt = c["worktree"].as_str().unwrap().replace('\\', "/");
+    let root = match wt.split_once(':') {
+        Some((drive, rest)) => format!("//{}{rest}", drive.to_lowercase()),
+        None => format!("/{wt}"),
+    };
+    let allowed = format!("Read,Glob,Grep,Bash(\"{thoth}\" evidence show *),Write({root}/.agent/**),Edit({root}/.agent/**)");
     assert_eq!(after("--allowedTools"), allowed);
     assert_eq!(c["allowed_tools"], allowed.as_str());
     assert_eq!(after("--tools"), "Read,Glob,Grep,Bash,Write,Edit");
@@ -867,8 +802,6 @@ fn a_claude_confirm_launches_with_the_write_scope_lists_dont_ask_and_no_setting_
     }
 }
 
-/// AC5 (i): each family's malformed confirm lands at `schema` (not a
-/// missing file); the fix stays pending and a second confirm succeeds.
 #[test]
 fn a_malformed_confirm_is_invalid_at_schema_and_can_be_run_again() {
     std::thread::scope(|scope| {
@@ -895,7 +828,6 @@ fn a_malformed_confirm_is_invalid_at_schema_and_can_be_run_again() {
     });
 }
 
-/// AC5 (i): coverage and consistency of the confirmer's document.
 #[test]
 fn confirm_documents_are_held_to_coverage_and_consistency() {
     let st = setup();
@@ -924,7 +856,6 @@ fn confirm_documents_are_held_to_coverage_and_consistency() {
     assert_eq!(wait_run(&st, &s(&c["run_id"]))["verdict"], "PASS");
 }
 
-/// AC6 (f): a confirmer that writes a file cannot pass the task.
 #[test]
 fn a_confirmer_that_changes_files_is_invalid_at_worktree() {
     let st = setup();
@@ -940,9 +871,6 @@ fn a_confirmer_that_changes_files_is_invalid_at_worktree() {
     assert_eq!(show(&st)["pending_fix"], true);
 }
 
-/// AC7: a confirm ruled invalid because the confirmer changed files can be
-/// run again: the fix worktree is put back at the fix commit, so the next
-/// confirmer, one that writes nothing, gets a verdict.
 #[test]
 fn after_a_confirmer_that_changed_files_another_confirm_gets_a_verdict() {
     let st = setup();
@@ -970,8 +898,6 @@ fn after_a_confirmer_that_changed_files_another_confirm_gets_a_verdict() {
     assert_eq!(show(&st)["merge_commit"], fix.as_str());
 }
 
-/// AC5 (i), AC6: a red verify, or one whose output was not collected in
-/// full, lets the confirm run, and its APPROVE still rejects.
 #[test]
 fn an_approve_over_a_red_verify_rejects_with_the_check_named() {
     let st = setup();
@@ -1001,7 +927,6 @@ fn an_exit_zero_verify_with_an_incomplete_output_is_not_green() {
     assert_eq!(wait_run(&st, &s(&c["run_id"]))["verdict"], "REJECT");
 }
 
-/// AC5: the confirm refusals that write nothing, and the same-provider key.
 #[test]
 fn confirm_is_refused_without_a_usable_verify_or_with_the_fixers_model() {
     let st = setup();
@@ -1031,7 +956,6 @@ fn confirm_is_refused_without_a_usable_verify_or_with_the_fixers_model() {
     assert_eq!(wait_run(&st, &s(&c["run_id"]))["verdict"], "PASS");
 }
 
-/// AC5: a verify that moved HEAD or changed a file is not on the fix.
 #[test]
 fn confirm_is_refused_when_the_verify_changed_the_fix_worktree() {
     for (cmd, key) in [("git config --file made_by_check.cfg a.b c", "worktree_clean"), ("git -c user.name=v -c user.email=v@example.com commit --allow-empty -m moved", "head_commit_after")] {
@@ -1051,7 +975,6 @@ fn confirm_is_refused_when_the_verify_changed_the_fix_worktree() {
     }
 }
 
-/// AC5, AC7: a reroute's new implementer run ends the pending fix.
 #[test]
 fn a_reroute_after_the_fix_ends_it() {
     let st = setup();
@@ -1066,9 +989,6 @@ fn a_reroute_after_the_fix_ends_it() {
     assert!(err.contains("new implementer run"), "{err}");
 }
 
-/// AC9 (j), AC6: a confirm held at the gate blocks a new edit review
-/// without its input being cleared; cancelled, the fix is still pending and
-/// a second confirm passes.
 #[test]
 fn a_live_confirm_blocks_a_new_edit_review_and_a_cancelled_one_can_be_redone() {
     let st = setup();
@@ -1096,8 +1016,6 @@ fn a_live_confirm_blocks_a_new_edit_review_and_a_cancelled_one_can_be_redone() {
     assert_eq!(wait_run(&st, &s(&c["run_id"]))["verdict"], "PASS");
 }
 
-/// AC7: what `review show` and `wait` report around a fix, and that only a
-/// PASS still pointing at its commit names what to merge.
 #[test]
 fn show_and_wait_report_the_fix_and_only_a_standing_pass_names_a_merge() {
     let st = setup();
@@ -1125,17 +1043,14 @@ fn show_and_wait_report_the_fix_and_only_a_standing_pass_names_a_merge() {
     assert_eq!(show(&st)["merge_commit"], fix);
     let human = String::from_utf8(st.f.run_ok({ let mut c = st.f.cmd(); c.args(["wait", "--run", &s(&w["run_id"])]); c }, "wait")).unwrap();
     assert!(human.contains(&format!("merge_branch {}", fix_branch(&st))), "{human}");
-    // prune clears the clean fix worktree; the branch and commit stay
     st.f.cmd().args(["worktrees", "prune", "--json"]).assert().success();
     assert!(!fix_worktree(&st).exists(), "prune removes the clean fix worktree of a passed task");
     assert_eq!(branch_sha(&st, &fix_branch(&st)).as_deref(), Some(fix.as_str()));
-    // a ref moved elsewhere is not reported as the thing to merge
     common::git(&st.f.repo_path(), &["branch", "-f", &fix_branch(&st), &st.candidate]);
     assert_eq!(show(&st)["merge_branch"], Value::Null);
     assert_eq!(show(&st)["merge_commit"], Value::Null);
 }
 
-/// AC7: a `review record` after a fix supersedes it.
 #[test]
 fn a_recorded_review_supersedes_the_pending_fix() {
     let st = setup();
@@ -1154,8 +1069,6 @@ fn a_recorded_review_supersedes_the_pending_fix() {
     assert!(confirm_err(&st, "codex-a", &[]).contains("needs in_review"), "the recorded PASS settled the task");
 }
 
-/// AC6: `retro` counts an edit-then-confirm chain once: the edit review's
-/// findings and only what the confirm added.
 #[test]
 fn retro_counts_a_confirmed_and_a_revised_fix_once_each() {
     let st = setup();
@@ -1195,8 +1108,6 @@ impl Mcp {
         Self::start_for(&st.f, &st.task, scenario, &[("FAKE_FIX_PLAN", plan.to_str().unwrap())])
     }
 
-    /// `thoth mcp` in `f`'s repo, initialized, its workers given `scenario`
-    /// and `envs`.
     fn start_for(f: &Fixture, task: &str, scenario: &str, envs: &[(&str, &str)]) -> Self {
         let mut c = common::scrubbed(std::process::Command::new(env!("CARGO_BIN_EXE_thoth")));
         c.arg("mcp")
@@ -1256,7 +1167,6 @@ impl Drop for Mcp {
     }
 }
 
-/// AC9 (k), AC8: the whole chain through MCP, with the CLI's verify.
 #[test]
 fn mcp_starts_an_edit_review_and_a_confirm() {
     let st = setup();
@@ -1283,7 +1193,6 @@ fn mcp_starts_an_edit_review_and_a_confirm() {
     assert_eq!(st.f.task_status(&st.task), "pass");
 }
 
-/// AC8: `edit` false is a plain review.
 #[test]
 fn mcp_review_start_without_edit_attaches_no_fix() {
     let st = setup();
@@ -1296,9 +1205,6 @@ fn mcp_review_start_without_edit_attaches_no_fix() {
     assert!(events(&st, "review_fix_applied").is_empty());
 }
 
-/// AC1, AC4, AC5, AC6, AC7 (i): a Claude edit review whose fix is applied,
-/// a verify on the fix, a codex confirmer's APPROVE: the task passes on the
-/// fix branch.
 #[test]
 fn claude_fix_verified_and_confirmed_by_codex_passes_on_the_fix_branch() {
     let st = setup();
@@ -1371,9 +1277,6 @@ fn claude_fix_verified_and_confirmed_by_codex_passes_on_the_fix_branch() {
     assert_eq!(verdict["author_verdict"], "APPROVE");
 }
 
-// --- RFIX-2: edit mode is the default for code tasks, docs and review take --edit ---
-
-/// `SPEC` (two criteria) with `task_type` set, or as it is without one.
 fn typed_spec(task_type: Option<&str>) -> String {
     match task_type {
         None => SPEC.to_string(),
@@ -1381,12 +1284,10 @@ fn typed_spec(task_type: Option<&str>) -> String {
     }
 }
 
-/// The newest event seq of the task (0 without one), from `events --json`.
 fn last_seq(st: &Setup) -> i64 {
     st.f.events_json(&st.task).last().map(|e| e["seq"].as_i64().unwrap()).unwrap_or(0)
 }
 
-/// The task's events after `seq` that name `run`.
 fn run_events(st: &Setup, seq: i64, run: &str) -> Vec<Value> {
     st.f.events_json(&st.task)
         .into_iter()
@@ -1394,9 +1295,6 @@ fn run_events(st: &Setup, seq: i64, run: &str) -> Vec<Value> {
         .collect()
 }
 
-/// `review start` with `flags` (and a reason) whose fake reviewer hands in a
-/// REJECT with an S-sized one-line fix; the start document, and `wait --run`
-/// once it finished.
 fn start_small_fix(st: &Setup, flags: &[&str]) -> (Value, Value) {
     let p = plan_file(st, &small_fix(st));
     let mut extra = vec!["--reason", "rfix2 fixture"];
@@ -1409,8 +1307,6 @@ fn start_small_fix(st: &Setup, flags: &[&str]) -> (Value, Value) {
     (started, w)
 }
 
-/// What an edit-mode start and its applied fix look like, with the task id
-/// taken out so two tasks compare.
 fn edit_mode_outcome(st: &Setup, flags: &[&str]) -> Value {
     let seq = last_seq(st);
     let (started, w) = start_small_fix(st, flags);
@@ -1439,8 +1335,6 @@ fn edit_mode_outcome(st: &Setup, flags: &[&str]) -> Value {
     })
 }
 
-/// What a plain-review start looks like: mode `review`, no fix branch, the
-/// review worktree, and the plan's edits ignored (a plain REJECT).
 fn plain_outcome(st: &Setup, flags: &[&str]) {
     let seq = last_seq(st);
     let (started, w) = start_small_fix(st, flags);
@@ -1459,9 +1353,6 @@ fn plain_outcome(st: &Setup, flags: &[&str]) {
     assert_eq!(show(st)["mode"], "review");
 }
 
-/// RFIX-2 AC1: a code task (no task_type, or one that is not docs, research
-/// or review) is reviewed in edit mode when neither flag is given, exactly as
-/// with `--edit`.
 #[test]
 fn rfix2_a_code_task_review_defaults_to_edit_mode_like_edit() {
     let cases: Vec<(Option<&str>, &[&str])> = vec![(None, &[]), (Some("mechanical"), &[]), (Some("code"), &[]), (None, &["--edit"])];
@@ -1483,8 +1374,6 @@ fn rfix2_a_code_task_review_defaults_to_edit_mode_like_edit() {
     assert_eq!(outcomes[0]["fix_branch"], "thoth/TASK/a1-fix");
 }
 
-/// RFIX-2 AC2: `--no-edit` is a plain review of a code task; with `--edit`
-/// too it is refused before anything is written.
 #[test]
 fn rfix2_no_edit_is_a_plain_review_and_cannot_be_combined_with_edit() {
     std::thread::scope(|scope| {
@@ -1506,8 +1395,6 @@ fn rfix2_no_edit_is_a_plain_review_and_cannot_be_combined_with_edit() {
     });
 }
 
-/// RFIX-2 AC2: `review start --help` says what each flag does for each kind
-/// of task.
 #[test]
 fn rfix2_review_start_help_names_the_default_and_the_task_types() {
     let f = common::fixture();
@@ -1526,8 +1413,6 @@ fn rfix2_review_start_help_names_the_default_and_the_task_types() {
     assert!(no_edit_help.contains("unless --edit is given (refused for research)"), "{no_edit_help}");
 }
 
-/// RFIX-2 AC5: docs and review tasks: a plain review unless `--edit`, which
-/// is no longer refused and attaches the fix; `--no-edit` is plain too.
 #[test]
 fn rfix2_docs_and_review_tasks_take_edit_only_when_asked() {
     std::thread::scope(|scope| {
@@ -1547,9 +1432,6 @@ fn rfix2_docs_and_review_tasks_take_edit_only_when_asked() {
     });
 }
 
-/// RFIX-2 AC3: `thoth_review_start`'s `edit`: left out on a code task is
-/// edit mode, true is `--edit`, false is `--no-edit`; tools/list keeps it an
-/// optional boolean, describes the default and stays within 20,000 bytes.
 #[test]
 fn rfix2_mcp_review_start_edit_left_out_true_and_false() {
     std::thread::scope(|scope| {

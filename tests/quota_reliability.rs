@@ -1,8 +1,3 @@
-//! DT-1: which `run_quota` numbers can be trusted as a run's own, and what
-//! `thoth models` and `thoth recommend` do with that. Driven end to end
-//! through `fake-claude` and `fake-codex`; never a real harness, never the
-//! network.
-
 mod common;
 
 use common::Fixture;
@@ -13,8 +8,6 @@ use std::fs;
 fn out_json(out: &[u8]) -> Value {
     serde_json::from_str(String::from_utf8_lossy(out).trim()).unwrap()
 }
-
-// --- profile set-shared (AC5) ----------------------------------------------
 
 fn claude_b() -> Fixture {
     let f = common::fixture();
@@ -62,7 +55,6 @@ fn plain_line_of(f: &Fixture, id: &str) -> String {
         .to_string()
 }
 
-// AC5 (e)
 #[test]
 fn set_shared_flips_the_mark_and_profile_list_shows_it() {
     let f = claude_b();
@@ -76,9 +68,10 @@ fn set_shared_flips_the_mark_and_profile_list_shows_it() {
         .get_output()
         .stdout
         .clone();
+    let v = out_json(&out);
     assert_eq!(
-        out_json(&out),
-        json!({"ok": true, "profile_id": "claude-b", "shared": true, "previous": false})
+        v,
+        json!({"ok": true, "profile_id": "claude-b", "shared": true, "previous": false, "headline": v["headline"], "next_commands": []})
     );
     assert_eq!(shared_in_list(&f, "claude-b"), json!(true));
     assert!(plain_line_of(&f, "claude-b").ends_with(" shared"), "{}", plain_line_of(&f, "claude-b"));
@@ -100,7 +93,6 @@ fn set_shared_flips_the_mark_and_profile_list_shows_it() {
     assert!(!plain_line_of(&f, "claude-b").contains(" shared"), "{}", plain_line_of(&f, "claude-b"));
 }
 
-// AC5 (j)
 #[test]
 fn set_shared_refuses_an_unknown_profile_a_worker_and_a_bad_value() {
     let f = claude_b();
@@ -137,12 +129,8 @@ fn set_shared_refuses_an_unknown_profile_a_worker_and_a_bad_value() {
     assert_eq!(shared_in_list(&f, "claude-b"), json!(false));
 }
 
-// --- the reasons (AC6) -------------------------------------------------------
-
 const ACCOUNT: &str = "claude-b";
 
-/// Inserts a task row of `repo_conn` (for another repo, whose tasks the
-/// fixture has no `create_task` for) and a run on `claude-b` under it.
 fn insert_run(
     conn: &rusqlite::Connection,
     run_id: &str,
@@ -172,8 +160,6 @@ fn insert_task(conn: &rusqlite::Connection, task_id: &str) {
     .unwrap();
 }
 
-/// A run row of another run of the same account in this repo, under a task of
-/// its own (`create_task`).
 fn fake_run_here(
     f: &Fixture,
     run_id: &str,
@@ -185,8 +171,6 @@ fn fake_run_here(
     insert_run(&f.state_conn(), run_id, &task_id, status, started_at, ended_at);
 }
 
-/// Dispatches a fresh task on `claude-b`, waits for `in_review`, and returns
-/// the run's single `run_quota` detail.
 fn dispatch_and_quota(f: &Fixture) -> Value {
     let (task_id, _) = f.create_task(Fixture::SPEC);
     let d = f.dispatch(&task_id, ACCOUNT, "ok", &["--model", "sonnet"]);
@@ -210,7 +194,6 @@ fn assert_points_zero(q: &Value) {
     assert!(p.abs() < 1e-9, "{q}");
 }
 
-// AC6 (f)
 #[test]
 fn another_run_of_the_account_in_this_repo_that_overlaps_makes_the_points_unreliable() {
     let f = claude_b();
@@ -224,12 +207,9 @@ fn another_run_of_the_account_in_this_repo_that_overlaps_makes_the_points_unreli
     let q = dispatch_and_quota(&f);
     assert_eq!(q["reliable"], false, "{q}");
     assert_eq!(q["unreliable_reasons"], json!(["overlap:OVERLAP1"]), "{q}");
-    // the points are still recorded
     assert_points_zero(&q);
 }
 
-/// A second git repo registered in the fixture's THOTH_HOME; returns its
-/// state.db connection.
 fn second_repo(f: &Fixture) -> (tempfile::TempDir, rusqlite::Connection) {
     let dir = tempfile::tempdir().unwrap();
     let r = dir.path();
@@ -254,7 +234,6 @@ fn second_repo(f: &Fixture) -> (tempfile::TempDir, rusqlite::Connection) {
     (dir, conn)
 }
 
-// AC6 (g)
 #[test]
 fn a_run_of_the_account_in_another_registered_repo_counts_too() {
     let f = claude_b();
@@ -267,7 +246,6 @@ fn a_run_of_the_account_in_another_registered_repo_counts_too() {
     assert_eq!(q["unreliable_reasons"], json!(["overlap:OVERLAP2"]), "{q}");
 }
 
-// AC6 (h)
 #[test]
 fn runs_that_ended_long_ago_or_never_started_do_not_overlap() {
     let f = claude_b();
@@ -284,7 +262,6 @@ fn runs_that_ended_long_ago_or_never_started_do_not_overlap() {
     assert_eq!(q["unreliable_reasons"], json!([]), "{q}");
 }
 
-// AC6 (i)
 #[test]
 fn shared_comes_before_the_overlaps_in_the_reasons() {
     let f = claude_b();
@@ -301,7 +278,6 @@ fn shared_comes_before_the_overlaps_in_the_reasons() {
     assert_eq!(q["unreliable_reasons"], json!(["shared", "overlap:OVERLAP1"]), "{q}");
 }
 
-// AC6 (i2)
 #[test]
 fn a_shared_profile_alone_is_the_only_reason_and_off_makes_it_reliable_again() {
     let f = claude_b();
@@ -315,8 +291,6 @@ fn a_shared_profile_alone_is_the_only_reason_and_off_makes_it_reliable_again() {
     assert_eq!(q["reliable"], true, "{q}");
     assert_eq!(q["unreliable_reasons"], json!([]), "{q}");
 }
-
-// --- the averages (AC7) --------------------------------------------------------
 
 fn models_json(f: &Fixture) -> Value {
     out_json(
@@ -345,7 +319,6 @@ fn breakdown_of(v: &Value, profile: &str, model: &str) -> Vec<Value> {
     m["thoth_breakdown"].as_array().unwrap().clone()
 }
 
-// AC7 (l)
 #[test]
 fn models_leaves_unreliable_runs_out_of_the_quota_sums() {
     let f = common::fixture();
@@ -398,7 +371,6 @@ fn models_leaves_unreliable_runs_out_of_the_quota_sums() {
     assert_eq!(g["implementer_runs"], 4, "{g}");
 }
 
-// AC7 (m)
 #[test]
 fn a_repo_whose_state_db_is_still_v4_does_not_break_models() {
     let f = common::fixture();

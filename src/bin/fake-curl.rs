@@ -1,27 +1,6 @@
-//! Test double for the `curl` Thoth's score fetches start (RJ-2, tests/arena.rs):
-//! copied onto a PATH of its own as `curl`, it records every argument list
-//! `thoth models --refresh` hands it and serves `file://` URLs the way curl
-//! does, so the real fetch code runs end to end against the tests' file trees
-//! while the test reads what curl was asked to do. Nothing here reaches a
-//! network: any other scheme fails like an unresolved host.
-//!
-//! `FAKE_CURL_LOG=<path>`, when set, gets one JSON line per start,
-//! `{"args": [...], "stdin_bytes": N}`: `args` is argv without the program
-//! name; `stdin_bytes` is how many bytes were read from stdin, which is read
-//! to its end when `-H @-` is among the arguments (the header of a keyed
-//! request), as curl does. The header's content is never written anywhere.
-//!
-//! Serving: the last argument is the URL. A `file://` URL's file is copied to
-//! the `-o` target (printed to stdout without one) and the exit code is 0; a
-//! file that cannot be read exits 37 (curl's "couldn't read a file:// file");
-//! a URL of any other scheme exits 6 ("could not resolve host"). Every other
-//! option (`-sS`, `--fail`, `-L`, `--max-time N`) is accepted and ignored.
-
 use std::io::{Read, Write};
 use std::path::PathBuf;
 
-/// The path a `file://` URL names, once the scheme is gone: `/C:/x` is the
-/// Windows path `C:/x`, `/home/x` is itself.
 fn file_path(rest: &str) -> PathBuf {
     let bytes = rest.as_bytes();
     if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {

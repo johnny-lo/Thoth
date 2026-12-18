@@ -1,7 +1,3 @@
-//! Background jobs for the MCP server: one `thoth verify` child per job, with
-//! its record on disk under `<THOTH_HOME>/mcp/jobs/<job_id>/` so a restarted
-//! server can still report it.
-
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
@@ -13,16 +9,12 @@ use ulid::Ulid;
 
 const HINT: &str = "This server did not start this job and it has no result yet. The job may still be running under another server, or that server may be gone. Check thoth_evidence_list for evidence labelled `verify: ` first; start the job again only if there is none.";
 
-/// The jobs this server process started. `Some(child)` while the child has
-/// not been seen to exit, `None` once `exit.json` is written. Dropping a
-/// `Child` neither kills nor waits for it, so a job outlives the server.
 #[derive(Default)]
 pub struct Jobs {
     own: HashMap<String, Option<Child>>,
 }
 
 impl Jobs {
-    /// Whether this server process started the job.
     pub fn owns(&self, job_id: &str) -> bool {
         self.own.contains_key(job_id)
     }
@@ -55,8 +47,6 @@ fn start_with(
     let dir = jobs_dir(home).join(&job_id);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let started_at = crate::ids::now_rfc3339();
-    // meta.json is on disk before the child exists, so a server that dies
-    // right after the spawn still leaves a job a later server can report.
     let mut meta = json!({
         "job_id": job_id,
         "kind": "verify",
@@ -70,14 +60,10 @@ fn start_with(
         let _ = fs::remove_dir_all(&dir);
         return Err(e.to_string());
     }
-    // The closure owns the Command and both file handles, so they are closed
-    // before the directory is removed on failure (Windows refuses otherwise).
     let spawn = || -> io::Result<Child> {
         let out = fs::File::create(dir.join("stdout.json"))?;
         let err = fs::File::create(dir.join("stderr.txt"))?;
         let mut c = Command::new(program);
-        // Only thoth_checks_approve's child names the commander's MCP call;
-        // the checks verify runs must not inherit that from the server.
         c.args(argv)
             .current_dir(repo)
             .env_remove(super::VIA_MCP_ENV)
@@ -85,13 +71,8 @@ fn start_with(
             .stdout(out)
             .stderr(err);
         crate::process::quiet(&mut c);
-        // SMALL-19: a process group of its own, so a signal to the server's
-        // group (Ctrl-C in the terminal running `thoth mcp`, or a client
-        // ending that group) does not reach the job.
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut c, 0);
-        // Windows hands every inheritable handle to the child, so the
-        // client's pipes would stay open until the whole verify tree ends.
         #[cfg(windows)]
         let saved = crate::process::windows::clear_std_handle_inheritance();
         let spawned = c.spawn();
@@ -108,9 +89,6 @@ fn start_with(
     };
     meta["pid"] = json!(child.id());
     jobs.own.insert(job_id.clone(), Some(child));
-    // The child is running and owned, so the client must get its job id.
-    // A failed rewrite leaves the pid null, which is harmless: `status`
-    // never reads the pid.
     let _ = write_atomic(&dir, "meta.json", meta.to_string().as_bytes());
     Ok(json!({
         "ok": true,
@@ -129,8 +107,6 @@ pub fn status(
     job_id: &str,
     wait_seconds: u64,
 ) -> Result<Value, String> {
-    // The id is checked before it is joined to a path, so nothing outside the
-    // jobs directory is ever read.
     if job_id.len() != 26
         || !job_id
             .bytes()
@@ -212,9 +188,6 @@ pub fn status(
     Ok(doc)
 }
 
-/// Writes `dir/name` through a temporary file in the same directory and a
-/// rename, so a reader in another server sees the old file or the whole new
-/// one, never half of it. The temporary file is removed when either step fails.
 fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     let target = dir.join(name);
     let tmp = dir.join(format!("{name}.tmp-{}", std::process::id()));
@@ -231,7 +204,6 @@ fn read_object(p: &Path) -> Option<Value> {
         .filter(Value::is_object)
 }
 
-/// The last 20 lines of the file, at most 4000 bytes.
 fn stderr_tail(p: &Path) -> String {
     let bytes = fs::read(p).unwrap_or_default();
     tail(&String::from_utf8_lossy(&bytes))
@@ -258,8 +230,6 @@ mod tests {
         assert_eq!(t.lines().count(), 20);
         assert!(t.starts_with("line 11"));
         assert!(t.ends_with("line 30"));
-        // 3-byte characters: 4000 is not a multiple of 3, so the cut lands
-        // inside a character and has to move forward to a boundary.
         let long = "中".repeat(5000);
         let t = tail(&long);
         assert!(t.len() <= 4000);
@@ -294,7 +264,6 @@ mod tests {
         let first = br#"{"exit_code":0}"#;
         write_atomic(d.path(), "exit.json", first).unwrap();
         assert_eq!(fs::read(d.path().join("exit.json")).unwrap(), first);
-        // An existing target is replaced, on Windows too.
         let second = br#"{"exit_code":1}"#;
         write_atomic(d.path(), "exit.json", second).unwrap();
         assert_eq!(fs::read(d.path().join("exit.json")).unwrap(), second);
@@ -346,7 +315,6 @@ mod tests {
 
         let s = status(&mut jobs, home.path(), &job_id, 30).unwrap();
         assert_eq!(s["exit_code"], json!(0));
-        // exit.json is there and stdout.json is not a JSON document.
         assert_eq!(s["status"], json!("failed"));
         assert_eq!(s["started_at"], meta["started_at"]);
         assert_eq!(s["recovered"], json!(false));
@@ -366,7 +334,6 @@ mod tests {
         let program = home.path().join("no-such-program");
         let r = start_with(&mut jobs, home.path(), &argv, home.path(), "R1", &program);
         assert!(r.is_err());
-        // The meta.json written before the spawn went with the job directory.
         assert!(names(&jobs_dir(home.path())).is_empty());
         assert!(jobs.own.is_empty());
     }

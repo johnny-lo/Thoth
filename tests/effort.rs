@@ -1,7 +1,3 @@
-//! `--effort` on `dispatch` and `review start` (S3-7): validation, the
-//! downgrade rules, what reaches the harness's argv, and where the result is
-//! recorded. Always the fakes (`fake-claude`, `fake-codex`, `fake-agy`).
-
 mod common;
 
 use serde_json::Value;
@@ -17,8 +13,6 @@ fn codex_log(f: &common::Fixture) -> PathBuf {
     f.home_path().join("fake-codex-args.jsonl")
 }
 
-/// The argv of every launch a fake logged, oldest first. For codex only
-/// `exec` calls count (`login status` is logged too).
 fn launches(log: &Path, only_exec: bool) -> Vec<Vec<String>> {
     std::fs::read_to_string(log)
         .unwrap_or_default()
@@ -93,7 +87,6 @@ fn warnings(v: &Value) -> Vec<String> {
         .collect()
 }
 
-/// A codex model cache naming `CODEX_MODEL` with low through xhigh.
 fn write_codex_cache(cfg: &Path) {
     let levels: Vec<Value> = ["low", "medium", "high", "xhigh"]
         .iter()
@@ -107,8 +100,6 @@ fn write_codex_cache(cfg: &Path) {
     .unwrap();
 }
 
-/// (runs, events) of the task: the length of `status TASK --json`'s `runs`
-/// and of `events --task TASK --json`'s `events`.
 fn counts(f: &common::Fixture, task_id: &str) -> (usize, usize) {
     let mut c = f.cmd();
     c.args(["status", task_id, "--json"]);
@@ -154,7 +145,6 @@ fn codex_setup() -> (common::Fixture, PathBuf, String) {
     (f, cfg, task_id)
 }
 
-/// Implement with the `hooks` scenario so the task sits at `in_review`.
 fn candidate_ready(f: &common::Fixture) -> String {
     f.cmd().arg("init").assert().success();
     f.add_profile("claude-b");
@@ -170,8 +160,6 @@ fn wait_run(f: &common::Fixture, run_id: &str) {
     c.args(["wait", "--run", run_id, "--timeout", "180s"]);
     f.run_ok(c, "wait --run");
 }
-
-// AC1 ---------------------------------------------------------------------
 
 #[test]
 fn dispatch_rejects_an_unknown_level_with_exit_1_and_writes_nothing() {
@@ -209,8 +197,6 @@ fn review_start_rejects_an_unknown_level_with_exit_1_and_writes_nothing() {
     assert_eq!(counts(&f, &task_id), before);
 }
 
-// AC2, AC3, AC4 (claude) ----------------------------------------------------
-
 #[test]
 fn claude_gets_effort_right_after_the_model_and_it_is_recorded_everywhere() {
     let (f, task_id) = claude_setup();
@@ -226,7 +212,6 @@ fn claude_gets_effort_right_after_the_model_and_it_is_recorded_everywhere() {
     assert_eq!(worker.len(), 1, "{all:?}");
     assert!(has_run(worker[0], &["--model", "sonnet", "--effort", "high"]), "{:?}", worker[0]);
 
-    // runs.spec carries `launch`; the task's own spec does not
     let spec = run_spec(&f, &run_id);
     assert_eq!(spec["launch"]["effort_requested"], "high", "{spec}");
     assert_eq!(spec["launch"]["effort"], "high", "{spec}");
@@ -236,7 +221,6 @@ fn claude_gets_effort_right_after_the_model_and_it_is_recorded_everywhere() {
         .unwrap();
     assert!(!task_spec.contains("launch"), "{task_spec}");
 
-    // status, the run_started event and the review packet
     let status = json_out(f.cmd().args(["status", &task_id, "--json"]));
     let run = &status["runs"][0];
     assert_eq!(run["effort_requested"], "high", "{run}");
@@ -266,8 +250,6 @@ fn haiku_gets_no_effort_flag_and_a_warning() {
     }
 }
 
-// AC3, AC4 (codex) ----------------------------------------------------------
-
 #[test]
 fn codex_lowers_to_the_cache_and_the_run_records_both_levels() {
     let (f, _cfg, task_id) = codex_setup();
@@ -282,7 +264,6 @@ fn codex_lowers_to_the_cache_and_the_run_records_both_levels() {
     assert_eq!(execs.len(), 1, "{execs:?}");
     assert!(execs[0].iter().any(|a| a == "model_reasoning_effort=\"xhigh\""), "{:?}", execs[0]);
 
-    // (e) status and the run_started event
     let status = json_out(f.cmd().args(["status", &task_id, "--json"]));
     let run = &status["runs"][0];
     assert_eq!(run["effort_requested"], "max", "{run}");
@@ -292,10 +273,6 @@ fn codex_lowers_to_the_cache_and_the_run_records_both_levels() {
     assert_eq!(started["effort"], "xhigh", "{started}");
 }
 
-// AC1 (T7), RJ-1: a left-out `--effort` is refused on the first launch and
-// kept from the previous run on a reroute in the same attempt ---------------
-
-/// `ARGS...` that must exit 1 naming `--effort`, writing no run or event.
 fn refused_without_effort(f: &common::Fixture, task_id: &str, args: &[&str]) {
     let before = counts(f, task_id);
     let out = envd(f, "ok", task_id).args(args).assert().failure().code(1).get_output().clone();
@@ -315,14 +292,11 @@ fn without_effort_the_rule_level_is_picked_and_recorded_everywhere() {
     let (claude_task, _) = f.create_task(common::Fixture::SPEC);
     let (codex_task, _) = f.create_task(common::Fixture::SPEC);
 
-    // the first dispatch without --effort is refused
     refused_without_effort(&f, &claude_task, &["dispatch", &claude_task, "--profile", "claude-a", "--model", "sonnet"]);
     refused_without_effort(&f, &codex_task, &["dispatch", &codex_task, "--profile", "codex-a", "--model", CODEX_MODEL]);
     assert_eq!(f.task_status(&claude_task), "queued");
     assert_eq!(f.task_status(&codex_task), "queued");
 
-    // a first run with --effort medium stops on quota; the reroute in the
-    // same attempt leaves --effort out and keeps medium
     let c1 = dispatch_json(&f, &claude_task, "claude-a", "sonnet", "quota", &["--effort", "medium"]);
     assert_eq!(f.wait_for(&claude_task, "120s").1, "interrupted");
     let c = dispatch_json(&f, &claude_task, "claude-b", "sonnet", "ok", &[]);
@@ -359,7 +333,6 @@ fn without_effort_the_rule_level_is_picked_and_recorded_everywhere() {
         assert!(argv.iter().any(|a| a == "model_reasoning_effort=\"medium\""), "{argv:?}");
     }
 
-    // status: the kept run's two keys are medium
     let claude_run_id = c["run_id"].as_str().unwrap().to_string();
     let status = json_out(f.cmd().args(["status", &claude_task, "--json"]));
     let implementer = status["runs"]
@@ -371,12 +344,10 @@ fn without_effort_the_rule_level_is_picked_and_recorded_everywhere() {
     assert_eq!(implementer["effort_requested"], "medium", "{implementer}");
     assert_eq!(implementer["effort"], "medium", "{implementer}");
 
-    // the run_started event
     let started = event_detail(&f, &claude_run_id, "run_started");
     assert_eq!(started["effort_requested"], "medium", "{started}");
     assert_eq!(started["effort"], "medium", "{started}");
 
-    // the first review start without --effort is refused too
     refused_without_effort(&f, &claude_task, &["review", "start", &claude_task, "--profile", "claude-a", "--model", "sonnet"]);
     let review = review_start_json(&f, &claude_task, "claude-a", "sonnet", &["--effort", "medium"]);
     assert_eq!(review["effort_requested"], "medium", "{review}");
@@ -384,8 +355,6 @@ fn without_effort_the_rule_level_is_picked_and_recorded_everywhere() {
     assert_eq!(review["effort_note"], Value::Null, "{review}");
     wait_run(&f, review["run_id"].as_str().unwrap());
 
-    // the review packet: three runs (the stopped one, the reroute and the
-    // reviewer), all medium
     let packet = json_out(f.cmd().args(["review", "packet", &claude_task, "--json"]));
     let packet_runs = packet["runs"].as_array().unwrap();
     assert_eq!(packet_runs.len(), 3, "{packet}");
@@ -402,8 +371,6 @@ fn without_effort_the_rule_level_is_picked_and_recorded_everywhere() {
     }
     assert!(!md.contains(" | effort: high"), "{md}");
 }
-
-// A `launch` key in the task's own spec is never sent -----------------------
 
 fn launch_in_task_spec_is_dropped(launch: &str) {
     let f = common::fixture();
@@ -443,8 +410,6 @@ fn a_valid_launch_key_in_the_task_spec_is_dropped_too() {
     launch_in_task_spec_is_dropped(r#"{"effort":"high"}"#);
 }
 
-// AC2: rework and launch live side by side ---------------------------------
-
 #[test]
 fn a_rework_dispatch_with_effort_keeps_both_rework_and_launch_in_the_run_spec() {
     let f = common::fixture();
@@ -462,8 +427,6 @@ fn a_rework_dispatch_with_effort_keeps_both_rework_and_launch_in_the_run_spec() 
     assert!(spec.get("launch").is_some(), "{spec}");
     assert_eq!(spec["launch"]["effort"], "high", "{spec}");
 }
-
-// AC5: resume keeps the original run's effort -------------------------------
 
 #[test]
 fn resume_reuses_the_effort_the_run_was_dispatched_with() {
@@ -486,8 +449,6 @@ fn resume_reuses_the_effort_the_run_was_dispatched_with() {
     }
 }
 
-// AC6 (f): review start ------------------------------------------------------
-
 #[test]
 fn review_start_passes_effort_to_the_reviewer() {
     let f = common::fixture();
@@ -508,10 +469,6 @@ fn review_start_passes_effort_to_the_reviewer() {
     assert_eq!(started["effort"], "high", "{started}");
 }
 
-// AGY-1 (AC4): agy's `--effort`. Everything below reads state through the
-// CLI (`status`, `events`, `wait --run`) and fake-agy's argv log. ------------
-
-/// An agy model name that carries its level, and one that does not.
 const AGY_HIGH: &str = "gemini-3.8-flash-high";
 const AGY_BARE: &str = "claude-sonnet-4-6";
 
@@ -519,7 +476,6 @@ fn agy_log(f: &common::Fixture) -> PathBuf {
     f.home_path().join("fake-agy-args.jsonl")
 }
 
-/// A fixture with an agy profile (its fake data dir) and one task.
 fn agy_setup() -> (common::Fixture, PathBuf, String) {
     let f = common::fixture();
     f.cmd().arg("init").assert().success();
@@ -540,7 +496,6 @@ fn agy_cmd(f: &common::Fixture, cfg: &Path, scenario: &str, task_id: &str) -> as
     c
 }
 
-/// Every `-p` launch fake-agy logged, oldest first.
 fn agy_launches(f: &common::Fixture) -> Vec<Vec<String>> {
     launches(&agy_log(f), false)
         .into_iter()
@@ -552,19 +507,16 @@ fn no_effort_flag(args: &[String]) -> bool {
     !args.iter().any(|a| a == "--effort")
 }
 
-/// The `status TASK --json` entries.
 fn status_runs(f: &common::Fixture, task_id: &str) -> Vec<Value> {
     let v = json_out(f.cmd().args(["status", task_id, "--json"]));
     v["runs"].as_array().unwrap().clone()
 }
 
-/// The task's status through `status TASK --json`.
 fn task_status_cli(f: &common::Fixture, task_id: &str) -> String {
     let v = json_out(f.cmd().args(["status", task_id, "--json"]));
     v["status"].as_str().unwrap_or_else(|| panic!("no status in {v}")).to_string()
 }
 
-/// The newest `run_started` detail of `run_id`, through `events --json`.
 fn run_started(f: &common::Fixture, task_id: &str, run_id: &str) -> Value {
     let v = json_out(f.cmd().args(["events", "--since", "0", "--task", task_id, "--json"]));
     v["events"]
@@ -577,7 +529,6 @@ fn run_started(f: &common::Fixture, task_id: &str, run_id: &str) -> Value {
         .unwrap_or_else(|| panic!("no run_started for {run_id}: {v}"))
 }
 
-/// A launch that must exit 1 naming `--effort`, adding no run to `status`.
 fn refused_for_effort(f: &common::Fixture, cfg: &Path, task_id: &str, args: &[&str]) {
     let before = status_runs(f, task_id).len();
     let out = agy_cmd(f, cfg, "ok", task_id).args(args).assert().failure().code(1).get_output().clone();
@@ -587,9 +538,6 @@ fn refused_for_effort(f: &common::Fixture, cfg: &Path, task_id: &str, args: &[&s
     assert_eq!(status_runs(f, task_id).len(), before, "{args:?}");
 }
 
-/// (a) a carried level given as is: recorded, no note, no flag; (b) a higher
-/// request lowered to the carried level with a note; (i) `ultra` on a bare
-/// name lowered to `max`.
 #[test]
 fn agy_effort_follows_the_model_name_when_it_carries_a_level() {
     let (f, cfg, task_id) = agy_setup();
@@ -610,7 +558,6 @@ fn agy_effort_follows_the_model_name_when_it_carries_a_level() {
     let started = run_started(&f, &task_id, &run_id);
     assert_eq!((started["effort"].as_str(), started["effort_requested"].as_str()), (Some("high"), Some("high")), "{started}");
 
-    // (b) a request above the carried level is lowered to it, with a note
     let (g, cfg2, task2) = agy_setup();
     let d = json_out(agy_cmd(&g, &cfg2, "ok", &task2)
         .args(["dispatch", &task2, "--profile", "agy-a", "--model", AGY_HIGH, "--effort", "max", "--json"]));
@@ -625,7 +572,6 @@ fn agy_effort_follows_the_model_name_when_it_carries_a_level() {
     assert_eq!(all.len(), 1, "{all:?}");
     assert!(no_effort_flag(&all[0]), "{:?}", all[0]);
 
-    // (i) `ultra` on a bare name is lowered to agy's highest, `max`
     let (h, cfg3, task3) = agy_setup();
     let d = json_out(agy_cmd(&h, &cfg3, "ok", &task3)
         .args(["dispatch", &task3, "--profile", "agy-a", "--model", AGY_BARE, "--effort", "ultra", "--json"]));
@@ -638,9 +584,6 @@ fn agy_effort_follows_the_model_name_when_it_carries_a_level() {
     assert!(has_run(&all[0], &["--model", AGY_BARE, "--effort", "max", "--dangerously-skip-permissions"]), "{:?}", all[0]);
 }
 
-/// (c) a carried level with `--effort` left out is recorded with its note
-/// and `effort_requested` null; (d) a bare name sends the flag right after
-/// the model; (e) a bare name without `--effort` is refused and writes no run.
 #[test]
 fn agy_effort_is_optional_only_for_a_model_name_that_carries_it() {
     let (f, cfg, task_id) = agy_setup();
@@ -661,12 +604,10 @@ fn agy_effort_is_optional_only_for_a_model_name_that_carries_it() {
     assert_eq!(started["effort"], "high", "{started}");
     assert_eq!(started["effort_requested"], Value::Null, "{started}");
 
-    // (e) a bare name needs --effort on the first launch; nothing is written
     let (g, cfg2, task2) = agy_setup();
     refused_for_effort(&g, &cfg2, &task2, &["dispatch", &task2, "--profile", "agy-a", "--model", AGY_BARE]);
     assert!(status_runs(&g, &task2).is_empty());
     assert_eq!(task_status_cli(&g, &task2), "queued");
-    // (d) with it, the flag follows the model
     let d = json_out(agy_cmd(&g, &cfg2, "ok", &task2)
         .args(["dispatch", &task2, "--profile", "agy-a", "--model", AGY_BARE, "--effort", "medium", "--json"]));
     assert_eq!(d["effort"], "medium", "{d}");
@@ -680,9 +621,6 @@ fn agy_effort_is_optional_only_for_a_model_name_that_carries_it() {
     assert_eq!((run["effort"].as_str(), run["effort_requested"].as_str()), (Some("medium"), Some("medium")), "{run}");
 }
 
-/// (f) `review start` on a carried-level name: the reviewer run records the
-/// level and its argv has no flag; (i) a left-out value in the same attempt
-/// keeps the requested effort for a bare name.
 #[test]
 fn agy_review_start_and_a_same_attempt_reroute_follow_the_same_effort_rules() {
     let f = common::fixture();
@@ -708,8 +646,6 @@ fn agy_review_start_and_a_same_attempt_reroute_follow_the_same_effort_rules() {
     assert!(no_effort_flag(&all[0]), "{:?}", all[0]);
     assert!(has_run(&all[0], &["--model", AGY_HIGH, "--dangerously-skip-permissions"]), "{:?}", all[0]);
 
-    // a bare name stopped by quota, then rerouted in the same attempt
-    // without --effort: the requested level is kept and sent again
     let (g, cfg2, task2) = agy_setup();
     let first = json_out(agy_cmd(&g, &cfg2, "quota", &task2)
         .args(["dispatch", &task2, "--profile", "agy-a", "--model", AGY_BARE, "--effort", "medium", "--json"]));
@@ -729,8 +665,6 @@ fn agy_review_start_and_a_same_attempt_reroute_follow_the_same_effort_rules() {
     }
 }
 
-/// (g) `spec review start`: a carried-level name without `--effort`, a bare
-/// name with it, and a bare name without it (refused, no run).
 #[test]
 fn agy_spec_review_start_follows_the_effort_rules_every_time() {
     let (f, cfg, task_id) = agy_setup();
@@ -769,8 +703,6 @@ fn agy_spec_review_start_follows_the_effort_rules_every_time() {
     assert!(all.iter().all(|a| a.iter().any(|x| x == "--json-schema")), "{all:?}");
 }
 
-/// (h) a resume reuses the run's launch for both kinds of name: no flag for
-/// a carried level, the same flag for a bare name.
 #[test]
 fn agy_resume_reuses_the_runs_effort_for_both_kinds_of_model_name() {
     let none: &[&str] = &[];
@@ -802,11 +734,6 @@ fn agy_resume_reuses_the_runs_effort_for_both_kinds_of_model_name() {
     }
 }
 
-// SMALL-9b: a launch without `--timeout` gets the default for the effort
-// sent; a given `--timeout` wins; a timed-out run's next step follows the
-// run. Read through the CLI only: `--json`, `status`, `events`, the help and
-// the fakes' argument logs. ---------------------------------------------------
-
 mod timeout_by_effort {
     use super::common::{self, Fixture};
     use serde_json::{json, Value};
@@ -814,20 +741,14 @@ mod timeout_by_effort {
     use std::path::PathBuf;
 
     const REASON: &str = "SMALL-9b test: the fake worker stands in for a real one";
-    /// Two acceptance criteria, for the review flows.
     const SPEC: &str = r#"{"goal":"keep the greeting right","acceptance_criteria":["AC1: greets the user","AC2: exits zero"],"constraints":[],"non_goals":[],"excluded_alternatives":[],"risk":"normal"}"#;
-    /// The spec fake-claude's `spec_review_edit` proposes edits to.
     const EDITABLE: &str = r#"{"goal":"guard the ledger","acceptance_criteria":["AC1: rejects a double spend","AC2: logs the rejection"],"constraints":["no new crate"],"non_goals":["rewriting the transport","changing the log format"],"excluded_alternatives":[],"risk":"important"}"#;
     const HOUR: u64 = 3600;
 
-    /// `f.cmd()` without any inherited variable whose name holds KEY, TOKEN,
-    /// SECRET or PASSWORD (names are read, never values), nor the two
-    /// benchmark keys.
     fn cmd(f: &Fixture) -> assert_cmd::Command {
         let mut c = f.cmd();
         for (name, _) in std::env::vars_os() {
             let upper = name.to_string_lossy().to_uppercase();
-            // GITENV-1: with GIT_CONFIG_KEY_n the count and values go too, so git never sees a count without its keys
             if ["KEY", "TOKEN", "SECRET", "PASSWORD"].iter().any(|w| upper.contains(w)) || upper == "GIT_CONFIG_COUNT" || upper.starts_with("GIT_CONFIG_VALUE_") {
                 c.env_remove(&name);
             }
@@ -836,8 +757,6 @@ mod timeout_by_effort {
         c
     }
 
-    /// Runs `c`; panics with its exit code, stdout and stderr unless it
-    /// exits 0; its stdout.
     fn run_ok(mut c: assert_cmd::Command, what: &str) -> Vec<u8> {
         let out = c.output().expect("spawn thoth");
         if !out.status.success() {
@@ -857,7 +776,6 @@ mod timeout_by_effort {
             .unwrap_or_else(|e| panic!("{what}: not JSON ({e}): {}", String::from_utf8_lossy(&out)))
     }
 
-    /// `thoth ARGS` (the caller gives `--json`), exit 0, as JSON.
     fn cli(f: &Fixture, args: &[&str]) -> Value {
         let mut c = cmd(f);
         c.args(args);
@@ -868,7 +786,6 @@ mod timeout_by_effort {
         v.as_str().unwrap_or_else(|| panic!("not a string: {v}")).to_string()
     }
 
-    /// `profile add ID --provider P --harness H` for a fresh folder; the folder.
     fn add_profile(f: &Fixture, provider: &str, harness: &str, id: &str) -> PathBuf {
         let dir = f.home_path().join("profiles").join(id);
         fs::create_dir_all(&dir).unwrap();
@@ -884,8 +801,6 @@ mod timeout_by_effort {
         s(&cli(f, &["task", "create", "-f", &shown, "--json"])["task_id"])
     }
 
-    /// A fresh THOTH_HOME and repository, initialised, with claude-a and
-    /// claude-b registered.
     fn init() -> Fixture {
         let f = common::fixture();
         run_ok({
@@ -898,12 +813,10 @@ mod timeout_by_effort {
         f
     }
 
-    /// `wait --run RUN` until the run is terminal; its `--json`.
     fn wait_run(f: &Fixture, run: &str) -> Value {
         cli(f, &["wait", "--run", run, "--timeout", "180s", "--json"])
     }
 
-    /// The run's entry in `status TASK --json`, found by its id.
     fn run_of(f: &Fixture, task: &str, run: &str) -> Value {
         let v = cli(f, &["status", task, "--json"]);
         v["runs"]
@@ -915,7 +828,6 @@ mod timeout_by_effort {
             .unwrap_or_else(|| panic!("no run {run}: {v}"))
     }
 
-    /// The `ty` event of `run`, through `events --task TASK --json`.
     fn event_of(f: &Fixture, task: &str, run: &str, ty: &str) -> Value {
         let v = cli(f, &["events", "--since", "0", "--task", task, "--json"]);
         v["events"]
@@ -928,21 +840,17 @@ mod timeout_by_effort {
             .unwrap_or_else(|| panic!("no {ty} for {run}: {v}"))
     }
 
-    /// A launch command with the fake's scenario and the task it works on.
     fn launch(f: &Fixture, task: &str, scenario: &str, args: &[&str]) -> assert_cmd::Command {
         let mut c = cmd(f);
         c.env("FAKE_SCENARIO", scenario).env("FAKE_TASK_ID", task).args(args);
         c
     }
 
-    /// `dispatch TASK --profile claude-a --reason R --json` plus `extra`.
     fn dispatch(f: &Fixture, task: &str, scenario: &str, extra: &[&str]) -> Value {
         let mut c = launch(f, task, scenario, &["dispatch", task, "--profile", "claude-a", "--reason", REASON, "--json"]);
         c.args(extra);
         ok_json(c, "dispatch")
     }
-
-    // AC1: dispatch ------------------------------------------------------------
 
     #[test]
     fn a_dispatch_without_timeout_gets_the_default_for_the_effort_sent() {
@@ -980,9 +888,6 @@ mod timeout_by_effort {
         assert_eq!(run_of(&f, &task, &run)["timeout_seconds"], 2700);
     }
 
-    /// A reroute in the same attempt keeps the previous run's effort, and the
-    /// default follows that effort; the previous run's own `--timeout` is not
-    /// kept.
     #[test]
     fn a_reroute_that_keeps_high_gets_the_high_default_not_the_previous_timeout() {
         let f = init();
@@ -992,8 +897,6 @@ mod timeout_by_effort {
         let first_run = s(&first["run_id"]);
         assert_eq!(wait_run(&f, &first_run)["status"], "interrupted");
 
-        // neither --model nor --effort nor --timeout: the reroute keeps sonnet
-        // and high from the stopped run
         let c = launch(&f, &task, "ok", &["dispatch", &task, "--profile", "claude-b", "--reason", REASON, "--json"]);
         let d = ok_json(c, "reroute dispatch");
         let run = s(&d["run_id"]);
@@ -1006,8 +909,6 @@ mod timeout_by_effort {
         assert_eq!(run_of(&f, &task, &first_run)["timeout_seconds"], 1200);
     }
 
-    /// An agy model name that carries `high` is that effort: its default, and
-    /// agy's `--print-timeout` 300 seconds past it.
     #[test]
     fn an_agy_dispatch_passes_print_timeout_from_the_default() {
         let f = common::fixture();
@@ -1040,8 +941,6 @@ mod timeout_by_effort {
         assert_eq!(launches[0][at + 1], want, "{:?}", launches[0]);
     }
 
-    /// A fresh THOTH_HOME with codex-a, whose model cache offers `CODEX_MODEL`
-    /// at `levels` only, and a task.
     fn codex_init(levels: &[&str]) -> (Fixture, String) {
         let f = common::fixture();
         run_ok({
@@ -1057,7 +956,6 @@ mod timeout_by_effort {
         (f, task)
     }
 
-    /// The `model_reasoning_effort` of every `exec` fake-codex logged.
     fn codex_efforts(log: &std::path::Path) -> Vec<String> {
         fs::read_to_string(log)
             .unwrap_or_default()
@@ -1077,12 +975,8 @@ mod timeout_by_effort {
             .collect()
     }
 
-    /// codex lowers an effort its model does not offer; the default follows
-    /// the level it lowered to, not the one asked for, in `--json` and in the
-    /// human first line alike.
     #[test]
     fn a_codex_dispatch_gets_the_default_for_the_lowered_effort() {
-        // --json: max is not offered, high is sent; max would have been 4h
         let (f, task) = codex_init(&["low", "medium", "high"]);
         let log = f.home_path().join("fake-codex-args.jsonl");
         let mut c = launch(&f, &task, "ok", &["dispatch", &task, "--profile", "codex-a", "--model", super::CODEX_MODEL, "--effort", "max", "--reason", REASON, "--json"]);
@@ -1098,7 +992,6 @@ mod timeout_by_effort {
         assert_eq!(r["timeout_seconds"], 3 * HOUR, "{r}");
         assert_eq!(codex_efforts(&log), ["\"high\""]);
 
-        // human: high is not offered, medium is sent; high would have been 3h
         let (f, task) = codex_init(&["low", "medium"]);
         let log = f.home_path().join("fake-codex-args.jsonl");
         let mut c = launch(&f, &task, "ok", &["dispatch", &task, "--profile", "codex-a", "--model", super::CODEX_MODEL, "--effort", "high", "--reason", REASON]);
@@ -1123,8 +1016,6 @@ mod timeout_by_effort {
         assert_eq!(codex_efforts(&log), ["\"medium\""]);
     }
 
-    // AC2: the human first line ------------------------------------------------
-
     #[test]
     fn the_human_first_line_ends_with_the_timeout() {
         let f = init();
@@ -1143,8 +1034,6 @@ mod timeout_by_effort {
             .unwrap_or_else(|| panic!("no run id in {first}"));
         wait_run(&f, run);
     }
-
-    // AC1: help ----------------------------------------------------------------
 
     #[test]
     fn the_launch_commands_help_says_the_default_follows_the_effort() {
@@ -1170,14 +1059,10 @@ mod timeout_by_effort {
         assert!(help(&["verify"]).contains("[default: 600s]"));
     }
 
-    // AC1: review start, review confirm ----------------------------------------
-
-    /// `count` numbered lines, `prefix N`.
     fn lines(prefix: &str, count: usize) -> String {
         (1..=count).map(|i| format!("{prefix} {i}\n")).collect()
     }
 
-    /// A task of SPEC at `in_review`, implemented by claude-a.
     fn in_review() -> (Fixture, String) {
         let f = common::fixture();
         let repo = f.repo_path();
@@ -1200,7 +1085,6 @@ mod timeout_by_effort {
         (f, task)
     }
 
-    /// The run's `timeout_seconds` in `status` and in its `started` event.
     fn assert_timeout(f: &Fixture, task: &str, run: &str, started: &str, want: u64) {
         assert_eq!(run_of(f, task, run)["timeout_seconds"], want, "{run}");
         let e = event_of(f, task, run, started);
@@ -1220,8 +1104,6 @@ mod timeout_by_effort {
         }
     }
 
-    /// RFIX-1, as tests/review_fix.rs does it: an applied fix of AC1 by an
-    /// edit review, verified by an approved green check.
     fn pending_fix() -> (Fixture, String) {
         let (f, task) = in_review();
         cli(&f, &["checks", "add", "green", "--cmd", "git --version", "--shell", "argv", "--json"]);
@@ -1262,8 +1144,6 @@ mod timeout_by_effort {
         }
     }
 
-    // AC1: spec review start, spec review confirm ------------------------------
-
     #[test]
     fn spec_review_start_defaults_by_effort_and_takes_a_given_timeout() {
         for (spec, scenario, extra, want) in [
@@ -1281,9 +1161,6 @@ mod timeout_by_effort {
         }
     }
 
-    /// SR-3, as tests/spec_review_edit.rs does it: claude-b's edit review of
-    /// EDITABLE, its edits pending. haiku has no effort setting, so that
-    /// review gets the one-hour default.
     fn pending_edits() -> (Fixture, String) {
         let f = init();
         let task = create_task(&f, EDITABLE);
@@ -1307,8 +1184,6 @@ mod timeout_by_effort {
             assert_timeout(&f, &task, &run, "spec_review_started", want);
         }
     }
-
-    // AC3: the timeout next step -----------------------------------------------
 
     #[test]
     fn a_timed_out_runs_next_step_doubles_the_larger_of_its_timeout_and_its_default() {

@@ -1,16 +1,9 @@
-//! REV-1: blocking and advisory findings. The verdict stays the reviewer's
-//! (Thoth neither changes nor refuses it for its categories), and every code
-//! review's `verdict` event records `has_blocking_findings`; a research
-//! source check records null. Checked through `review record --json`,
-//! `review show --json`, `wait --run --json` and `events --task --json`.
 mod common;
 
 use common::Fixture;
 use serde_json::{json, Value};
 use std::path::Path;
 
-/// Runs the `hooks` implementer scenario to completion and returns the task
-/// id with the task sitting at `in_review` (as in tests/review_record.rs).
 fn candidate_ready(f: &Fixture) -> String {
     f.cmd().arg("init").assert().success();
     f.add_profile("claude-b");
@@ -28,7 +21,6 @@ fn json_ok(f: &Fixture, args: &[&str]) -> Value {
     serde_json::from_slice(&f.run_ok(c, &args.join(" "))).unwrap()
 }
 
-/// `review record TASK -f FILE --json` with `doc` written to a file.
 fn record(f: &Fixture, task_id: &str, doc: &Value) -> Value {
     let file = f.home_path().join("review.json");
     std::fs::write(&file, doc.to_string()).unwrap();
@@ -37,8 +29,6 @@ fn record(f: &Fixture, task_id: &str, doc: &Value) -> Value {
     serde_json::from_slice(&f.run_ok(c, "review record")).unwrap()
 }
 
-/// The `has_blocking_findings` of the task's only `verdict` event, as
-/// `events --task TASK --json` shows it; panics when the key is missing.
 fn blocking_flag(f: &Fixture, task_id: &str) -> Value {
     let verdicts: Vec<Value> = f
         .events_json(task_id)
@@ -64,8 +54,6 @@ fn extra(category: Option<&str>) -> Value {
     e
 }
 
-/// Records `doc` on a fresh candidate and returns (`review record --json`,
-/// the verdict event's `has_blocking_findings`).
 fn record_on_candidate(doc: Value) -> (Value, Value) {
     let f = common::fixture();
     let task_id = candidate_ready(&f);
@@ -74,7 +62,6 @@ fn record_on_candidate(doc: Value) -> (Value, Value) {
     (v, flag)
 }
 
-/// (a) AC4: a REJECT whose findings are all advisory is taken as it is.
 #[test]
 fn a_reject_with_only_advisory_findings_settles_reject_without_a_blocking_finding() {
     let (v, flag) = record_on_candidate(json!({"verdict": "REJECT", "findings": {
@@ -89,7 +76,6 @@ fn a_reject_with_only_advisory_findings_settles_reject_without_a_blocking_findin
     assert_eq!(flag, json!(false));
 }
 
-/// (b) one blocking extra finding among advisory ones.
 #[test]
 fn an_error_path_extra_finding_is_blocking() {
     let (v, flag) = record_on_candidate(json!({"verdict": "REJECT", "findings": {
@@ -100,7 +86,6 @@ fn an_error_path_extra_finding_is_blocking() {
     assert_eq!(flag, json!(true));
 }
 
-/// (c) a finding with no category counts as blocking.
 #[test]
 fn an_extra_finding_without_a_category_is_blocking() {
     let (v, flag) = record_on_candidate(json!({"verdict": "REJECT", "findings": {
@@ -111,7 +96,6 @@ fn an_extra_finding_without_a_category_is_blocking() {
     assert_eq!(flag, json!(true));
 }
 
-/// (d) an unmet criterion labelled test_missing is blocking.
 #[test]
 fn an_unmet_criterion_labelled_test_missing_is_blocking() {
     let (v, flag) = record_on_candidate(json!({"verdict": "REJECT", "findings": {
@@ -125,7 +109,6 @@ fn an_unmet_criterion_labelled_test_missing_is_blocking() {
     assert_eq!(flag, json!(true));
 }
 
-/// (e) a PASS with an advisory note settles pass.
 #[test]
 fn a_pass_with_a_docs_extra_finding_settles_pass_without_a_blocking_finding() {
     let (v, flag) = record_on_candidate(json!({"verdict": "PASS", "findings": {
@@ -137,8 +120,6 @@ fn a_pass_with_a_docs_extra_finding_settles_pass_without_a_blocking_finding() {
     assert_eq!(flag, json!(false));
 }
 
-/// AC4: a PASS that carries a blocking extra finding is still taken as a PASS;
-/// only the event says a blocking finding came with it.
 #[test]
 fn a_pass_with_a_blocking_extra_finding_settles_pass_and_is_flagged() {
     let (v, flag) = record_on_candidate(json!({"verdict": "PASS", "findings": {
@@ -150,8 +131,6 @@ fn a_pass_with_a_blocking_extra_finding_settles_pass_and_is_flagged() {
     assert_eq!(flag, json!(true));
 }
 
-/// (f) test_incomplete is a category `review record` takes, in any case, and
-/// `review show` hands it back lower-cased.
 #[test]
 fn test_incomplete_is_accepted_and_stored_lower_case() {
     let f = common::fixture();
@@ -170,8 +149,6 @@ fn test_incomplete_is_accepted_and_stored_lower_case() {
     assert_eq!(blocking_flag(&f, &task_id), json!(false));
 }
 
-/// (g) a reviewer run: fake-claude's `review_reject` labels its findings with
-/// the first name on the prompt's category line (spec_mismatch, blocking).
 #[test]
 fn a_reviewer_runs_reject_with_a_blocking_finding_is_flagged() {
     let f = common::fixture();
@@ -194,16 +171,12 @@ fn file_url(path: &Path) -> String {
     }
 }
 
-/// (h) a research task's source check does not split findings, so its
-/// verdict event records null, even next to an uncategorised extra finding.
 #[test]
 fn a_source_check_verdict_records_null() {
     const SPEC: &str = r#"{"goal":"research retries","task_type":"research","acceptance_criteria":["AC1: report retry behaviour"],"constraints":[],"non_goals":[],"excluded_alternatives":[]}"#;
     let f = common::fixture();
     f.cmd().arg("init").assert().success();
     f.add_profile("claude-b");
-    // fake-claude's research_ok gives its first research claim the first
-    // source and its second claim the rest, so it needs two.
     let urls: Vec<String> = (1..=2)
         .map(|i| {
             let page = f.home_path().join(format!("page{i}.txt"));

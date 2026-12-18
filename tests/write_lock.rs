@@ -1,13 +1,3 @@
-//! A command that writes to the database while another writer holds the
-//! lock waits for it (the 5 s busy timeout) instead of failing at once with
-//! "database is locked". Next to a live run a collision is a matter of
-//! timing: a runner commits a row for every stream line and heartbeat, and a
-//! command whose transaction reads before it writes meets one of those
-//! commits only now and then. The debug-only seam
-//! `THOTH_TEST_WRITE_TX_PAUSE_FILE` makes one command hold the write lock for
-//! as long as the test wants, so the collision happens every time, on every
-//! platform.
-
 mod common;
 
 use common::Fixture;
@@ -16,8 +6,6 @@ use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-/// A `thoth` child started in the background, with the environment
-/// `Fixture::cmd` sets for a foreground one.
 fn spawn(f: &Fixture, args: &[&str], envs: &[(&str, &str)]) -> Child {
     let mut c = common::scrubbed(Command::new(env!("CARGO_BIN_EXE_thoth")));
     for var in [
@@ -79,7 +67,6 @@ fn wait_for_file(path: &Path, what: &str) {
     }
 }
 
-/// The check `id` as `checks list --json` reports it.
 fn listed_check(f: &Fixture, id: &str) -> Value {
     let l = run_json(f, &["checks", "list", "--json"], &[]);
     l["checks"]
@@ -100,7 +87,6 @@ fn checks_add_waits_for_a_writer_while_a_run_is_live() {
     f.add_profile("claude-b");
     run_json(&f, &["checks", "add", "first", "--cmd", "git --version", "--json"], &[]);
 
-    // A live run: a spec reviewer held at FAKE_REVIEW_GATE stays running.
     let gate = f.home_path().join("gate");
     let gate_s = gate.display().to_string();
     let (task, _) = f.create_task(Fixture::SPEC);
@@ -117,7 +103,6 @@ fn checks_add_waits_for_a_writer_while_a_run_is_live() {
     let run = f.run_of(&task, &run_id);
     assert!(matches!(run["status"].as_str(), Some("queued" | "running")), "{run}");
 
-    // `checks approve` takes the write lock and holds it until `hold` is gone.
     let hold = f.home_path().join("hold");
     let hold_s = hold.display().to_string();
     let holder = spawn(
@@ -128,8 +113,6 @@ fn checks_add_waits_for_a_writer_while_a_run_is_live() {
     wait_for_file(&hold, "checks approve holding the write lock");
 
     let adder = spawn(&f, &["checks", "add", "second", "--cmd", "git --version", "--json"], &[]);
-    // Well inside the 5 s busy timeout: the command is still waiting, not
-    // refused.
     std::thread::sleep(Duration::from_millis(700));
     std::fs::remove_file(&hold).unwrap();
     let added = json_of("checks add second", &adder.wait_with_output().unwrap());
@@ -139,8 +122,6 @@ fn checks_add_waits_for_a_writer_while_a_run_is_live() {
     assert_eq!(added["check_id"], "second", "{added}");
     assert_eq!(added["status"], "pending", "{added}");
     assert_eq!(approved["ok"], true, "{approved}");
-    // The approval committed first, so it covered only the check that
-    // existed then; the check added while it held the lock waits for its own.
     assert_eq!(listed_check(&f, "first")["status"], "approved");
     assert_eq!(listed_check(&f, "second")["status"], "pending");
 

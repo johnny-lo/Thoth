@@ -1,12 +1,6 @@
-//! `thoth report`: one read-only HTML page, in Traditional Chinese, that
-//! lets the human owner see the state of every task, review and account
-//! without asking the commander (docs/post-phase2/quota-and-report-scope-2026-09-28.md §3).
-//!
-//! Every database is opened read-only through `usage::read_only`, so the page
-//! file is the only thing this command writes (SQLite may still create the
-//! -wal/-shm files of a database that already exists).
-
+use crate::commands::merged_outside;
 use crate::commands::models::ModelSnapshot;
+use crate::commands::report_task_cost::{self, FinishedTasks, TaskCost};
 use crate::commands::usage::{self, ExtraBucket, Window};
 use crate::config::Paths;
 use crate::db::global::Profile;
@@ -25,11 +19,8 @@ use std::path::{Path, PathBuf};
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime, UtcOffset};
 
-/// How many closed tasks each repo shows before the "還有 N 件" line.
 const CLOSED_TASK_LIMIT: usize = 30;
-/// How many REJECT / UNVERIFIED reviews the findings section shows.
 const FINDINGS_LIMIT: usize = 30;
-/// How many launches the decision table section lists, newest first.
 const CHOICE_LIMIT: usize = 30;
 
 pub fn run(
@@ -45,7 +36,7 @@ pub fn run(
                 .chars()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
         {
-            bail!("--section must be a section id of lowercase letters, digits and dashes (today: decision-table)")
+            bail!("--section must be a section id of lowercase letters, digits and dashes (today: batch-waiting, decision-table and task-cost)")
         }
     }
     if !paths.global_db().is_file() {
@@ -60,16 +51,21 @@ pub fn run(
     let target = out
         .map(Path::to_path_buf)
         .unwrap_or_else(|| paths.home.join("report.html"));
-    // Absolute, so the path printed (and handed to a browser) works from anywhere.
     let target = std::path::absolute(&target).unwrap_or(target);
     write_atomically(&target, &page)?;
 
     let generated_at = now.format(&Rfc3339)?;
-    output::emit(
-        json_output,
-        &json!({ "path": target.to_string_lossy(), "generated_at": generated_at }),
-        &format!("report written to {}", target.display()),
+    let mut doc = json!({
+        "path": target.to_string_lossy(),
+        "generated_at": generated_at,
+        "finished_tasks": snapshot.finished.to_json(),
+    });
+    crate::commands::hints::attach(
+        &mut doc,
+        &crate::commands::hints::fit_path("Report written to ", &target, "; nothing is to be done."),
+        Vec::new(),
     );
+    output::emit(json_output, &doc, &format!("report written to {}", target.display()));
     if open {
         match section {
             Some(id) => {
@@ -91,12 +87,6 @@ pub fn run(
     Ok(0)
 }
 
-/// Rewrites $THOTH_HOME/report.html with what `thoth report` would
-/// write, but only when that file already exists. Called after a
-/// state-changing command (or the runner) has committed, so the page the
-/// human keeps open does not go stale. Best effort: every error is ignored
-/// and nothing is printed, so it cannot change the caller's exit code or
-/// output. Never called by `thoth hook`, which opens no database.
 pub fn refresh_if_present(paths: &Paths) {
     let target = paths.home.join("report.html");
     if !target.is_file() || !paths.global_db().is_file() {
@@ -110,32 +100,25 @@ pub fn refresh_if_present(paths: &Paths) {
     let _ = write_atomically(&target, &page);
 }
 
-// ---------------------------------------------------------------- data
-
 struct Snapshot {
+    waiting: Vec<Value>,
     accounts: Vec<Account>,
     models: ModelSnapshot,
-    /// Read from the setting itself: `refresh_if_present` loads the models
-    /// without the refresh permission, which reports `enabled` as false.
     scores_auto_refresh: bool,
+    finished: FinishedTasks,
     repos: Vec<RepoTasks>,
     findings: Vec<Finding>,
+    batch_waiting: Vec<BatchWaiting>,
     counts: Counts,
-    /// TIER-1: account id -> bracket text, from this machine's global.db.
     labels: HashMap<String, String>,
-    /// PANEL-3: account id -> stored login name, for the account block only:
-    /// the decision table's rows may come from other machines.
     login_names: HashMap<String, String>,
 }
 
 impl Snapshot {
-    /// `claude-a（Max）`, or the bare id for an account this machine has no
-    /// tier or label for. Not yet HTML-escaped.
     fn named(&self, id: &str) -> String {
         plan_label::named(id, self.labels.get(id).map(String::as_str), Lang::ZhTw)
     }
 
-    /// `claude-a（alice，Max）`: `named` with this machine's login name.
     fn named_with_login(&self, id: &str) -> String {
         crate::login_name::named(
             id,
@@ -154,7 +137,6 @@ struct Account {
     reviewer_runs: i64,
     busy_seconds: i64,
     last_run: Option<OffsetDateTime>,
-    /// FC-1: the quota group a `rate_limited` profile was parked for.
     parked_group: Option<String>,
 }
 
@@ -166,11 +148,9 @@ struct RepoTasks {
     missing_checks: Option<MissingNote>,
 }
 
-/// The newest `verify_ran` of a repo, when it found approved checks missing.
 struct MissingNote {
     run_id: String,
     ts: String,
-    /// (check id, `removed` | `pending`)
     items: Vec<(String, String)>,
 }
 
@@ -181,10 +161,10 @@ struct TaskRow {
     risk: String,
     attempts: Option<i64>,
     verdict: Option<String>,
+    reviewer: Option<(String, String, Option<String>)>,
     updated_at: String,
-    /// FC-1: the task's newest run (largest run id): run id, profile, model,
-    /// interrupted reason, and whether it has a session to resume.
     newest_run: Option<(String, String, String, Option<String>, bool)>,
+    merged: Option<Value>,
 }
 
 struct Finding {
@@ -194,6 +174,15 @@ struct Finding {
     created_at: String,
     unmet: Vec<(String, String)>,
     extra: Vec<(String, String)>,
+}
+
+struct BatchWaiting {
+    task_id: String,
+    title: String,
+    repo: String,
+    reason: String,
+    since: String,
+    covered_by: Vec<String>,
 }
 
 #[derive(Default)]
@@ -212,8 +201,6 @@ impl Snapshot {
         let labels = plan_label::labels(&global);
         let login_names = crate::login_name::names(&global);
 
-        // Only repos whose state.db exists: a registration left behind by a
-        // deleted repo is skipped, and nothing is created for it.
         let mut repos = Vec::new();
         {
             for (repo_id, root) in reports::repo_roots(&global)? {
@@ -248,12 +235,17 @@ impl Snapshot {
             accounts.push(account);
         }
 
-        let week_ago = now - Duration::days(7);
+        let week_ago = now - Duration::days(report_task_cost::WINDOW_DAYS);
+        let mut facts = Vec::new();
         let mut counts = Counts::default();
         let mut repo_tasks = Vec::new();
         let mut findings = Vec::new();
+        let mut waiting = Vec::new();
+        let mut batch_waiting = Vec::new();
         for (root, conn) in &repos {
+            waiting.extend(crate::commands::notices::open_notices(conn)?);
             let tasks = load_tasks(conn)?;
+            batch_waiting.extend(load_batch_waiting(conn, root, &tasks)?);
             for t in &tasks {
                 match t.status.as_str() {
                     "queued" | "running" => counts.in_progress += 1,
@@ -265,6 +257,11 @@ impl Snapshot {
                     _ => {}
                 }
             }
+            for t in &tasks {
+                if report_task_cost::finished_since(&t.status, &t.updated_at, week_ago).is_some() {
+                    facts.push(report_task_cost::load(conn, root, &t.id, &t.title, &t.status, &t.updated_at)?);
+                }
+            }
             let mut grouped = group_tasks(root.clone(), tasks);
             grouped.missing_checks = load_missing_note(conn)?;
             repo_tasks.push(grouped);
@@ -272,14 +269,19 @@ impl Snapshot {
         }
         findings.sort_by_key(|f| std::cmp::Reverse(time_key(&f.created_at)));
         findings.truncate(FINDINGS_LIMIT);
+        batch_waiting.sort_by_key(|w| (time_key(&w.since), w.task_id.clone()));
         let models = crate::commands::models::load(paths, false)?;
+        crate::commands::notices::sort_notices(&mut waiting);
 
         Ok(Snapshot {
+            waiting,
             accounts,
             models,
             scores_auto_refresh: crate::commands::settings::scores_auto_refresh(&paths.home),
+            finished: report_task_cost::finished_tasks(&facts, week_ago),
             repos: repo_tasks,
             findings,
+            batch_waiting,
             counts,
             labels,
             login_names,
@@ -311,9 +313,10 @@ fn add_work(conn: &Connection, account: &mut Account) -> Result<()> {
 
 fn load_tasks(conn: &Connection) -> Result<Vec<TaskRow>> {
     let tasks = reports::report_tasks(conn)?;
-    Ok(tasks
+    tasks
         .into_iter()
-        .map(|t| TaskRow {
+        .map(|t| Ok(TaskRow {
+            merged: merged_outside::of_task(conn, &t.id, &t.status)?,
             id: t.id,
             title: t.title,
             status: t.status,
@@ -321,15 +324,42 @@ fn load_tasks(conn: &Connection) -> Result<Vec<TaskRow>> {
             updated_at: t.updated_at,
             attempts: t.attempts,
             verdict: t.verdict,
+            reviewer: t.reviewer,
             newest_run: t.newest_run,
+        }))
+        .collect()
+}
+
+fn load_batch_waiting(conn: &Connection, root: &str, tasks: &[TaskRow]) -> Result<Vec<BatchWaiting>> {
+    let waiting: Vec<&TaskRow> = tasks.iter().filter(|t| crate::batch_review::waits(&t.status)).collect();
+    if waiting.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut covered = crate::batch_review::covering(conn)?;
+    waiting
+        .into_iter()
+        .map(|t| {
+            let deferral = crate::batch_review::deferral(conn, &t.id)?;
+            Ok(BatchWaiting {
+                task_id: t.id.clone(),
+                title: t.title.clone(),
+                repo: root.to_string(),
+                since: deferral.as_ref().map_or_else(|| t.updated_at.clone(), |d| d.at.clone()),
+                reason: deferral.map(|d| d.reason).unwrap_or_default(),
+                covered_by: covered.remove(&t.id).unwrap_or_default(),
+            })
         })
-        .collect())
+        .collect()
+}
+
+pub fn is_closed(status: &str) -> bool {
+    matches!(status, "pass" | "cancelled" | "accepted" | "merged_outside" | "batch_rejected")
 }
 
 fn group_tasks(root: String, tasks: Vec<TaskRow>) -> RepoTasks {
     let (mut open, mut closed): (Vec<_>, Vec<_>) = tasks
         .into_iter()
-        .partition(|t| !matches!(t.status.as_str(), "pass" | "cancelled" | "accepted"));
+        .partition(|t| !is_closed(&t.status));
     open.sort_by_key(|t| std::cmp::Reverse(time_key(&t.updated_at)));
     closed.sort_by_key(|t| std::cmp::Reverse(time_key(&t.updated_at)));
     let hidden_closed = closed.len().saturating_sub(CLOSED_TASK_LIMIT);
@@ -382,7 +412,6 @@ fn load_findings(conn: &Connection) -> Result<Vec<Finding>> {
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            // `review record` trims verdicts before checking them, so do the same.
             .filter(|c| c.get("verdict").and_then(Value::as_str).map(str::trim) == Some("unmet"))
             .map(|c| (text(c, "id"), text(c, "note")))
             .collect();
@@ -409,13 +438,9 @@ fn parse_time(s: &str) -> Option<OffsetDateTime> {
     OffsetDateTime::parse(s, &Rfc3339).ok()
 }
 
-/// Sort key for a stored timestamp: parsed, so fractional seconds of
-/// different lengths still order correctly; unparseable values sort last.
 fn time_key(s: &str) -> Option<OffsetDateTime> {
     parse_time(s)
 }
-
-// ---------------------------------------------------------------- labels
 
 fn status_label(status: &str) -> (&str, &'static str) {
     match status {
@@ -430,6 +455,9 @@ fn status_label(status: &str) -> (&str, &'static str) {
         "cancelled" => ("已取消", "muted"),
         "failed" => ("失敗", "bad"),
         "accepted" => ("已收件", "ok"),
+        "merged_outside" => ("在外部合併", "ok"),
+        "review_deferred" => ("等整批審查", "wait"),
+        "batch_rejected" => ("整批審查退件", "bad"),
         other => (other, "muted"),
     }
 }
@@ -454,8 +482,6 @@ fn verdict_label(verdict: Option<&str>) -> &str {
     }
 }
 
-/// FC-1: `parked_group` names the antigravity quota group a `rate_limited`
-/// profile was parked for.
 fn profile_status_label(status: &str, parked_group: Option<&str>) -> (String, &'static str) {
     match (status, parked_group) {
         ("active", _) => ("可用".into(), "ok"),
@@ -466,8 +492,6 @@ fn profile_status_label(status: &str, parked_group: Option<&str>) -> (String, &'
     }
 }
 
-/// FC-1: the next step for an interrupted or failed task, from its newest
-/// run: (run id, profile, interrupted reason, whether it has a session).
 fn next_step_text(
     run_id: &str,
     profile: &str,
@@ -513,8 +537,6 @@ fn severity_label(severity: &str) -> &str {
     }
 }
 
-// ---------------------------------------------------------------- formatting
-
 fn esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -530,8 +552,6 @@ fn esc(s: &str) -> String {
     out
 }
 
-/// `YYYY-MM-DD HH:MM +08:00` in the machine's time zone at that instant, or
-/// `YYYY-MM-DD HH:MM UTC` when the local offset cannot be determined.
 fn show_time(t: OffsetDateTime) -> String {
     let (local, label) = match UtcOffset::local_offset_at(t) {
         Ok(offset) => (t.to_offset(offset), offset_label(offset)),
@@ -556,7 +576,6 @@ fn offset_label(offset: UtcOffset) -> String {
     )
 }
 
-/// A stored timestamp for display; an unparseable value is shown as stored.
 fn show_stored(s: &str) -> String {
     match parse_time(s) {
         Some(t) => show_time(t),
@@ -588,8 +607,6 @@ fn percent(used: f64) -> String {
 fn short_id(id: &str) -> String {
     id.chars().take(8).collect()
 }
-
-// ---------------------------------------------------------------- page
 
 const STYLE: &str = r#"
 :root {
@@ -698,13 +715,38 @@ fn render(s: &Snapshot, now: OffsetDateTime) -> String {
     h.push_str("<title>Thoth 狀態</title>\n<style>");
     h.push_str(STYLE);
     h.push_str("</style>\n</head>\n<body>\n<main>\n<h1>Thoth 狀態</h1>\n");
+    render_waiting(&mut h, s);
     render_overview(&mut h, s, now);
+    render_batch_waiting(&mut h, s, now);
     render_accounts(&mut h, s);
     render_decision_table(&mut h, s);
+    render_task_cost(&mut h, &s.finished);
     render_tasks(&mut h, s);
     render_findings(&mut h, s);
     h.push_str("</main>\n</body>\n</html>\n");
     h
+}
+
+fn render_waiting(h: &mut String, s: &Snapshot) {
+    h.push_str("<section id=\"waiting\">\n<h2>等待處理（Waiting）</h2>\n");
+    if s.waiting.is_empty() {
+        h.push_str("<p class=\"empty\">Nothing is waiting</p>\n</section>\n");
+        return;
+    }
+    h.push_str("<div class=\"scroll\"><table class=\"dt\">\n<tr><th>任務（task）</th><th>等誰（waits on）</th><th>要決定什麼（what）</th><th>下一個指令（next command）</th></tr>\n");
+    for n in &s.waiting {
+        let text = |k: &str| esc(n[k].as_str().unwrap_or(""));
+        let first = n["next_commands"].as_array().and_then(|c| c.first()).and_then(Value::as_str).unwrap_or("");
+        let _ = writeln!(
+            h,
+            "<tr class=\"waiting-row\"><td><code>{}</code></td><td>{}</td><td>{}</td><td><code>{}</code></td></tr>",
+            text("task_id"),
+            text("waits_on"),
+            text("what"),
+            esc(first)
+        );
+    }
+    h.push_str("</table></div>\n</section>\n");
 }
 
 fn render_overview(h: &mut String, s: &Snapshot, now: OffsetDateTime) {
@@ -722,6 +764,37 @@ fn render_overview(h: &mut String, s: &Snapshot, now: OffsetDateTime) {
         show_time(now)
     );
     h.push_str("</section>\n");
+}
+
+fn render_batch_waiting(h: &mut String, s: &Snapshot, now: OffsetDateTime) {
+    h.push_str("<section id=\"batch-waiting\">\n<h2>等整批審查的任務</h2>\n");
+    if s.batch_waiting.is_empty() {
+        h.push_str("<p class=\"empty\">沒有任務在等整批審查。</p>\n</section>\n");
+        return;
+    }
+    h.push_str("<p class=\"note\">這些任務沒有自己的審查，要等一次整批審查判過才算結束。Thoth 分不出它們合併了沒有，所以合併過的也列在這裡。</p>\n");
+    h.push_str("<div class=\"scroll\"><table class=\"dt\"><thead><tr><th>任務</th><th>repo</th><th>為什麼不先審</th><th>等了多久</th><th>哪個審查任務會審</th></tr></thead><tbody>\n");
+    for w in &s.batch_waiting {
+        let title = if w.title.is_empty() { "（沒有標題）" } else { w.title.as_str() };
+        let waited = parse_time(&w.since)
+            .map(|since| show_duration((now - since).whole_seconds().max(0)))
+            .unwrap_or_else(|| "不明".to_string());
+        let covered = if w.covered_by.is_empty() {
+            "還沒有".to_string()
+        } else {
+            w.covered_by.iter().map(|id| format!("<code>{}</code>", esc(id))).collect::<Vec<_>>().join("、")
+        };
+        let _ = writeln!(
+            h,
+            "<tr class=\"batch\"><td>{}<span class=\"meta\"><code>{}</code></span></td><td>{}</td><td>{}</td><td>{}</td><td>{covered}</td></tr>",
+            esc(title),
+            esc(&w.task_id),
+            esc(&w.repo),
+            esc(&w.reason),
+            esc(&waited)
+        );
+    }
+    h.push_str("</tbody></table></div>\n</section>\n");
 }
 
 fn render_accounts(h: &mut String, s: &Snapshot) {
@@ -780,7 +853,6 @@ fn role_label(role: &str) -> &str {
     }
 }
 
-/// What became of a run: its review verdict, else its status.
 fn outcome_label(verdict: Option<&str>, status: &str) -> String {
     match verdict {
         Some(_) => verdict_label(verdict).to_string(),
@@ -789,7 +861,6 @@ fn outcome_label(verdict: Option<&str>, status: &str) -> String {
     }
 }
 
-/// `1234567` → `1,234,567`.
 fn thousands(n: i64) -> String {
     let digits = n.unsigned_abs().to_string();
     let mut out = String::new();
@@ -805,7 +876,6 @@ fn thousands(n: i64) -> String {
     out
 }
 
-/// One score source's fetch date and staleness; no link without a cache.
 fn render_score_source(
     h: &mut String,
     id: &str,
@@ -951,8 +1021,6 @@ fn render_decision_table(h: &mut String, s: &Snapshot) {
                 task_type_label(c.task_type.as_deref()),
                 c.difficulty.as_deref().unwrap_or("未標")
             );
-            // A spec reviewer's conclusion is not a review verdict, so its
-            // run is never "waiting for a review".
             let outcome = if c.role == crate::model::role::SPEC_REVIEWER && c.status == "completed" {
                 "做完".to_string()
             } else {
@@ -978,6 +1046,53 @@ fn render_decision_table(h: &mut String, s: &Snapshot) {
         }
     }
     h.push_str("</section>\n");
+}
+
+fn render_task_cost(h: &mut String, finished: &FinishedTasks) {
+    let days = report_task_cost::WINDOW_DAYS;
+    h.push_str("<section id=\"task-cost\">\n<h2>最近結束的任務花了多少</h2>\n");
+    let _ = writeln!(
+        h,
+        "<p class=\"note\">最近 {days} 天結束的任務，每件把它所有工作（實作、審查、規格審查，含中斷與失敗的）的 token \
+         和所有程式審查抓到會擋合併的問題各自加總；「次不準」說的是帳號的額度讀數，不是 token。</p>"
+    );
+    if finished.tasks.is_empty() {
+        let _ = writeln!(h, "<p class=\"empty\">最近 {days} 天沒有結束的任務。</p>\n</section>");
+        return;
+    }
+    h.push_str("<div class=\"scroll\"><table class=\"dt\"><thead><tr><th>任務</th><th>repo</th><th>狀態</th><th>結束時間</th><th>token</th><th>程式審查</th><th>會擋合併的問題</th></tr></thead><tbody>\n");
+    for t in &finished.tasks {
+        let title = if t.title.is_empty() { "（沒有標題）" } else { t.title.as_str() };
+        let (status, class) = status_label(&t.status);
+        let (reviews, blocking) = match t.blocking_findings {
+            Some(n) => (format!("{} 次", t.reviews), format!("{n} 個")),
+            None => ("沒有審查".to_string(), "—".to_string()),
+        };
+        let _ = writeln!(
+            h,
+            "<tr class=\"cost\"><td>{}<span class=\"meta\"><code>{}</code></span></td><td>{}</td>\
+             <td><span class=\"pill {class}\">{}</span></td><td>{}</td><td>{}</td><td>{reviews}</td><td>{blocking}</td></tr>",
+            esc(title),
+            esc(&short_id(&t.task_id)),
+            esc(&t.repo),
+            esc(status),
+            esc(&show_stored(&t.finished_at)),
+            esc(&task_tokens_text(t))
+        );
+    }
+    h.push_str("</tbody></table></div>\n</section>\n");
+}
+
+fn task_tokens_text(t: &TaskCost) -> String {
+    let mut text = match t.tokens {
+        None => "沒量到".to_string(),
+        Some(n) if t.runs_without_tokens == 0 => thousands(n),
+        Some(n) => format!("{}（{} 次工作裡有 {} 次沒量到）", thousands(n), t.runs, t.runs_without_tokens),
+    };
+    if t.quota_runs_unreliable > 0 {
+        let _ = write!(text, "；額度讀數 {} 次不準", t.quota_runs_unreliable);
+    }
+    text
 }
 
 fn render_window(h: &mut String, w: &Window) {
@@ -1017,8 +1132,6 @@ fn render_window(h: &mut String, w: &Window) {
     }
 }
 
-/// One muted line per window of a non-general bucket (for example codex's
-/// gpt-reserve): informational only, `recommend` does not rank on it.
 fn render_extra_bucket(h: &mut String, b: &ExtraBucket) {
     let bucket = b.limit_name.as_deref().unwrap_or(&b.limit_id);
     for w in &b.windows {
@@ -1084,10 +1197,10 @@ fn render_tasks(h: &mut String, s: &Snapshot) {
         }
         h.push_str("<ul class=\"tasks\">\n");
         for t in &repo.open {
-            render_task(h, t, false);
+            render_task(h, s, t, false);
         }
         for t in &repo.closed {
-            render_task(h, t, true);
+            render_task(h, s, t, true);
         }
         h.push_str("</ul>\n");
         if repo.hidden_closed > 0 {
@@ -1101,7 +1214,28 @@ fn render_tasks(h: &mut String, s: &Snapshot) {
     h.push_str("</section>\n");
 }
 
-fn render_task(h: &mut String, t: &TaskRow, closed: bool) {
+fn review_text(s: &Snapshot, t: &TaskRow) -> String {
+    let label = verdict_label(t.verdict.as_deref());
+    match (&t.verdict, &t.reviewer) {
+        (None, _) => label.to_string(),
+        (Some(_), None) => format!("{label}（手動記錄）"),
+        (Some(_), Some((profile, model, spec))) => {
+            let effort = spec
+                .as_deref()
+                .and_then(crate::adapter::effort::parse_launch)
+                .and_then(|l| l.effort_requested);
+            format!("{label}（{} {model} {}）", s.named(profile), effort.as_deref().unwrap_or("沒記"))
+        }
+    }
+}
+
+fn merged_text(merged: &Value) -> String {
+    let text = |key: &str| merged[key].as_str().unwrap_or("不明");
+    let over = if merged["over_reject"] == true { "，審查退件仍合併（REJECT）" } else { "" };
+    format!("在 Thoth 外合併於 {}{over}。理由：{}", text("commit"), text("reason"))
+}
+
+fn render_task(h: &mut String, s: &Snapshot, t: &TaskRow, closed: bool) {
     let (status, class) = status_label(&t.status);
     let title = if t.title.is_empty() {
         "（沒有標題）"
@@ -1112,7 +1246,6 @@ fn render_task(h: &mut String, t: &TaskRow, closed: bool) {
         Some(n) => format!("實作 {n} 次"),
         None => "還沒派工".to_string(),
     };
-    // FC-1: what to do next, for a task that stopped early.
     let next = match &t.newest_run {
         Some((run_id, profile, _model, reason, has_session))
             if t.status == "interrupted" || t.status == "failed" =>
@@ -1122,7 +1255,10 @@ fn render_task(h: &mut String, t: &TaskRow, closed: bool) {
                 esc(&next_step_text(run_id, profile, reason.as_deref(), *has_session))
             )
         }
-        _ => String::new(),
+        _ => match &t.merged {
+            Some(m) => format!("<p class=\"next\">{}</p>", esc(&merged_text(m))),
+            None => String::new(),
+        },
     };
     let _ = writeln!(
         h,
@@ -1134,7 +1270,7 @@ fn render_task(h: &mut String, t: &TaskRow, closed: bool) {
         esc(title),
         esc(&short_id(&t.id)),
         esc(risk_label(&t.risk)),
-        esc(verdict_label(t.verdict.as_deref())),
+        esc(&review_text(s, t)),
         esc(&show_stored(&t.updated_at))
     );
 }
@@ -1184,10 +1320,6 @@ fn render_findings(h: &mut String, s: &Snapshot) {
     h.push_str("</section>\n");
 }
 
-// ---------------------------------------------------------------- output
-
-/// Write to a temporary file beside the target, then rename it over the
-/// target, so a reader never sees a half-written page.
 fn write_atomically(target: &Path, page: &str) -> Result<()> {
     let dir: PathBuf = match target.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
@@ -1207,14 +1339,9 @@ fn write_atomically(target: &Path, page: &str) -> Result<()> {
     Ok(())
 }
 
-/// Opens `path` in the default browser without waiting, as `thoth report
-/// --open` does; `thoth demo` opens its page the same way.
 pub(crate) fn open_in_browser(path: &Path) -> Result<()> {
     use std::process::{Command, Stdio};
 
-    // Explorer opens a file with its default handler without going through
-    // cmd.exe, whose parser would split a path at `&`, `|` or `^` and expand
-    // `%VAR%`; it is a GUI program, so no console window appears.
     #[cfg(windows)]
     let mut cmd = {
         let mut c = Command::new("explorer.exe");
@@ -1242,9 +1369,6 @@ pub(crate) fn open_in_browser(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// A `file://` URL for `path`: backslashes become slashes, a drive path gets
-/// a leading slash, and every byte outside `A–Z a–z 0–9 - . _ ~ / :` is
-/// percent-encoded.
 fn file_url(path: &Path) -> String {
     let mut text = path.to_string_lossy().replace('\\', "/");
     if !text.starts_with('/') {
@@ -1261,13 +1385,9 @@ fn file_url(path: &Path) -> String {
     url
 }
 
-/// Opens a URL (with its `#fragment`) in the default browser, without a
-/// shell; like `open_in_browser`, it does not wait.
 fn open_url(url: &str) -> Result<()> {
     use std::process::{Command, Stdio};
 
-    // explorer.exe drops the `#fragment` of a file URL; the URL protocol
-    // handler keeps it.
     #[cfg(windows)]
     let mut cmd = {
         let mut c = Command::new("rundll32.exe");

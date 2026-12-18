@@ -1,9 +1,3 @@
-//! CFG-2: the two score API keys kept by Thoth in `$THOTH_HOME/secrets.json`.
-//! Every run uses a temporary THOTH_HOME, the fake CLIs, dummy keys and
-//! file:// score fixtures; nothing here reaches a real CLI or the network,
-//! and no dummy value may ever appear on stdout, stderr or in any file of
-//! the state directory other than secrets.json itself.
-
 mod common;
 
 use serde_json::{json, Value};
@@ -17,7 +11,6 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const ASL: &str = "aistupidlevel-api-key";
 const AA: &str = "artificialanalysis-api-key";
 
-/// The shell-detection variables, cleared so each test decides them.
 const SHELL_VARS: [&str; 7] = [
     "MSYSTEM",
     "SHLVL",
@@ -78,8 +71,6 @@ fn plugin_list() -> String {
         .to_string()
 }
 
-/// A `doctor` command with the fakes, a plugin of this version and a clean
-/// shell environment.
 fn doctor_cmd(f: &common::Fixture) -> assert_cmd::Command {
     let mut c = f.cmd();
     c.env("FAKE_CLAUDE_PLUGINS", plugin_list());
@@ -89,7 +80,6 @@ fn doctor_cmd(f: &common::Fixture) -> assert_cmd::Command {
     c
 }
 
-/// `init`, profile `claude-a` and the approved check `t1`.
 fn healthy_repo(f: &common::Fixture) {
     f.cmd().arg("init").assert().success();
     f.add_profile("claude-a");
@@ -101,7 +91,6 @@ fn item<'a>(v: &'a Value, id: &str) -> &'a Value {
     v["items"].as_array().unwrap().iter().find(|i| i["id"] == id).unwrap()
 }
 
-/// The AI Stupid Level fixture as a file:// URL (as tests/models.rs does).
 fn fixture_url() -> String {
     let p = fs::canonicalize("tests/fixtures/aistupidlevel/v1-models.json").unwrap();
     let shown = p.to_string_lossy();
@@ -112,8 +101,6 @@ fn fixture_url() -> String {
     format!("file:///{shown}")
 }
 
-/// The Artificial Analysis fixture pages as a file:// URL prefix (as
-/// tests/models.rs does).
 fn aa_fixture_url() -> String {
     let p = fs::canonicalize("tests/fixtures/artificialanalysis").unwrap();
     let shown = p.to_string_lossy();
@@ -124,7 +111,6 @@ fn aa_fixture_url() -> String {
     format!("file:///{shown}/page-")
 }
 
-/// Fails when any file under THOTH_HOME other than secrets.json holds `needle`.
 fn assert_absent_everywhere(f: &common::Fixture, needle: &str) {
     fn walk(dir: &Path, needle: &[u8]) {
         for entry in fs::read_dir(dir).unwrap() {
@@ -147,8 +133,6 @@ fn assert_absent_everywhere(f: &common::Fixture, needle: &str) {
     walk(&f.home_path(), needle.as_bytes());
 }
 
-/// Every `warning:` line of `stderr` is the Agent Arena one (the fixture
-/// points THOTH_ARENA_URL at a file that does not exist), and there is one.
 fn assert_only_arena_warns(stderr: &str) {
     let warnings: Vec<&str> = stderr.lines().filter(|l| l.contains("warning:")).collect();
     assert!(!warnings.is_empty(), "{stderr}");
@@ -157,7 +141,6 @@ fn assert_only_arena_warns(stderr: &str) {
     }
 }
 
-/// stdout and stderr of `out` contain none of `dummies`.
 fn assert_quiet(out: &Output, dummies: &[&str]) {
     let text = format!("{}\n{}", stdout_of(out), stderr_of(out));
     for d in dummies {
@@ -165,7 +148,6 @@ fn assert_quiet(out: &Output, dummies: &[&str]) {
     }
 }
 
-/// `config set-secret KEY` fed `stdin`, with `env` set on top of the fixture's.
 fn set_secret(f: &common::Fixture, key: &str, stdin: &str, json: bool, env: &[(&str, &str)]) -> Output {
     let mut c = f.cmd();
     c.args(["config", "set-secret", key]);
@@ -208,7 +190,8 @@ fn set_secret_reads_stdin_stores_a_private_file_and_never_prints_the_value() {
 
     let out = f.cmd().args(["config", "get", ASL, "--json"]).output().unwrap();
     assert_quiet(&out, &dummies);
-    assert_eq!(json_of(&out), json!({"key": ASL, "value": "set"}));
+    let got = json_of(&out);
+    assert_eq!(got, json!({"key": ASL, "value": "set", "headline": got["headline"], "next_commands": []}));
 
     let out = f.cmd().args(["config", "list", "--json"]).output().unwrap();
     assert_quiet(&out, &dummies);
@@ -272,7 +255,6 @@ fn set_secret_refuses_bad_input_and_argv_values_without_writing() {
     let f = common::fixture();
     let before = file_names(&f.home_path());
     let long = format!("{}\n", "a".repeat(1025));
-    // (arguments after `config`, stdin, extra environment, stderr must contain)
     type Case<'a> = (Vec<&'a str>, &'a str, Option<(&'a str, &'a str)>, &'a str);
     let cases: Vec<Case> = vec![
         (vec!["set-secret", ASL], "", None, "nothing was entered"),
@@ -437,7 +419,6 @@ fn a_broken_odd_or_exposed_secrets_file_is_reported_by_list_and_doctor_and_ignor
         .args(["models", "--refresh"])
         .output()
         .unwrap();
-    // RJ-2: no usable key is a note, not an error; Agent Arena is still tried.
     assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
     let e = stderr_of(&out);
     assert!(e.contains("AISTUPIDLEVEL_API_KEY"), "{e}");
@@ -488,8 +469,6 @@ fn a_broken_odd_or_exposed_secrets_file_is_reported_by_list_and_doctor_and_ignor
         let out = f.cmd().args(["config", "list"]).output().unwrap();
         assert_quiet(&out, &dummies);
         assert!(stdout_of(&out).contains("is readable by other users; run chmod 600 "), "{}", stdout_of(&out));
-        // In a run the file is not read: its mode is still in the JSON, but
-        // the human output carries only the note.
         let out = f.cmd().env("THOTH_RUN_ID", "01RUN").args(["config", "list", "--json"]).output().unwrap();
         assert_quiet(&out, &dummies);
         assert_eq!(json_of(&out)["secrets_file"]["private"], false);
@@ -526,9 +505,6 @@ fn a_broken_odd_or_exposed_secrets_file_is_reported_by_list_and_doctor_and_ignor
     }
 }
 
-/// RJ-2 with CFG-2: no key anywhere is a note naming both variables and
-/// `thoth config set-secret`; Agent Arena is still refreshed (and fails here,
-/// offline, with only its warning).
 #[test]
 fn models_refresh_without_any_key_notes_set_secret_and_still_tries_agent_arena() {
     let f = common::fixture();
@@ -592,7 +568,6 @@ fn models_refresh_uses_the_stored_key_but_a_worker_does_not() {
     assert_quiet(&out, &dummies);
     assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
     let v = json_of(&out);
-    // RJ-2: Agent Arena needs no key, so the automatic refresh tries it too.
     assert_eq!(v["auto_refresh"]["attempted"], json!(["AI Stupid Level", "Agent Arena"]), "{v}");
     assert_eq!(v["auto_refresh"]["refreshed"], json!(["AI Stupid Level"]), "{v}");
     assert_eq!(v["cache"]["refreshed"], true, "{v}");
@@ -607,7 +582,6 @@ fn models_refresh_uses_the_stored_key_but_a_worker_does_not() {
         .output()
         .unwrap();
     assert_quiet(&out, &dummies);
-    // RJ-2: no usable key is a note, not an error; Agent Arena is still tried.
     assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
     let e = stderr_of(&out);
     assert!(e.contains("AISTUPIDLEVEL_API_KEY"), "{e}");
@@ -650,9 +624,6 @@ fn models_refresh_uses_the_stored_key_but_a_worker_does_not() {
     }
 }
 
-/// The Artificial Analysis key stored only in secrets.json (the fixture
-/// clears ARTIFICIALANALYSIS_API_KEY) is enough for `models --refresh` to
-/// fetch it; THOTH_AA_URL points at the local fixture pages.
 #[test]
 fn models_refresh_uses_the_stored_artificial_analysis_key() {
     let f = common::fixture();
@@ -684,10 +655,6 @@ fn models_refresh_uses_the_stored_artificial_analysis_key() {
     }
 }
 
-/// While THOTH_RUN_ID is set `config list` does not open secrets.json: the
-/// JSON says it was not read and carries no verdict on its content, and the
-/// text output says only that, even for a broken file or one with unknown
-/// keys (or, on Unix, one others can read).
 #[test]
 fn config_list_in_a_run_says_only_that_secrets_json_is_not_read() {
     let f = common::fixture();
@@ -810,9 +777,6 @@ fn mcp_config_list_shows_a_stored_key_as_set_and_offers_no_secret_tool() {
     assert_absent_everywhere(&f, dummy);
 }
 
-/// SMALL-19 AC2 (e): the chmod fix names a state directory whose name holds
-/// `$HOME`, a command substitution and a `'` so that the shell takes it
-/// literally.
 #[cfg(unix)]
 #[test]
 fn the_chmod_fix_for_an_exposed_secrets_file_in_a_folder_with_shell_characters_works() {
@@ -841,10 +805,6 @@ fn the_chmod_fix_for_an_exposed_secrets_file_in_a_folder_with_shell_characters_w
     assert!(!empty.path().join("MARK").exists(), "{line} ran the backticks");
 }
 
-/// SMALL-20 C2: the `chmod 600` command of `config list`'s warning writes the
-/// path of secrets.json by doctor's rule, so `sh` runs it as written for a
-/// state directory whose name holds white space, or `$HOME`, a command
-/// substitution and a `'`.
 #[cfg(unix)]
 #[test]
 fn the_chmod_command_config_list_prints_works_for_a_folder_with_white_space_or_shell_characters() {
@@ -873,10 +833,6 @@ fn the_chmod_command_config_list_prints_works_for_a_folder_with_white_space_or_s
     }
 }
 
-/// SMALL-21 (AC2): the `chmod 600` command of `config list`'s warning and of
-/// doctor's config fix quotes a path holding a `'` or a character a shell acts
-/// on, so `sh` runs it as written; a path of only letters, digits and
-/// `/ . _ - + , : = @ %` stays bare.
 #[cfg(unix)]
 #[test]
 fn the_chmod_commands_quote_a_path_with_a_single_quote_or_shell_characters() {
@@ -932,9 +888,6 @@ fn the_chmod_commands_quote_a_path_with_a_single_quote_or_shell_characters() {
     }
 }
 
-/// SMALL-20 T1 (d): for a state directory whose name holds white space (and
-/// none of `$`, a backtick or `"`), doctor's `chmod 600` fix double-quotes
-/// the path, and `sh` runs it as written.
 #[cfg(unix)]
 #[test]
 fn the_doctor_chmod_fix_for_a_folder_with_white_space_double_quotes_the_path() {

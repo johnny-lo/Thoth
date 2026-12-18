@@ -1,13 +1,3 @@
-//! One mechanism, five doors: while any run of a task is still `queued` or
-//! `running`, nothing else may start a second one or write the task's status
-//! out from under it — and a verdict that arrives after the task has moved on
-//! is recorded, not applied.
-//!
-//! Whole-branch review Important 1/3/5. The refusals are driven with run rows
-//! written straight into `state.db` rather than with real concurrent runners:
-//! the property under test is "a live run row refuses the write", and a race
-//! staged with two real processes would test the scheduler instead.
-
 mod common;
 
 use rusqlite::params;
@@ -15,8 +5,6 @@ use rusqlite::params;
 const LIVE_REVIEWER: &str = "01LIVEREVIEWERRUN0000000AA";
 const LIVE_IMPLEMENTER: &str = "01LIVEIMPLEMENTERRUN0000BB";
 
-/// A bare run row for `task_id`. Enough columns for the guards, which read
-/// `run_id`, `task_id`, `role` and `status`.
 fn seed_live_run(f: &common::Fixture, task_id: &str, run_id: &str, role: &str, status: &str) {
     let conn = f.state_conn();
     conn.execute(
@@ -57,8 +45,6 @@ fn run_status(f: &common::Fixture, run_id: &str) -> String {
         .unwrap()
 }
 
-/// Every refusal has to name the run that is in the way, its role and its
-/// status — "something is running" would leave the operator hunting.
 fn assert_names_the_live_run(stderr: &str, run_id: &str, role: &str, status: &str) {
     for needle in [run_id, role, status] {
         assert!(
@@ -68,10 +54,6 @@ fn assert_names_the_live_run(stderr: &str, run_id: &str, role: &str, status: &st
     }
 }
 
-/// I1: `in_review` is both "waiting for a review" and "a review is running",
-/// and it is a `dispatch` entry state. Rerouting a task with a reviewer still
-/// in flight used to be accepted, leaving an implementer and a reviewer live
-/// at once.
 #[test]
 fn dispatch_refuses_while_a_reviewer_run_of_the_task_is_live() {
     let f = common::fixture();
@@ -105,9 +87,6 @@ fn dispatch_refuses_while_a_reviewer_run_of_the_task_is_live() {
     );
 }
 
-/// I5: every `resume` precondition is about *this* run. R1 interrupted, the
-/// operator reroutes (R2 starts in the same worktree, same attempt), then
-/// resumes R1 — two workers committing into one worktree.
 #[test]
 fn resume_refuses_while_another_implementer_run_of_the_task_is_live() {
     let f = common::fixture();
@@ -147,9 +126,6 @@ fn resume_refuses_while_another_implementer_run_of_the_task_is_live() {
     assert_eq!(run_count(&f), 2, "and no new run row appeared");
 }
 
-/// The same guard covers a live reviewer: resuming an implementer run under
-/// an in-flight review would move the task to `running` while the review is
-/// still going to answer for the candidate it was given.
 #[test]
 fn resume_refuses_while_a_reviewer_run_of_the_task_is_live() {
     let f = common::fixture();
@@ -185,9 +161,6 @@ fn resume_refuses_while_a_reviewer_run_of_the_task_is_live() {
     assert_eq!(f.task_status(&task_id), "in_review");
 }
 
-/// I1's `submit` half: `submit` writes `tasks.status` whenever the run is not
-/// live, and a reviewer run in flight is about to write it too — with the
-/// verdict for the candidate this submit may be replacing.
 #[test]
 fn submit_refuses_while_a_reviewer_run_of_the_task_is_live() {
     let f = common::fixture();
@@ -246,11 +219,6 @@ fn submit_refuses_while_a_reviewer_run_of_the_task_is_live() {
     );
 }
 
-/// I3: `review start`'s in-flight check used to be a check-then-act with a
-/// `git worktree add`, an auth probe and the stale-report deletion sitting
-/// between the check and the run-row insert. The deletion is the part with
-/// teeth: a `review start` that is going to be refused must not delete a live
-/// reviewer's report on its way out.
 #[test]
 fn review_start_refuses_while_a_run_is_live_and_leaves_the_stale_report_alone() {
     let f = common::fixture();
@@ -260,7 +228,6 @@ fn review_start_refuses_while_a_run_is_live_and_leaves_the_stale_report_alone() 
     force_task_status(&f, &task_id, "in_review");
     seed_live_run(&f, &task_id, LIVE_REVIEWER, "reviewer", "running");
 
-    // The report the live reviewer is (notionally) about to have ingested.
     let review_wt = f
         .home_path()
         .join("repos")
@@ -296,11 +263,6 @@ fn review_start_refuses_while_a_run_is_live_and_leaves_the_stale_report_alone() 
     assert_eq!(run_count(&f), 1, "and no second reviewer run row was inserted");
 }
 
-/// I1's headline scenario, end to end: a reviewer is in flight, the task moves
-/// on underneath it, and the verdict lands afterwards. The verdict is still
-/// recorded — a `reviews` row and a `verdict` event — but `tasks.status` is
-/// left exactly where the reroute put it, and the run's own `status_change`
-/// event says the write did not apply.
 #[test]
 fn a_verdict_that_lands_after_the_task_moved_on_is_recorded_but_not_applied() {
     let f = common::fixture();
@@ -311,8 +273,6 @@ fn a_verdict_that_lands_after_the_task_moved_on_is_recorded_but_not_applied() {
     f.dispatch(&task_id, "claude-b", "hooks", &[]);
     assert_eq!(f.wait_for(&task_id, "180s").1, "in_review");
 
-    // The reviewer holds at the gate until this test releases it, so "the task
-    // moved while the review was in flight" is staged, not raced.
     let gate = f.home_path().join("release-the-reviewer");
     let out = f
         .cmd()
@@ -331,8 +291,6 @@ fn a_verdict_that_lands_after_the_task_moved_on_is_recorded_but_not_applied() {
         serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap();
     let reviewer_run = r["run_id"].as_str().unwrap().to_string();
 
-    // Wait for the reviewer to actually be running before moving the task, so
-    // the verdict is genuinely computed against a task that has since moved.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
         if run_status(&f, &reviewer_run) == "running" {
@@ -345,8 +303,6 @@ fn a_verdict_that_lands_after_the_task_moved_on_is_recorded_but_not_applied() {
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
 
-    // The reroute, as a conditional write — `dispatch` itself now refuses
-    // while the reviewer run is live, which is the other half of this fix.
     {
         let conn = f.state_conn();
         let n = conn
@@ -406,8 +362,6 @@ fn a_verdict_that_lands_after_the_task_moved_on_is_recorded_but_not_applied() {
     assert_eq!(detail["task_status_not_applied"]["intended"], "pass");
     assert_eq!(detail["task_status_not_applied"]["found"], "running");
 
-    // ...and the same fact is in the run's own log, for an operator who is
-    // reading the run dir rather than the event stream.
     let log = std::fs::read_to_string(
         f.home_path()
             .join("repos")

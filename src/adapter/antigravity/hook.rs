@@ -1,21 +1,9 @@
-//! `thoth hook --agy-pre` (`run_agy_pre`): agy's PreToolUse tool lock
-//! and the one exception to `thoth hook`'s stdout rule: it prints exactly
-//! one decision line.
-
 use crate::ids;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-/// `thoth hook --agy-pre`: agy's PreToolUse hook (antigravity scope G2),
-/// the one documented exception to "never print to stdout". agy reads the
-/// hook's stdout as its decision, so this prints exactly one line, allow or
-/// deny with a reason, and never `{}` or nothing: a payload or policy it
-/// cannot use is a deny that says why. The other rules still hold: exit 0,
-/// no database, no environment variables, no network.
 pub const AGY_ALLOW_LINE: &str = r#"{"decision":"allow"}"#;
 
-/// `<workspacePaths[0]>/.agent/agy-hook.json`, or `None` when the payload
-/// names no usable workspace.
 pub fn agy_policy_path(payload: &str) -> Option<PathBuf> {
     let v: serde_json::Value = serde_json::from_str(payload.trim()).ok()?;
     let workspace = v["workspacePaths"][0].as_str().filter(|w| !w.is_empty())?;
@@ -26,16 +14,6 @@ pub fn agy_policy_path(payload: &str) -> Option<PathBuf> {
     )
 }
 
-/// The whole decision, minus stdin, the clock and the file system: the
-/// payload text and the policy file's text (`None` when it could not be read)
-/// in; the stdout line and, for a deny, the record to append out.
-///
-/// AGY-1 (AC2): a denied name Thoth does not know at all
-/// (`AGY_KNOWN_TOOLS`) gets a reason saying agy may have renamed its tools,
-/// so a rename shows up on the first denied call instead of after an
-/// UNVERIFIED review; the record carries `known_to_thoth` either way
-/// (`false` when there is no usable name). A payload or policy the hook
-/// cannot use keeps its own reason.
 pub fn agy_pre_decision(
     payload: &str,
     policy: Option<&str>,
@@ -94,7 +72,6 @@ pub fn agy_pre_decision(
     (line, Some(record))
 }
 
-/// The subcommand behind `--agy-pre`. Returns 0 unconditionally.
 pub fn run_agy_pre() -> i32 {
     let mut buf: Vec<u8> = Vec::new();
     let raw = match std::io::stdin().read_to_end(&mut buf) {
@@ -104,7 +81,6 @@ pub fn run_agy_pre() -> i32 {
     let policy_path = agy_policy_path(&raw);
     let policy = policy_path.as_ref().and_then(|p| std::fs::read_to_string(p).ok());
     let (line, denial) = agy_pre_decision(&raw, policy.as_deref(), &ids::now_rfc3339());
-    // The decision is printed first: a failed append must not change it.
     let mut out = std::io::stdout();
     let _ = writeln!(out, "{line}");
     let _ = out.flush();
@@ -145,7 +121,6 @@ mod tests {
         }
         assert_eq!(agy_policy_path(&agy_payload("read_file")),
             Some(Path::new("/ws").join(".agent").join("agy-hook.json")));
-        // a name on the policy's list is allowed whether or not Thoth knows it
         let custom = r#"{"run_id":"R1","role":"implementer","allowed_tools":["frobnicate_file"]}"#;
         let (line, denial) = agy_pre_decision(&agy_payload("frobnicate_file"), Some(custom), "T");
         assert_eq!(line, r#"{"decision":"allow"}"#);
@@ -164,9 +139,6 @@ mod tests {
             "tool": "search_web", "known_to_thoth": true, "reason": reason, "step_idx": 4, "conversation_id": "c-1"}));
     }
 
-    /// AGY-1 (AC2): a name outside `AGY_KNOWN_TOOLS` is still a deny, but
-    /// the reason says the table may be stale and the record says
-    /// `known_to_thoth: false`.
     #[test]
     fn agy_pre_denies_an_unknown_tool_naming_the_rename_and_records_it_as_unknown() {
         let (line, denial) = agy_pre_decision(&agy_payload("frobnicate_file"), Some(AGY_POLICY), "T");
@@ -177,7 +149,6 @@ mod tests {
         assert_eq!(reason, "Thoth tool lock: the tool frobnicate_file is not a tool Thoth knows; agy may have renamed its tools, so update Thoth's agy tool table (AGY-1); this run's allow-list is (read_file, view_file, run_command)");
         assert_eq!(denial.unwrap(), serde_json::json!({"received_at": "T", "run_id": "R1",
             "tool": "frobnicate_file", "known_to_thoth": false, "reason": reason, "step_idx": 4, "conversation_id": "c-1"}));
-        // names are matched exactly: a case or whitespace variant is unknown
         for variant in ["Read_File", " read_file", "read_file "] {
             let (_, denial) = agy_pre_decision(&agy_payload(variant), Some(AGY_POLICY), "T");
             let d = denial.unwrap();
@@ -205,7 +176,6 @@ mod tests {
     #[test]
     fn agy_pre_denies_when_the_policy_is_missing_or_unusable() {
         let path = Path::new("/ws").join(".agent").join("agy-hook.json").display().to_string();
-        // the policy's own reason wins, for a known and an unknown name alike
         for tool in ["read_file", "frobnicate_file"] {
             for (policy, needle) in [(None, "cannot read"), (Some("nope"), "not valid JSON"),
                 (Some(r#"{"run_id":"R1"}"#), "allowed_tools")] {

@@ -1,8 +1,3 @@
-//! Thoth's own usage per account, model, effort and task type (RJ-2): what a
-//! run costs on average and how many more runs the account's windows allow.
-//! Only usage; no verdicts, no pass rate (the user, 2026-10-17: the records
-//! keep how much was used, the external tables say how good a model is).
-
 use crate::commands::decision_table::{rank, TASK_TYPE_ORDER};
 use crate::commands::usage::{RankedCandidate, Window, EXHAUSTED_PERCENT};
 use crate::config::Paths;
@@ -12,7 +7,6 @@ use anyhow::Result;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 
-/// One row of `usage`.
 pub(crate) struct Row {
     pub(crate) role: String,
     pub(crate) profile: String,
@@ -26,8 +20,6 @@ pub(crate) struct Row {
     pub(crate) runs: i64,
     pub(crate) completed: i64,
     tokens_sum: i64,
-    /// This computer's runs only: (five-hour points, weekly points) per run,
-    /// reliable and unreliable kept apart.
     reliable: Vec<(Option<f64>, Option<f64>)>,
     unreliable: Vec<(Option<f64>, Option<f64>)>,
     pub(crate) quota_runs_unreliable: i64,
@@ -35,7 +27,6 @@ pub(crate) struct Row {
     pub(crate) runs_left_window: Option<&'static str>,
 }
 
-/// An average of the runs that have a number; `None` when none has.
 fn average(values: impl Iterator<Item = Option<f64>>) -> (Option<f64>, i64) {
     let numbers: Vec<f64> = values.flatten().collect();
     if numbers.is_empty() {
@@ -50,12 +41,6 @@ impl Row {
         (self.tokens_sum != 0 && self.runs != 0).then(|| self.tokens_sum as f64 / self.runs as f64)
     }
 
-    /// (five-hour average, weekly average, runs behind the five-hour one,
-    /// whether the estimate is the account's own). The reliable runs when the
-    /// group has any, whether or not they carry a number (review of attempt
-    /// 2: a reliable run without numbers gives null averages, not the
-    /// unreliable runs' ones); only a group without any reliable run falls
-    /// back to the unreliable ones, marked as not the account's own.
     fn quota(&self) -> (Option<f64>, Option<f64>, i64, bool) {
         let (runs, own) = if self.reliable.is_empty() {
             (&self.unreliable, false)
@@ -93,11 +78,6 @@ impl Row {
     }
 }
 
-/// How many more runs the account's windows allow: each window's remaining
-/// share (95% minus what is used; a reset window counts as 0% used) over the
-/// average cost of one run, the smaller of the two, with the window it came
-/// from. An exhausted account has 0; a window without a reading or without a
-/// positive average gives nothing; nothing from either is `None`.
 pub(crate) fn runs_left(
     five_hour_used: Option<f64>,
     seven_day_used: Option<f64>,
@@ -125,7 +105,6 @@ pub(crate) fn runs_left(
     }
 }
 
-/// A window's used percent for `runs_left`: 0 once it has reset.
 fn used_percent(windows: &[Window], name: &str) -> Option<f64> {
     let w = windows.iter().find(|w| w.name == name)?;
     Some(if w.is_reset() { 0.0 } else { w.used.clamp(0.0, 100.0) })
@@ -138,11 +117,6 @@ fn role_matches(role: &str, line_role: &str) -> bool {
     }
 }
 
-/// The usage rows for `role`: this computer's runs plus the shared folder's
-/// lines whose run is not here (each run once), grouped by the run's own
-/// role, profile, model, effort and task type (review of attempt 3: a spec
-/// reviewer run is not merged into the reviewer row of the same account and
-/// model); only accounts registered here.
 pub(crate) fn build(
     paths: &Paths,
     role: &str,
@@ -151,16 +125,12 @@ pub(crate) fn build(
 ) -> Result<Vec<Row>> {
     let local = crate::records::collect(paths)?;
     let shared = crate::records::load_shared(paths);
-    // Each run once, as `decision_table::build` merges the lines: this
-    // computer's run ids first, then every remote run id as it is taken, so a
-    // run repeated in one shared file or across files counts a single time.
     let mut seen: HashSet<&str> = local.iter().map(|l| l.run_id.as_str()).collect();
     let global = crate::commands::usage::global_read_only(paths)?;
     let shared_marks: BTreeMap<&str, bool> = candidates
         .iter()
         .map(|c| {
             let id = c.profile.profile_id.as_str();
-            // A global.db older than the mark has no column: not shared.
             (id, crate::db::global::profile_shared(&global, id).unwrap_or(false))
         })
         .collect();
@@ -217,8 +187,6 @@ pub(crate) fn build(
             row.machines.push(line.machine.clone());
             row.machines.sort();
         }
-        // Quota averages come from this computer's runs only: an account of
-        // the same name on another computer may be another subscription.
         if local_run {
             if let Some(q) = &line.quota {
                 let points = (q.five_hour_points, q.seven_day_points);
@@ -257,8 +225,6 @@ pub(crate) fn build(
         row.runs_left = left;
         row.runs_left_window = window;
     }
-    // The decision table's order; rows it would never have apart (the same
-    // group under two run roles) then by role.
     rows.sort_by(|a, b| {
         a.model
             .cmp(&b.model)
@@ -280,7 +246,6 @@ mod tests {
     #[test]
     fn runs_left_divides_the_remaining_share_by_the_average() {
         assert_eq!(runs_left(Some(55.0), None, Some(7.5), None, false), (Some(5), Some("five_hour")));
-        // two windows: the smaller count wins and names its window
         assert_eq!(
             runs_left(Some(55.0), Some(80.0), Some(7.5), Some(2.0), false),
             (Some(5), Some("five_hour"))
@@ -289,21 +254,12 @@ mod tests {
             runs_left(Some(55.0), Some(85.0), Some(7.5), Some(5.0), false),
             (Some(2), Some("seven_day"))
         );
-        // a window whose average is 0 or null is skipped
         assert_eq!(runs_left(Some(55.0), Some(10.0), Some(0.0), Some(5.0), false), (Some(17), Some("seven_day")));
         assert_eq!(runs_left(Some(55.0), Some(10.0), None, Some(5.0), false), (Some(17), Some("seven_day")));
-        // no reading, or no average at all
         assert_eq!(runs_left(None, None, Some(7.5), Some(5.0), false), (None, None));
         assert_eq!(runs_left(Some(55.0), Some(10.0), None, None, false), (None, None));
-        // exhausted is 0 whatever the arithmetic says
         assert_eq!(runs_left(Some(96.0), None, Some(7.5), None, true), (Some(0), Some("five_hour")));
         assert_eq!(runs_left(None, None, None, None, true), (Some(0), None));
-        // past 95% without the exhausted state still floors at 0
         assert_eq!(runs_left(Some(99.0), None, Some(1.0), None, false), (Some(0), Some("five_hour")));
     }
-
-    // The averages (the reliable runs whenever the group has one, numbers or
-    // not; else the unreliable ones with numbers; else null) are checked from
-    // `recommend --json` in tests/recommend_facts.rs, on runs read from the
-    // database.
 }

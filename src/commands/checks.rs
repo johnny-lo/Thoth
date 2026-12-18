@@ -1,13 +1,3 @@
-//! `thoth checks add | approve | list | remove` (P7-1a).
-//!
-//! The catalogue of approved checks lives in `state.db`; see `crate::checks`
-//! for what an approval pins. These commands only manage the catalogue;
-//! `verify` runs what it holds (P7-1b).
-//!
-//! Who approves: the commander (its shell or MCP, with a reason) or a person
-//! at a terminal. `approved_by` records which; it is a note for the reviewer,
-//! not a security boundary - nothing here is sandboxed.
-
 use crate::checks::{self, Check};
 use crate::config::Paths;
 use crate::db::state::{self, NewEvent};
@@ -19,19 +9,12 @@ use crate::worktree;
 use anyhow::{bail, Result};
 use std::path::{Path, PathBuf};
 
-/// Terminal statuses a run must be in before `approve --run` will read its
-/// worktree: nothing may still be writing there.
 const SETTLED_RUN_STATUSES: [&str; 4] = ["completed", "failed", "cancelled", "interrupted"];
 
-/// `approved_by`: a person at a terminal (stdin and stdout both are one).
 pub(crate) const HUMAN_TERMINAL: &str = "human_terminal";
-/// `approved_by`: the commander's shell, no terminal attached.
 pub(crate) const COMMANDER_CLI: &str = "commander_cli";
-/// `approved_by`: the commander through the MCP tool `thoth_checks_approve`.
 pub(crate) const COMMANDER_MCP: &str = "commander_mcp";
 
-/// Who is approving, and the trimmed reason. Only a person at a terminal may
-/// leave the reason out; a blank one is refused whoever gives it.
 pub(crate) fn approver(
     via_mcp: bool,
     terminal: bool,
@@ -54,9 +37,6 @@ pub(crate) fn approver(
     Ok((who, reason))
 }
 
-/// A worker or reviewer has `THOTH_RUN_ID` in its environment; the catalogue is
-/// the commander's and the human's, so every writer refuses there (same guard
-/// as `review record`). Checked first, before anything is opened or written.
 fn refuse_inside_a_run(command: &str) -> Result<()> {
     if std::env::var_os("THOTH_RUN_ID").is_some() {
         bail!(
@@ -73,9 +53,7 @@ pub struct AddArgs<'a> {
     pub shell: &'a str,
     pub cwd: &'a str,
     pub inputs: &'a [String],
-    /// `hash` (the default) or `path`.
     pub exe_pin: &'a str,
-    /// VSCOPE-1: `Some("cargo-test-targets")`, or `None` for an unscoped check.
     pub scope: Option<&'a str>,
     pub json: bool,
 }
@@ -84,7 +62,7 @@ pub fn add(paths: &Paths, cwd: &Path, args: AddArgs<'_>) -> Result<i32> {
     let (check, _replaced) = add_check(paths, cwd, &args)?;
     let hints: Vec<&str> = fail_fast_hint(&check.shell, &check.cmd).into_iter().collect();
 
-    let v = serde_json::json!({
+    let mut v = serde_json::json!({
         "ok": true,
         "check_id": check.check_id,
         "shell": check.shell,
@@ -96,6 +74,11 @@ pub fn add(paths: &Paths, cwd: &Path, args: AddArgs<'_>) -> Result<i32> {
         "scope": check.scope,
         "hints": hints,
     });
+    crate::commands::hints::attach(
+        &mut v,
+        &format!("Check {} is added and pending; the commander approves it before a verify runs it.", check.check_id),
+        vec![format!("thoth checks approve {} --json", crate::commands::hints::REASON)],
+    );
     let mut human = format!(
         "{}  pending  [{}] {}  (cwd {}, {} input file(s){}{})\nnot approved yet; approve it with: thoth checks approve --reason \"WHY\"",
         check.check_id,
@@ -116,24 +99,8 @@ pub fn add(paths: &Paths, cwd: &Path, args: AddArgs<'_>) -> Result<i32> {
     Ok(0)
 }
 
-/// A reminder, never a refusal: `cargo test` without `--no-fail-fast` stops
-/// at the first failing test target, so a later target's new tests go unrun.
 fn fail_fast_hint(shell: &str, cmd: &str) -> Option<&'static str> {
-    let words: Vec<String> = if shell == "argv" {
-        crate::process::split_argv(cmd)
-    } else {
-        cmd.split_whitespace().map(str::to_string).collect()
-    };
-    let program = words.first()?;
-    let name = program.rsplit(['/', '\\']).next().unwrap_or("").to_lowercase();
-    if name.strip_suffix(".exe").unwrap_or(&name) != "cargo" {
-        return None;
-    }
-    let sub = words[1..].iter().find(|w| !w.starts_with('-') && !w.starts_with('+'))?;
-    if sub != "test" && sub != "t" {
-        return None;
-    }
-    if words.iter().take_while(|w| *w != "--").any(|w| w == "--no-fail-fast") {
+    if checks::cargo_test(shell, cmd)?.no_fail_fast {
         return None;
     }
     Some(
@@ -142,8 +109,6 @@ fn fail_fast_hint(shell: &str, cmd: &str) -> Option<&'static str> {
     )
 }
 
-/// `checks add` without printing: stores the check as pending and returns it
-/// and whether it replaced one. `thoth setup` calls it too.
 pub(crate) fn add_check(paths: &Paths, cwd: &Path, args: &AddArgs<'_>) -> Result<(Check, bool)> {
     refuse_inside_a_run("add")?;
     if !checks::valid_check_id(args.id) {
@@ -167,7 +132,6 @@ pub(crate) fn add_check(paths: &Paths, cwd: &Path, args: &AddArgs<'_>) -> Result
     if args.shell == "argv" && args.cmd.trim().is_empty() {
         bail!("--cmd must not be blank");
     }
-    // AC12 (b), AC13, AC14 (a): the same refusals verify applies to the text.
     if let Some(reason) = checks::command_refusal(args.shell, args.cmd) {
         bail!("{reason}");
     }
@@ -218,7 +182,6 @@ pub(crate) fn add_check(paths: &Paths, cwd: &Path, args: &AddArgs<'_>) -> Result
             bail!("{reason}");
         }
     }
-    // `put_check` reads before it writes; see `write_tx`.
     let tx = crate::db::write_tx(&conn)?;
     checks::put_check(&tx, &check)?;
     state::append_event(
@@ -243,12 +206,6 @@ pub(crate) fn add_check(paths: &Paths, cwd: &Path, args: &AddArgs<'_>) -> Result
     Ok((check, replaced))
 }
 
-/// Why a `--exe-pin path` check must not pin its program by path alone, or
-/// `None`. `fp` is the check's fingerprint against the tree being read. The
-/// program must resolve, lie outside the repository tree and every worktree
-/// (a worker can edit files there), and not be named by a relative path (each
-/// tree would find another file under the same `exe=` line). Shared by `add`
-/// and `approve`, so both say the same thing.
 pub(crate) fn path_pin_refusal(
     paths: &Paths,
     repo_id: &str,
@@ -292,7 +249,6 @@ pub(crate) fn path_pin_refusal(
     Ok(None)
 }
 
-/// The tree an approval reads: the main work tree, or a settled run's worktree.
 fn approval_tree(
     conn: &rusqlite::Connection,
     root: &Path,
@@ -313,9 +269,7 @@ fn approval_tree(
     Ok((PathBuf::from(&r.worktree), "run", Some(r)))
 }
 
-/// Every run of the repo that has not ended, by run id: recorded with each
-/// approval, so the reviewer sees who else could have run the command.
-fn live_run_ids(conn: &rusqlite::Connection) -> Result<Vec<String>> {
+pub(crate) fn live_run_ids(conn: &rusqlite::Connection) -> Result<Vec<String>> {
     let mut out: Vec<String> = Vec::new();
     for task_id in state::list_task_ids(conn)? {
         out.extend(state::list_live_runs_for_task(conn, &task_id)?.into_iter().map(|r| r.run_id));
@@ -405,45 +359,62 @@ pub fn approve(
             .map(|(id, reason)| serde_json::json!({"check_id": id, "reason": reason}))
             .collect();
     }
+    let (headline, next) = approve_hints(paths, cwd, &outcome);
+    crate::commands::hints::attach(&mut v, &headline, next);
     output::emit(json, &v, human.trim_end());
     Ok(0)
 }
 
-/// What `approve_checks` did.
+fn approve_hints(paths: &Paths, cwd: &Path, outcome: &ApproveOutcome) -> (String, Vec<String>) {
+    let checks = outcome.approved.len();
+    let changes = outcome.protected_approved.len();
+    let plural = |n: usize, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {many}") };
+    let mut headline = format!(
+        "Approved {} and {}",
+        plural(checks, "check", "checks"),
+        plural(changes, "protected change", "protected changes")
+    );
+    if !outcome.refused.is_empty() {
+        headline.push_str(&format!(" ({} refused)", outcome.refused.len()));
+    }
+    let Some(run_id) = outcome.protected_run.as_deref() else {
+        headline.push_str("; nothing else waits on this approval.");
+        return (headline, Vec::new());
+    };
+    let restart = crate::commands::task::open_repo(paths, cwd).ok().and_then(|(_, _, conn)| {
+        let run = state::get_run(&conn, run_id).ok().flatten()?;
+        if !crate::db::pipelines::table_exists(&conn).unwrap_or(false) {
+            return None;
+        }
+        let row = crate::db::pipelines::latest_for_task(&conn, &run.task_id).ok().flatten()?;
+        let stop = row.stop.as_ref()?;
+        (row.status == "stopped" && stop["reason"] == "needs_approval" && stop["evidence"]["run_id"] == run_id)
+            .then(|| crate::commands::hints::restart_for(&conn, &row.task_id, Some(&row.id), Some("needs_approval")))
+    });
+    match restart {
+        Some(cmd) => {
+            headline.push_str(&format!(" for run {run_id}; the commander starts its stopped pipeline again."));
+            (headline, vec![cmd])
+        }
+        None => {
+            headline.push_str(&format!(" for run {run_id}; no stopped pipeline waits on this approval."));
+            (headline, Vec::new())
+        }
+    }
+}
+
 pub(crate) struct ApproveOutcome {
-    /// Each check approved now, with the fingerprint it was pinned to.
     pub approved: Vec<(Check, checks::Fingerprint)>,
-    /// Checks already approved with the current fingerprint.
     pub unchanged: Vec<String>,
-    /// With `only`: listed checks whose fingerprint changed since they were
-    /// listed, or that are gone; none of them was approved.
     pub changed_since_listed: Vec<String>,
-    /// `--exe-pin path` checks not approved, with the reason
-    /// (`path_pin_refusal`).
     pub refused: Vec<(String, String)>,
-    /// `"main"` or `"run"`.
     pub source: &'static str,
-    /// With `--run`: that run's id.
     pub protected_run: Option<String>,
-    /// With `--run`: the run's protected test, inline test and check-word
-    /// changes approved now (`protected::uncovered`).
     pub protected_approved: Vec<Change>,
-    /// With `--run`: paths of those changes an earlier approval already covers.
     pub protected_unchanged: Vec<String>,
-    /// Said on stderr by `approve`, with or without `--json`.
     pub warnings: Vec<String>,
 }
 
-/// `checks approve` without printing. `only` limits it to the listed
-/// `(check_id, fingerprint hex)` pairs, approving each only while its hex is
-/// still the listed one (`thoth setup` approves exactly what it showed);
-/// checks outside the list are left alone.
-///
-/// Everything is read and written in one write transaction (BEGIN IMMEDIATE):
-/// `dispatch` and `review start` insert their run row in theirs before they
-/// start a worker, so no run can start, and reuse the worktree read here,
-/// half way through. With `run`, a live run of that run's task refuses the
-/// whole approval: a run of the same attempt reuses that worktree.
 pub(crate) fn approve_checks(
     paths: &Paths,
     cwd: &Path,
@@ -457,8 +428,6 @@ pub(crate) fn approve_checks(
     let tx = crate::db::write_tx(&conn)?;
     let (tree, source, run_row) = approval_tree(&tx, &root, run)?;
     let run_id: Option<String> = run_row.as_ref().map(|r| r.run_id.clone());
-    // Asked before the worktree is read; the write lock held since BEGIN keeps
-    // the answer current through the writes below.
     if let Some(r) = &run_row {
         if let Some(live) = state::list_live_runs_for_task(&tx, &r.task_id)?.into_iter().next() {
             bail!(
@@ -477,7 +446,6 @@ pub(crate) fn approve_checks(
     let mut unchanged: Vec<String> = Vec::new();
     let mut changed_since_listed: Vec<String> = Vec::new();
     let mut refused: Vec<(String, String)> = Vec::new();
-    // Package copies are blobs on disk, written once the transaction is over.
     let mut copies: Vec<Check> = Vec::new();
     let commit = worktree::rev_parse_head(&tree)?;
     let all = checks::list_checks(&tx)?;
@@ -497,8 +465,6 @@ pub(crate) fn approve_checks(
             },
         };
         let fp = checks::fingerprint(&c, &tree)?;
-        // Any approval with exactly this fingerprint is enough; a match only
-        // through package-info auto-accept still gets an approval of its own.
         if checks::approvals(&tx, &c.check_id)?.iter().any(|a| a.fingerprint == fp.hex) {
             unchanged.push(c.check_id.clone());
             copies.push(c);
@@ -508,8 +474,6 @@ pub(crate) fn approve_checks(
             changed_since_listed.push(c.check_id.clone());
             continue;
         }
-        // Checked again at approval: the program may now resolve somewhere
-        // a worker can edit (this process's PATH, the tree read now).
         if c.exe_pin == "path" {
             if let Some(reason) = path_pin_refusal(paths, &repo_id, &root, &c, &fp)? {
                 refused.push((c.check_id.clone(), reason));
@@ -519,18 +483,12 @@ pub(crate) fn approve_checks(
         to_approve.push((c, fp));
     }
 
-    // With `run`: the run's protected test, inline test and check-word
-    // changes no earlier
-    // approval covers, read from its newest diff evidence. A list that cannot
-    // be read is "not known", never "none": nothing is approved for it.
     let mut protected_approved: Vec<Change> = Vec::new();
     let mut protected_unchanged: Vec<String> = Vec::new();
     let mut protected_diff_code: Option<String> = None;
     let mut warnings: Vec<String> = Vec::new();
     if let Some(r) = &run_row {
         if let Some(latest) = crate::protected::latest_diff(&tx, r)? {
-            // GATE-1: an edit review run's diff is its fix's, which `review
-            // confirm` records again.
             let again = if r.role == crate::model::role::REVIEWER
                 && crate::commands::review_fix::run_mode(&tx, &r.run_id)?
                     == crate::spec_edits::ReviewMode::Edit
@@ -559,7 +517,6 @@ pub(crate) fn approve_checks(
         }
     }
 
-    // Read right before the writes, inside the same transaction.
     let live_runs = live_run_ids(&tx)?;
     for (c, fp) in &to_approve {
         let now = ids::now_rfc3339();
@@ -619,6 +576,65 @@ pub(crate) fn approve_checks(
     })
 }
 
+struct Listed {
+    status: &'static str,
+    matched: Option<(checks::Approval, &'static str)>,
+    package_lines: Vec<checks::PackageLine>,
+    changed: Vec<String>,
+}
+
+fn listed(c: &Check, all: &[checks::Approval], now: &checks::Fingerprint, root: &Path, blobs_dir: &Path) -> Listed {
+    let pending = Listed { status: "pending", matched: None, package_lines: Vec::new(), changed: Vec::new() };
+    let Some(newest) = all.first() else { return pending };
+    if c.approved_at.is_none() {
+        return pending;
+    }
+    match checks::match_approval(c, all, now, root, blobs_dir, true) {
+        checks::ApprovalMatch::Exact(a) => {
+            Listed { status: "approved", matched: Some((a, "exact")), package_lines: Vec::new(), changed: Vec::new() }
+        }
+        checks::ApprovalMatch::PackageInfoOnly { approval, lines } => Listed {
+            status: "approved",
+            matched: Some((approval, "package_info_only")),
+            package_lines: lines,
+            changed: Vec::new(),
+        },
+        checks::ApprovalMatch::NoMatch { .. } => Listed {
+            status: "stale",
+            matched: None,
+            package_lines: Vec::new(),
+            changed: checks::changed_lines(c, newest, now),
+        },
+    }
+}
+
+pub(crate) struct Waiting {
+    pub pending: Vec<String>,
+    pub missing: Vec<String>,
+}
+
+fn approved_now(paths: &Paths, repo_id: &str, root: &Path, conn: &rusqlite::Connection, c: &Check) -> Result<bool> {
+    let now = checks::fingerprint(c, root)?;
+    let all = checks::approvals(conn, &c.check_id)?;
+    Ok(listed(c, &all, &now, root, &paths.blobs_dir(repo_id)).status == "approved")
+}
+
+pub(crate) fn waiting(paths: &Paths, repo_id: &str, root: &Path, conn: &rusqlite::Connection, ids: &[String]) -> Waiting {
+    let mut out = Waiting { pending: Vec::new(), missing: Vec::new() };
+    for id in ids {
+        match checks::get_check(conn, id) {
+            Ok(Some(c)) => {
+                if !approved_now(paths, repo_id, root, conn, &c).unwrap_or(false) {
+                    out.pending.push(id.clone());
+                }
+            }
+            Ok(None) => out.missing.push(id.clone()),
+            Err(_) => out.pending.push(id.clone()),
+        }
+    }
+    out
+}
+
 pub fn list(paths: &Paths, cwd: &Path, json: bool) -> Result<i32> {
     let (repo_id, root, conn) = crate::commands::task::open_repo(paths, cwd)?;
     let blobs_dir = paths.blobs_dir(&repo_id);
@@ -627,26 +643,7 @@ pub fn list(paths: &Paths, cwd: &Path, json: bool) -> Result<i32> {
     for c in checks::list_checks(&conn)? {
         let now = checks::fingerprint(&c, &root)?;
         let all = checks::approvals(&conn, &c.check_id)?;
-        let mut matched: Option<(checks::Approval, &str)> = None;
-        let mut package_lines: Vec<checks::PackageLine> = Vec::new();
-        let (status, changed) = match all.first() {
-            None => ("pending", Vec::new()),
-            Some(_) if c.approved_at.is_none() => ("pending", Vec::new()),
-            Some(newest) => match checks::match_approval(&c, &all, &now, &root, &blobs_dir, true) {
-                checks::ApprovalMatch::Exact(a) => {
-                    matched = Some((a, "exact"));
-                    ("approved", Vec::new())
-                }
-                checks::ApprovalMatch::PackageInfoOnly { approval, lines } => {
-                    matched = Some((approval, "package_info_only"));
-                    package_lines = lines;
-                    ("approved", Vec::new())
-                }
-                checks::ApprovalMatch::NoMatch { .. } => {
-                    ("stale", checks::changed_lines(&c, newest, &now))
-                }
-            },
-        };
+        let Listed { status, matched, package_lines, changed } = listed(&c, &all, &now, &root, &blobs_dir);
         let other_approvals = all.len().saturating_sub(1);
         let mut line = format!(
             "{}  {}  [{}] {}  cwd {}  inputs [{}]  approved {}",
@@ -713,16 +710,25 @@ pub fn list(paths: &Paths, cwd: &Path, json: bool) -> Result<i32> {
         "\nprotected patterns: {}",
         if patterns.is_empty() { "(none)".to_string() } else { patterns.join(", ") }
     ));
-    output::emit(
-        json,
-        &serde_json::json!({"checks": rows, "protected_patterns": patterns}),
-        &text,
-    );
+    let waiting: Vec<String> = rows
+        .iter()
+        .filter(|r| r["status"] == "pending" || r["status"] == "stale")
+        .filter_map(|r| r["check_id"].as_str().map(str::to_string))
+        .collect();
+    let (headline, next) = if waiting.is_empty() {
+        (format!("{} checks are listed and none waits for approval; nobody needs to act.", rows.len()), Vec::new())
+    } else {
+        (
+            format!("Check {} waits for approval; the commander approves it after reading it.", waiting.join(", ")),
+            vec![format!("thoth checks approve {} --json", crate::commands::hints::REASON)],
+        )
+    };
+    let mut doc = serde_json::json!({"checks": rows, "protected_patterns": patterns});
+    crate::commands::hints::attach(&mut doc, &headline, next);
+    output::emit(json, &doc, &text);
     Ok(0)
 }
 
-/// `checks protect PATTERN`: adds one extra protected pattern (P7-2). The list
-/// lives in `state.db`'s `meta` table, where a worker cannot edit it.
 pub fn protect(paths: &Paths, cwd: &Path, pattern: &str, json: bool) -> Result<i32> {
     refuse_inside_a_run("protect")?;
     let stored = match crate::protected::parse_pattern(pattern) {
@@ -747,7 +753,6 @@ pub fn protect(paths: &Paths, cwd: &Path, pattern: &str, json: bool) -> Result<i
     Ok(0)
 }
 
-/// `checks unprotect PATTERN`: drops a pattern `protect` added.
 pub fn unprotect(paths: &Paths, cwd: &Path, pattern: &str, json: bool) -> Result<i32> {
     refuse_inside_a_run("unprotect")?;
     let stored = crate::protected::normalize(pattern.trim());
@@ -803,11 +808,16 @@ pub fn remove(paths: &Paths, cwd: &Path, id: &str, json: bool) -> Result<i32> {
     } else {
         format!("removed {id}")
     };
-    output::emit(
-        json,
-        &serde_json::json!({"ok": true, "check_id": id, "was_approved": was_approved}),
-        &human,
+    let mut doc = serde_json::json!({"ok": true, "check_id": id, "was_approved": was_approved});
+    crate::commands::hints::attach(
+        &mut doc,
+        &format!(
+            "Check {id} is removed{}; nothing is to be done.",
+            if was_approved { " and the next verify lists it as missing since the last verify" } else { "" }
+        ),
+        Vec::new(),
     );
+    output::emit(json, &doc, &human);
     Ok(0)
 }
 

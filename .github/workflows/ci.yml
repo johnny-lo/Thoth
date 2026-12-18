@@ -290,6 +290,8 @@ jobs:
       #   mcp  (launches through the MCP tool `thoth_dispatch`)
       #   pipeline_new  (`thoth pipeline new` starts the pipeline's background pipeline-run, which on Linux runs in a systemd user unit; no pattern matches it)
       #   demo  (`thoth demo` starts its runners through its own child thoth commands, which on Linux run in systemd user units; no pattern sees them)
+      #   pipeline_notice  (`thoth pipeline start` starts the pipeline's background pipeline-run, which on Linux runs in a systemd user unit; no pattern matches it)
+      #   watch  (`thoth pipeline start` and `thoth pipeline new` start the pipeline's background pipeline-run, which on Linux runs in a systemd user unit; no pattern matches them)
       - name: test-without-user-manager
         if: steps.probe.outputs.ok == 'false'
         env:
@@ -334,8 +336,12 @@ jobs:
             spec_lint_claude_write_order
             spec_lint_document_checks
             spec_lint_noise
+            spec_lint_paste_output
             spec_lint_plugin_checks
+            spec_lint_protected_allowance
+            spec_lint_review_load
             spec_lint_targets
+            spec_lint_test_paths
             spec_secrets
             stack_limit
             state_dir

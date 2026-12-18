@@ -13,9 +13,6 @@ pub struct Profile {
     pub status: String,
 }
 
-// `dispatch` reads `ts` and `kind`; `seq`, `profile_id` and `detail` are only read
-// by `quota_events_are_sequenced_and_filtered_by_profile`. Kept whole because this
-// is the row shape, and Phase 2's scheduler wants all of it.
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuotaEvent {
@@ -80,7 +77,6 @@ pub fn set_profile_config_dir(conn: &Connection, id: &str, config_dir: &str) -> 
     Ok(())
 }
 
-/// `profile login --label` on a profile that is already registered.
 pub fn set_profile_account_label(conn: &Connection, id: &str, label: &str) -> Result<()> {
     conn.execute(
         "UPDATE profiles SET account_label = ?2 WHERE profile_id = ?1",
@@ -89,8 +85,6 @@ pub fn set_profile_account_label(conn: &Connection, id: &str, label: &str) -> Re
     Ok(())
 }
 
-/// `profile check` calls this to flip a profile back to `active` once its
-/// quota window has reset (`commands/profile.rs`).
 pub fn set_profile_status(conn: &Connection, id: &str, status: &str) -> Result<()> {
     conn.execute(
         "UPDATE profiles SET status = ?2 WHERE profile_id = ?1",
@@ -99,8 +93,6 @@ pub fn set_profile_status(conn: &Connection, id: &str, status: &str) -> Result<(
     Ok(())
 }
 
-/// Whether the operator marked this profile as also used by hand
-/// (`thoth profile set-shared`). A profile that does not exist is not shared.
 pub fn profile_shared(conn: &Connection, id: &str) -> Result<bool> {
     let v: Option<i64> = conn
         .query_row(
@@ -120,9 +112,6 @@ pub fn set_profile_shared(conn: &Connection, id: &str, shared: bool) -> Result<(
     Ok(())
 }
 
-/// TIER-1: the subscription tier last seen for a profile (already normalised
-/// by `plan_label::normalize`) and when. A profile that does not exist is left
-/// alone.
 pub fn set_profile_plan(conn: &Connection, id: &str, plan: &str, seen_at: &str) -> Result<()> {
     conn.execute(
         "UPDATE profiles SET plan = ?2, plan_seen_at = ?3 WHERE profile_id = ?1",
@@ -131,16 +120,12 @@ pub fn set_profile_plan(conn: &Connection, id: &str, plan: &str, seen_at: &str) 
     Ok(())
 }
 
-/// A stored tier and when it was seen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredPlan {
     pub plan: String,
     pub seen_at: Option<String>,
 }
 
-/// Every profile with a stored tier, keyed by profile id. A global.db that is
-/// still at schema 2 (opened read-only, so never migrated) has no `plan`
-/// column and reads as no tiers at all.
 pub fn profile_plans(conn: &Connection) -> Result<BTreeMap<String, StoredPlan>> {
     let mut out = BTreeMap::new();
     if !crate::db::migrations::column_exists(conn, "profiles", "plan")? {
@@ -161,9 +146,6 @@ pub fn profile_plans(conn: &Connection) -> Result<BTreeMap<String, StoredPlan>> 
     Ok(out)
 }
 
-/// MODELS-1: the model list a login check read for a profile, as the JSON
-/// text of `[{"model","display_name"}]`, and when. A profile that does not
-/// exist is left alone.
 pub fn set_profile_models(conn: &Connection, id: &str, models_json: &str, seen_at: &str) -> Result<()> {
     conn.execute(
         "UPDATE profiles SET models = ?2, models_seen_at = ?3 WHERE profile_id = ?1",
@@ -201,17 +183,12 @@ pub fn set_profile_models_if_unchanged(
     Ok(changed > 0)
 }
 
-/// A stored model list and when it was read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredModels {
     pub models: Vec<crate::adapter::ModelEntry>,
     pub seen_at: Option<String>,
 }
 
-/// Every profile with a stored model list, keyed by profile id. A global.db
-/// still at schema 3 (opened read-only, so never migrated) has no `models`
-/// column and reads as no lists at all; a row whose JSON does not parse reads
-/// as no list.
 pub fn profile_models(conn: &Connection) -> Result<BTreeMap<String, StoredModels>> {
     let mut out = BTreeMap::new();
     if !crate::db::migrations::column_exists(conn, "profiles", "models")? {
@@ -233,9 +210,6 @@ pub fn profile_models(conn: &Connection) -> Result<BTreeMap<String, StoredModels
     Ok(out)
 }
 
-/// PANEL-3: the login name (the part of the login email before `@`, already
-/// cleaned by `login_name::from_email`) a login check last reported for a
-/// profile, and when. A profile that does not exist is left alone.
 pub fn set_profile_login_name(conn: &Connection, id: &str, name: &str, seen_at: &str) -> Result<()> {
     conn.execute(
         "UPDATE profiles SET login_name = ?2, login_name_seen_at = ?3 WHERE profile_id = ?1",
@@ -244,16 +218,12 @@ pub fn set_profile_login_name(conn: &Connection, id: &str, name: &str, seen_at: 
     Ok(())
 }
 
-/// A stored login name and when it was seen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredLoginName {
     pub name: String,
     pub seen_at: Option<String>,
 }
 
-/// Every profile with a stored login name, keyed by profile id. A global.db
-/// still at schema 4 (opened read-only, so never migrated) has no
-/// `login_name` column and reads as no names at all.
 pub fn profile_login_names(conn: &Connection) -> Result<BTreeMap<String, StoredLoginName>> {
     let mut out = BTreeMap::new();
     if !crate::db::migrations::column_exists(conn, "profiles", "login_name")? {
@@ -297,8 +267,6 @@ pub fn insert_quota_event(
     Ok(conn.last_insert_rowid())
 }
 
-/// Quota events for one profile, oldest first. `dispatch` reads this to date the
-/// `rate_limited` warning it prints (Open question 21).
 pub fn list_quota_events(conn: &Connection, profile_id: &str) -> Result<Vec<QuotaEvent>> {
     let mut stmt = conn.prepare(
         "SELECT seq, ts, profile_id, kind, detail FROM quota_events
@@ -353,7 +321,6 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].profile_id, "claude-a", "listing is ordered by id");
 
-        // a duplicate id must be refused by the primary key, not silently merged
         assert!(insert_profile(&conn, &demo("claude-a")).is_err());
 
         set_profile_status(&conn, "claude-a", "rate_limited").unwrap();

@@ -1,13 +1,3 @@
-//! Data-layer reads and writes of the `pipelines` table (SQL-4), behind
-//! `commands::pipeline`.
-//!
-//! Every function takes the caller's connection (a `Transaction` derefs to
-//! it) and never opens a connection or starts, ends or commits a transaction;
-//! a database error is returned, never swallowed. The caller keeps the
-//! decisions: which handle, which transaction, and what an error means.
-//! The table is not a migration: `ensure_table` creates it lazily, and
-//! `table_exists` tells a reader whether it was ever created.
-
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
@@ -34,8 +24,6 @@ CREATE INDEX IF NOT EXISTS idx_pipelines_task ON pipelines(task_id);";
 const COLS: &str = "pipeline_id, task_id, status, step, settings, pipeline_pid, heartbeat_at, \
                     started_at, ended_at, stop_requested, stop, dir, implementer_index, reviewer_index";
 
-/// One `pipelines` row; `settings` and `stop` are parsed JSON (`settings`
-/// reads as `Null` when it does not parse, `stop` as `None`).
 #[derive(Debug, Clone)]
 pub struct Row {
     pub id: String,
@@ -75,17 +63,11 @@ fn row_of(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
     })
 }
 
-/// Creates the table and its index when missing. Lazy: only a pipeline start
-/// calls it, so a repository that never ran one has no `pipelines` table.
-/// A table created before CANCEL-1 gains `pipeline_start` here too
-/// (`starts`; the column is read and written only there).
 pub fn ensure_table(conn: &Connection) -> Result<()> {
     conn.execute_batch(TABLE)?;
     super::starts::ensure_pipeline_column(conn)
 }
 
-/// Whether this state.db has the table; an error is returned, not read as
-/// false.
 pub fn table_exists(conn: &Connection) -> Result<bool> {
     let n = conn.query_row(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='pipelines'",
@@ -95,15 +77,12 @@ pub fn table_exists(conn: &Connection) -> Result<bool> {
     Ok(n > 0)
 }
 
-/// The pipeline `id`, or `None` when there is none.
 pub fn get(conn: &Connection, id: &str) -> Result<Option<Row>> {
     Ok(conn
         .query_row(&format!("SELECT {COLS} FROM pipelines WHERE pipeline_id = ?1"), [id], row_of)
         .optional()?)
 }
 
-/// The task's newest pipeline (ids are ULIDs, so they sort by start time).
-/// The table must exist.
 pub fn latest_for_task(conn: &Connection, task_id: &str) -> Result<Option<Row>> {
     Ok(conn
         .query_row(
@@ -114,7 +93,6 @@ pub fn latest_for_task(conn: &Connection, task_id: &str) -> Result<Option<Row>> 
         .optional()?)
 }
 
-/// The task's running pipelines, oldest first. The table must exist.
 pub fn running_for_task(conn: &Connection, task_id: &str) -> Result<Vec<Row>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {COLS} FROM pipelines WHERE task_id = ?1 AND status = 'running' ORDER BY pipeline_id"
@@ -123,8 +101,14 @@ pub fn running_for_task(conn: &Connection, task_id: &str) -> Result<Vec<Row>> {
     Ok(rows)
 }
 
-/// Settles a running pipeline as `stopped` with `stop` (JSON text) at `now`;
-/// returns how many rows changed (0 when it had already settled).
+pub fn all_running(conn: &Connection) -> Result<Vec<Row>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {COLS} FROM pipelines WHERE status = 'running' ORDER BY pipeline_id"
+    ))?;
+    let rows = stmt.query_map([], row_of)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 pub fn settle_running(conn: &Connection, now: &str, stop: &str, id: &str) -> Result<usize> {
     let n = conn.execute(
         "UPDATE pipelines SET status = 'stopped', ended_at = ?1, stop = ?2 \
@@ -134,8 +118,6 @@ pub fn settle_running(conn: &Connection, now: &str, stop: &str, id: &str) -> Res
     Ok(n)
 }
 
-/// Inserts a new pipeline as `running` at step `starting`; `heartbeat_at` and
-/// `started_at` are both `now`.
 pub fn insert_running(
     conn: &Connection,
     id: &str,
@@ -152,7 +134,6 @@ pub fn insert_running(
     Ok(())
 }
 
-/// Asks a running pipeline to stop.
 pub fn request_stop(conn: &Connection, id: &str) -> Result<()> {
     conn.execute(
         "UPDATE pipelines SET stop_requested = 1 WHERE pipeline_id = ?1 AND status = 'running'",
@@ -161,7 +142,6 @@ pub fn request_stop(conn: &Connection, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Writes the heartbeat of a running pipeline.
 pub fn beat(conn: &Connection, now: &str, id: &str) -> Result<()> {
     conn.execute(
         "UPDATE pipelines SET heartbeat_at = ?1 WHERE pipeline_id = ?2 AND status = 'running'",
@@ -170,7 +150,6 @@ pub fn beat(conn: &Connection, now: &str, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether a stop was requested; a missing pipeline is an error.
 pub fn stop_requested(conn: &Connection, id: &str) -> Result<bool> {
     let n = conn.query_row(
         "SELECT stop_requested FROM pipelines WHERE pipeline_id = ?1",
@@ -180,7 +159,6 @@ pub fn stop_requested(conn: &Connection, id: &str) -> Result<bool> {
     Ok(n != 0)
 }
 
-/// Records the step a running pipeline is on.
 pub fn set_step(conn: &Connection, step: &str, id: &str) -> Result<()> {
     conn.execute(
         "UPDATE pipelines SET step = ?1 WHERE pipeline_id = ?2 AND status = 'running'",
@@ -189,7 +167,6 @@ pub fn set_step(conn: &Connection, step: &str, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Records the position in the implementer list.
 pub fn set_implementer_index(conn: &Connection, pos: i64, id: &str) -> Result<()> {
     conn.execute(
         "UPDATE pipelines SET implementer_index = ?1 WHERE pipeline_id = ?2",
@@ -198,7 +175,6 @@ pub fn set_implementer_index(conn: &Connection, pos: i64, id: &str) -> Result<()
     Ok(())
 }
 
-/// Records the position in the reviewer list.
 pub fn set_reviewer_index(conn: &Connection, pos: i64, id: &str) -> Result<()> {
     conn.execute(
         "UPDATE pipelines SET reviewer_index = ?1 WHERE pipeline_id = ?2",

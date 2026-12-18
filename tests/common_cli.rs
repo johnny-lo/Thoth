@@ -1,14 +1,7 @@
-//! TESTS-1 (AC1): the fixture's reading helpers (`task_status`, `events_of`,
-//! `evidence_rows`, `explain_task`, `explain_run`, `explain_recent`,
-//! `wait_for_task_status`) and the two new ones (`run_of`, `events_json`) go
-//! through the CLI's `--json` documents. This file opens no SQLite: it checks
-//! the helpers against the same CLI output the operator sees.
-
 mod common;
 
 use serde_json::Value;
 
-/// The panic message of `f`, which must panic.
 fn panic_message(f: impl FnOnce()) -> String {
     let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
         .expect_err("the closure must panic");
@@ -27,8 +20,6 @@ fn cli_json(f: &common::Fixture, args: &[&str]) -> Value {
     json_of(f.cmd().args(args).assert().success().get_output().stdout.clone())
 }
 
-/// Before `init` nothing can be read: every explain helper still returns a
-/// string that says what failed, and none of them panics.
 #[test]
 fn the_explain_helpers_do_not_panic_before_init() {
     let f = common::fixture();
@@ -43,11 +34,6 @@ fn the_explain_helpers_do_not_panic_before_init() {
     assert!(run.contains("exited 1"), "{run}");
 }
 
-/// TESTS-1 (review round 1, error_path): the views the explain helpers read a
-/// CLI document through refuse a document that lacks a key or has it with the
-/// wrong type, naming the command, the key and the response. A missing
-/// `events` or `runs` is an error, never an empty list; a run row without a
-/// string `run_dir` is an error, never the current directory.
 #[test]
 fn the_document_views_refuse_a_missing_or_mistyped_key() {
     use serde_json::json;
@@ -142,10 +128,6 @@ fn the_document_views_refuse_a_missing_or_mistyped_key() {
     }
 }
 
-/// TESTS-1 (review round 1, error_path): the reading helpers' failure path.
-/// A task the CLI does not know makes each helper panic with the command,
-/// its exit code, its stderr and the newest events; before `init` the same,
-/// so a wrong task id or a missing repo is never read as "no data".
 #[test]
 fn the_reading_helpers_panic_with_the_command_its_stderr_and_the_latest_events() {
     let f = common::fixture();
@@ -187,14 +169,10 @@ fn the_reading_helpers_panic_with_the_command_its_stderr_and_the_latest_events()
         assert!(message.contains("--- latest events ---"), "{what}: {message}");
         assert!(message.contains(" task_created  "), "the newest events are shown: {what}: {message}");
     }
-    // the known task still reads
     assert_eq!(f.task_status(&task), "queued");
     assert_eq!(f.events_of(&task), vec!["task_created".to_string()]);
 }
 
-/// A freshly initialised repo has no event and no run: `explain_recent`
-/// prints the marker and says so; an unknown run or task is reported, not
-/// panicked on.
 #[test]
 fn an_empty_repo_explains_as_empty() {
     let f = common::fixture();
@@ -209,8 +187,6 @@ fn an_empty_repo_explains_as_empty() {
     assert!(task.starts_with("task 01NOSUCHTASK00000000000000: "), "{task}");
 }
 
-/// A task that has not run yet: one `task_created` event, no evidence, and
-/// the task's events are its own, not another task's.
 #[test]
 fn a_new_task_has_its_own_events_and_no_evidence() {
     let f = common::fixture();
@@ -239,8 +215,6 @@ fn a_new_task_has_its_own_events_and_no_evidence() {
     assert!(recent.ends_with("newest run: (no event names a run)\n"), "{recent}");
 }
 
-/// The whole flow the helpers serve: a `hooks` run, then a `review_pass`
-/// review, and after each step what the helpers return matches the CLI.
 #[test]
 fn the_helpers_follow_the_cli_through_a_run_and_a_review() {
     let f = common::fixture();
@@ -252,14 +226,11 @@ fn the_helpers_follow_the_cli_through_a_run_and_a_review() {
     let d = f.dispatch(&task, "claude-b", "hooks", &[]);
     let implementer = d["run_id"].as_str().unwrap().to_string();
 
-    // wait_for_task_status waits for the wanted set, sleeping between polls
     let started = std::time::Instant::now();
     assert_eq!(f.wait_for_task_status(&task, &["in_review", "unverified"], 180), "in_review");
     assert_eq!(f.task_status(&task), "in_review");
     assert_eq!(cli_json(&f, &["status", &task, "--json"])["status"], "in_review");
 
-    // in_review is not returned when it is not wanted: the wait keeps going
-    // until its deadline, then panics with the task's explanation
     let waited = std::time::Instant::now();
     let message = panic_message(|| {
         f.wait_for_task_status(&task, &["pass"], 1);
@@ -272,7 +243,6 @@ fn the_helpers_follow_the_cli_through_a_run_and_a_review() {
     assert!(message.contains("review_invalid: (none)\nresult_invalid: (none)\nreviewer run: (none)\n"), "{message}");
     assert!(started.elapsed() < std::time::Duration::from_secs(180));
 
-    // events: the task's own, in seq order, repeats kept, the other task's absent
     let events = f.events_json(&task);
     assert!(events.len() > 3, "{events:?}");
     for e in &events {
@@ -288,8 +258,6 @@ fn the_helpers_follow_the_cli_through_a_run_and_a_review() {
     assert_eq!(f.events_of(&other), vec!["task_created".to_string()]);
     assert!(f.events_json(&other).iter().all(|e| e["task_id"] == other.as_str()));
 
-    // evidence: exactly the nine keys, the CLI's values (nulls included),
-    // integer bytes, parsed detail, code order
     let rows = f.evidence_rows(&task);
     let listed = cli_json(&f, &["evidence", "list", &task, "--json"]);
     let listed = listed["evidence"].as_array().unwrap();
@@ -316,8 +284,6 @@ fn the_helpers_follow_the_cli_through_a_run_and_a_review() {
     assert_eq!(rows[0]["bytes"], 12);
     assert_eq!(f.evidence_rows(&other), Vec::<Value>::new());
 
-    // run_of: the named run of the named task; an unknown run panics with
-    // the status document
     let row = f.run_of(&task, &implementer);
     assert_eq!(row["run_id"], implementer.as_str());
     assert_eq!(row["task_id"], task.as_str());
@@ -330,8 +296,6 @@ fn the_helpers_follow_the_cli_through_a_run_and_a_review() {
     assert!(message.contains(&format!("task {task} has no run 01NOSUCHRUN000000000000000")), "{message}");
     assert!(message.contains(&implementer), "the whole status document is shown: {message}");
 
-    // explain_run: the row's status and the log tails; a log longer than 20
-    // lines keeps only its tail, a missing one is (absent)
     let run_dir = std::path::PathBuf::from(row["run_dir"].as_str().unwrap());
     let long: String = (1..=30).map(|i| format!("stderr line {i}\n")).collect();
     std::fs::write(run_dir.join("stderr.log"), long).unwrap();
@@ -343,14 +307,11 @@ fn the_helpers_follow_the_cli_through_a_run_and_a_review() {
     assert!(text.ends_with("stderr line 30\n"), "{text}");
     assert!(!text.contains("stderr line 10\n"), "{text}");
     assert_eq!(text.matches("stderr line ").count(), 20, "{text}");
-    // the newest run of the repo is this one
     let recent = f.explain_recent();
     assert!(recent.starts_with("--- latest events ---\n"), "{recent}");
     assert!(recent.contains(&format!("run {implementer}: status=completed")), "{recent}");
     assert!(recent.contains("stderr line 30\n"), "{recent}");
 
-    // a review: the reviewer launched after the implementer is the newest
-    // run, whatever later events the implementer's run gets
     let r = f.review_start(&task, "claude-a", "review_pass", &["--model", "haiku"]);
     let reviewer = r["run_id"].as_str().unwrap().to_string();
     f.cmd()
@@ -359,7 +320,6 @@ fn the_helpers_follow_the_cli_through_a_run_and_a_review() {
         .success();
     assert_eq!(f.wait_for_task_status(&task, &["pass", "reject", "unverified"], 30), "pass");
 
-    // a terminal task is hidden from the task list but still read by TASK
     let open = cli_json(&f, &["status", "--json"]);
     let open: Vec<String> = open["tasks"]
         .as_array()
@@ -379,7 +339,6 @@ fn the_helpers_follow_the_cli_through_a_run_and_a_review() {
     let recent = f.explain_recent();
     assert!(recent.contains(&format!("run {reviewer}: status=completed")), "{recent}");
     assert!(!recent.contains(&format!("run {implementer}:")), "{recent}");
-    // the ten newest events, newest first, with ts, type, run_id and detail
     let all = cli_json(&f, &["events", "--json"]);
     let all = all["events"].as_array().unwrap();
     assert!(all.len() > 10);

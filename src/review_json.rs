@@ -1,15 +1,6 @@
-//! `.agent/review.json` — the reviewer's only reporting channel, and the
-//! reviewer's half of v6 §10.3's Single Writer rule.
-//!
-//! The document shape is v6 §10.5's `findings` comment block plus the `verdict`
-//! brief §4 requires. Validation is deliberately as strict as the worker's: a
-//! report the control plane cannot check is not a verdict, and lands the task
-//! `unverified` rather than silently becoming a PASS.
-
 use crate::spec::TaskSpec;
 use serde::{Deserialize, Serialize};
 
-/// v6 §4: the only three answers a reviewer may give.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
     Pass,
@@ -35,7 +26,6 @@ impl Verdict {
         }
     }
 
-    /// v6 §6.1: which task status this verdict settles on.
     pub fn task_status(&self) -> crate::model::TaskStatus {
         match self {
             Verdict::Pass => crate::model::TaskStatus::Pass,
@@ -45,20 +35,12 @@ impl Verdict {
     }
 }
 
-/// The two per-criterion answers v6 §10.5's comment block spells out.
 pub const CRITERION_VERDICTS: [&str; 2] = ["met", "unmet"];
 
-/// How big the smallest fix for a finding is. `thoth retro` counts it, and an
-/// edit review's fix may be bound only to an S or M finding
-/// (`review_fix_edits::check_size`).
 pub const FIX_SIZES: [&str; 3] = ["S", "M", "L"];
 
-/// What the codex / agy schema offers for "no `fix_size` or `category`";
-/// `parse_review` reads it as absent.
 const NO_LABEL: &str = "none";
 
-/// REV-1: whether a finding of a category blocks the merge (the behaviour
-/// would be wrong) or is a note for later (advisory).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FindingClass {
     Blocking,
@@ -66,7 +48,6 @@ pub enum FindingClass {
 }
 
 impl FindingClass {
-    /// The word the review prompts put next to each category.
     pub fn as_str(&self) -> &'static str {
         match self {
             FindingClass::Blocking => "blocking",
@@ -75,7 +56,6 @@ impl FindingClass {
     }
 }
 
-/// One entry of `CATEGORIES`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Category {
     pub name: &'static str,
@@ -91,10 +71,6 @@ const fn advisory(name: &'static str, about: &'static str) -> Category {
     Category { name, class: FindingClass::Advisory, about }
 }
 
-/// The fixed list a reviewer labels each finding with, so `thoth retro` can
-/// group repeated findings without a model. The reviewer prompts, the codex /
-/// agy schema and `retro` all take the names and wording from here, and REV-1
-/// keeps each category's class (blocking or advisory) here and nowhere else.
 pub const CATEGORIES: [Category; 14] = [
     blocking("spec_mismatch", "the change does not do what a criterion says, or does what a constraint or non-goal rules out"),
     blocking("spec_error", "the spec itself is wrong, contradictory, or cannot be met as written; the spec needs changing, not the implementation redoing"),
@@ -105,8 +81,6 @@ pub const CATEGORIES: [Category; 14] = [
     blocking("concurrency", "a race, check-then-act, lock or transaction problem"),
     blocking("platform", "behaviour differs between Windows and Linux (paths, shells, encodings, processes)"),
     advisory("docs", "docs, help text or comments do not match the behaviour"),
-    // REV-3: a check the spec's checks field lists that did not run is
-    // check_not_run, not evidence.
     advisory("evidence", "a command was not run or not cited, or a claim has no evidence; not a check the spec's checks field lists, which is check_not_run"),
     blocking("check_not_run", "a check the spec's checks field lists did not run on the run under review: no verify row for it, or none that completed"),
     blocking("files", "a file outside the allowed set changed, a dependency was added, or a protected file was touched"),
@@ -114,17 +88,8 @@ pub const CATEGORIES: [Category; 14] = [
     advisory("other", "none of the above"),
 ];
 
-/// REV-1 (AC2): the verdict rule every code review prompt carries in place
-/// of the old "PASS only if every criterion is met" rule. Thoth does not
-/// enforce it beyond the PASS-with-unmet check in `parse_review`; the verdict
-/// stays the reviewer's, and the `verdict` event records
-/// `has_blocking_findings` next to it.
 pub const VERDICT_RULE: &str = "REJECT only when at least one finding is blocking: an unmet criterion or an extra finding whose category is blocking, or that has no category. PASS when every criterion is met and no extra finding is blocking; advisory extra findings may go with a PASS. When the only gap in a criterion falls in an advisory category, judge the criterion met and record that gap as an extra finding with that category. UNVERIFIED when the evidence available cannot settle it.";
 
-/// REV-1 (AC3): whether a finding with this category blocks the merge. No
-/// category counts as blocking, so a missed label never lets a finding
-/// through; so does a name outside `CATEGORIES` (which `parse_review`
-/// refuses anyway).
 pub fn category_blocks(category: Option<&str>) -> bool {
     let Some(name) = category.map(str::trim).filter(|c| !c.is_empty() && !c.eq_ignore_ascii_case(NO_LABEL)) else {
         return true;
@@ -135,7 +100,6 @@ pub fn category_blocks(category: Option<&str>) -> bool {
         .is_none_or(|c| c.class == FindingClass::Blocking)
 }
 
-/// REV-1 (AC3): whether a review's findings hold at least one blocking finding: an unmet criterion or an extra finding whose category blocks (`category_blocks`; no category blocks). An unmet criterion with an advisory category and a met criterion never count.
 pub fn has_blocking_findings(findings: &Findings) -> bool {
     findings
         .criteria
@@ -147,11 +111,6 @@ pub fn has_blocking_findings(findings: &Findings) -> bool {
             .any(|e| category_blocks(e.category.as_deref()))
 }
 
-/// REV-2 (AC5): a review's findings split by class, as references: each
-/// unmet criterion by its id, each extra finding as `extra_findings[N]`
-/// (from 0, as an edit binds it), criteria first, each in document order.
-/// `None` for a research source check (`sources` not empty), whose findings
-/// are not split.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FindingSplit {
     pub blocking: Vec<String>,
@@ -183,26 +142,12 @@ pub fn split_findings(findings: &Findings) -> Option<FindingSplit> {
     Some(split)
 }
 
-/// The reviewer rule every review prompt's `## Rules` carries right before
-/// `SUITE_EVIDENCE_RULE`.
 pub const INTERFACE_TEST_RULE: &str ="New or changed tests must check behaviour through the interface: a CLI command, its --json output, an HTTP endpoint, or a public function. A test that reads the database or other internal state directly, only compares a fixed string, only checks the exit code, or repeats the implementation's logic is a finding: report it with category test_interface.";
 
-/// TESTS-1 (AC6): the rule every review prompt ends its `## Rules` with, the
-/// number after `INTERFACE_TEST_RULE`. The worker prompt's `SUITE_NOTE` tells
-/// the implementer to run only the tests the spec names; this tells the
-/// reviewer where the whole-suite evidence is instead (the `verify: ` rows the
-/// control plane collected) and what does not count as it.
 pub const SUITE_EVIDENCE_RULE: &str = "The implementer is told to run only the tests the spec names; the whole suite is run by the control plane's verify, which appears in the evidence index as rows labelled verify: with collected_by control_plane. Do not judge a criterion unmet or UNVERIFIED because the implementer did not run the whole suite itself, and do not count an implementer's cut-off or empty whole-suite output as missing evidence when a verify row covers the same check. Use only a candidate verify row for the same run and check, with successful completion and usable output; a verify@base: row, a failed, refused, timed-out or incomplete verify does not prove that check passed. When no usable verify row exists for a check, report what is missing in an extra finding with category evidence; do not treat an existing row as success or waive an explicit evidence requirement.";
 
-/// REV-3 (AC2): the rule every code review prompt's `## Rules` carries right
-/// after `SUITE_EVIDENCE_RULE`. Thoth refuses a report that breaks it
-/// (`required_checks::refusal`); the list it names is appended to the prompt
-/// by `required_checks_prompt_section`.
 pub const REQUIRED_CHECKS_RULE: &str = "A check listed in the spec's checks field is a required check. It ran only when a verify of the run under review (not a verify@base: row) recorded it with an exit code and no execution error; a required check that ran and exited non-zero ran, and is judged as before. When a required check did not run - no verify row for it (no_verify_row), or only rows that were refused, failed to run, timed out, ended without an exit code or left incomplete output (did_not_complete) - write one extra finding with category check_not_run for each such check, with the check id and the reason in its note, and give the verdict REJECT. For a required check this replaces the evidence finding the previous rule asks for. The section ## Required checks not run at the end of this prompt lists what Thoth found when it started this review; thoth refuses a report that has required checks not run without a REJECT and a check_not_run finding, or a check_not_run finding without a REJECT. Any other missing evidence, including a command an acceptance criterion or constraint names, stays category evidence.";
 
-/// REV-3 (AC2): the section appended to a code review prompt listing the
-/// required checks that did not run when the review started, one
-/// `CHECK_ID (REASON)` line each, or saying there are none.
 pub fn required_checks_prompt_section(lines: &[String]) -> String {
     let mut s = String::from("\n## Required checks not run\n");
     if lines.is_empty() {
@@ -216,31 +161,18 @@ pub fn required_checks_prompt_section(lines: &[String]) -> String {
     s
 }
 
-/// RVI-1: the name of the delivered result in a file-reading reviewer's input
-/// folder, next to `packet.md`.
 pub const RESULT_FILE: &str = "result.json";
 
-/// RVI-1 (AC4): the check whose scope the reviewer is told when the task's
-/// checks list it.
 pub const LINUX_CONTAINER_CHECK: &str = "linux-container";
 
-/// RVI-1 (AC3): what a silent check's evidence proves, for the file-reading
-/// reviewers' `## Delivered result and check evidence` section.
 pub const SILENT_CHECK_RULE: &str = "A check that completed with a recorded exit code 0 and no execution error passed, even when both its output streams are empty: an empty evidence file, or an index entry that says (no stored output), is not by itself missing evidence, and counts as usable output for that check. This holds for a silent clippy or public-tree check as for any other. It does not widen what proves a pass: only a candidate verify row of the same run and the same check counts, and a verify@base: row, a check that only started, a failed, refused, timed-out or incomplete check, an unknown exit status (exit -), or output that is missing because it was not captured does not prove a pass. A check whose execution error was recorded did not complete cleanly, even when its exit code is 0 or it printed output: packet.md shows that error on an execution error: line under the check's index entry, and its evidence file begins with it. When a criterion asks for particular output, that output has to be there.";
 
-/// RVI-1 (AC4): the scope of `linux-container` in this repository, from its
-/// own description of the check (clippy plus `tests/install_scripts.rs`).
 pub const LINUX_CONTAINER_RULE: &str = "This task's checks list linux-container. In this repository that check runs Linux clippy and the installation-script tests (tests/install_scripts.rs), not the whole Linux cargo test suite. A successful linux-container row supports that scope only: do not judge a criterion unmet merely because its log has no whole-suite test count, and do not infer from the check's name that the whole Linux suite passed. A criterion that needs the whole Linux suite is not supported by that row alone.";
 
-/// RVI-1: the `## Your input` line naming the delivered result, for a
-/// reviewer whose input folder is `input`.
 pub fn result_file_line(input: &str) -> String {
     format!("{input}/{RESULT_FILE} is the whole result the implementer delivered for the run under review, as thoth recorded it when that run's result was ingested, with secrets masked: its brief, summary, claims and every other field, wherever the worker put them. It is neither the worktree's own .agent/result.json nor another run's delivery. When it is missing, no delivery was recorded for that run.\n")
 }
 
-/// RVI-1 (AC2-AC4): the `## Delivered result and check evidence` section of
-/// the codex and antigravity reviewer prompts. The linux-container scope is
-/// there only when `checks` lists that check.
 pub fn delivery_and_checks_section(input: &str, checks: &[String]) -> String {
     let mut s = String::from("\n## Delivered result and check evidence\n");
     s.push_str(&format!("- Read {input}/{RESULT_FILE} when a criterion asks for something the delivery itself has to contain, such as a mapping from acceptance criteria to tests. Look for it anywhere in the file, not only in the claims, and read the content itself: a field's name or length is not its content. A criterion that needs delivered content the file does not contain is unmet.\n"));
@@ -252,16 +184,10 @@ pub fn delivery_and_checks_section(input: &str, checks: &[String]) -> String {
     s
 }
 
-/// The category names alone, in `CATEGORIES` order.
 pub fn category_names() -> Vec<&'static str> {
     CATEGORIES.iter().map(|c| c.name).collect()
 }
 
-/// The `## Output` lines every code review prompt uses to explain `fix_size`
-/// and `category`; the caller adds how a met criterion carries them. REV-1:
-/// each category line names its class, and the lines after the list say
-/// what a missing category counts as and how test_missing and
-/// test_incomplete differ.
 pub fn finding_labels_prompt() -> String {
     let mut s = labels_prompt(true);
     s.push_str("A blocking finding means the behaviour would be wrong and blocks the merge; an advisory finding is a note to fix later and does not block the merge. A finding with no category counts as blocking.\n");
@@ -269,9 +195,6 @@ pub fn finding_labels_prompt() -> String {
     s
 }
 
-/// REV-1 (AC2): the same label lines for the research source check, which
-/// does not split categories into blocking and advisory: the list and the
-/// wording only.
 pub fn source_check_labels_prompt() -> String {
     labels_prompt(false)
 }
@@ -320,8 +243,6 @@ pub struct SourceFinding {
     pub reason: String,
 }
 
-/// Stable identifiers shared by the prompt, validation and rework. `claim`
-/// counts every claim in the delivery, just like ingest's diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SourceToCheck {
     pub id: String,
@@ -354,7 +275,6 @@ pub fn sources_to_check(result: &serde_json::Value) -> Vec<SourceToCheck> {
     out
 }
 
-/// Unsupported sources take precedence over unavailable ones.
 pub fn source_verdict(sources: &[SourceFinding]) -> Option<Verdict> {
     if sources.is_empty() {
         None
@@ -375,12 +295,8 @@ pub struct CriterionFinding {
     pub evidence: Vec<String>,
     #[serde(default)]
     pub note: Option<String>,
-    /// One of `FIX_SIZES`, upper-cased by `parse_review`. Left out of the
-    /// stored JSON when absent, so an unlabelled document is stored as it
-    /// always was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fix_size: Option<String>,
-    /// One of `CATEGORIES`, lower-cased by `parse_review`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
 }
@@ -443,7 +359,6 @@ pub enum ReviewError {
     SourceConsistency { declared: String, computed: String },
 }
 
-/// Source documents have no criterion judgements or implicit model verdict.
 pub fn parse_source_check(
     json: &str,
     expected: &[SourceToCheck],
@@ -497,8 +412,6 @@ pub fn parse_source_check(
     Ok(doc)
 }
 
-/// Strict structured output for codex and agy, sharing extra finding labels
-/// and fields with ordinary reviews.
 pub fn source_check_schema() -> serde_json::Value {
     let mut schema = output_schema();
     let extra = schema["properties"]["findings"]["properties"]["extra_findings"].clone();
@@ -521,8 +434,6 @@ pub fn source_check_schema() -> serde_json::Value {
     schema
 }
 
-/// Shape and self-consistency only. Coverage against the task's criteria is
-/// `check_coverage`, and citation existence is the caller's (it needs the DB).
 pub fn parse_review(json: &str) -> Result<ReviewDocument, ReviewError> {
     let mut doc: ReviewDocument = serde_json::from_str(json)?;
     for c in &mut doc.findings.criteria {
@@ -543,9 +454,6 @@ pub fn parse_review(json: &str) -> Result<ReviewDocument, ReviewError> {
                 verdict: c.verdict.clone(),
             });
         }
-        // An unmet criterion with neither a citation nor a note is not
-        // actionable, and brief §9 folds exactly these into the next attempt's
-        // spec - an empty one would make the rework a guess.
         if c.verdict.trim() == "unmet"
             && c.evidence.is_empty()
             && c.note
@@ -555,25 +463,10 @@ pub fn parse_review(json: &str) -> Result<ReviewDocument, ReviewError> {
         {
             return Err(ReviewError::UnsupportedUnmet(c.id.clone()));
         }
-        // Whole-branch review Important 2: the reviewer prompt's rule 2 says
-        // "cite at least one evidence code for each judgement", and this was
-        // the one rule the prompt stated and the control plane did not check.
-        // An all-`met`, zero-citation document used to settle the task `pass`
-        // - terminal, trusted, hidden from `status` - from a reviewer that
-        // need never have opened a single record. `unmet` keeps its own,
-        // looser rule above: the absence of evidence cannot be cited, so a
-        // note is an acceptable substitute there and is not here.
-        // A blank string is not a citation either: `[""]` counts as `[]`.
         if c.verdict.trim() == "met" && c.evidence.iter().all(|e| e.trim().is_empty()) {
             return Err(ReviewError::UncitedMet(c.id.clone()));
         }
     }
-    // Fix round 1 (I2): the reviewer prompt states this as rule 5 ("PASS only
-    // if every criterion is met") and nothing downstream re-checks it, so a
-    // report that contradicted itself used to settle the task `pass` - a
-    // terminal, trusted status - on its own admission that a criterion is
-    // unmet. Rejecting it here routes it through `review_invalid` like any
-    // other unusable report, which lands the task `unverified` instead.
     if Verdict::parse(&doc.verdict) == Some(Verdict::Pass) {
         if let Some(c) = doc
             .findings
@@ -587,11 +480,6 @@ pub fn parse_review(json: &str) -> Result<ReviewDocument, ReviewError> {
     Ok(doc)
 }
 
-/// A finding's `fix_size` and `category` in their stored form: blank or
-/// `NO_LABEL` is absent (the strict schema makes codex and agy send
-/// `NO_LABEL` on a met criterion), sizes upper-case, categories lower-case,
-/// anything else refused. Absent is accepted: the labels feed statistics, and
-/// a whole review is not worth losing over them.
 fn normalise_labels(
     at: &str,
     fix_size: &mut Option<String>,
@@ -610,32 +498,29 @@ fn normalise_labels(
             None => return Err(ReviewError::BadFixSize { at: at.to_string(), value: v }),
         },
     };
-    *category = match blank_is_none(category) {
-        None => None,
-        Some(v) => match CATEGORIES.iter().find(|c| c.name.eq_ignore_ascii_case(&v)) {
-            Some(c) => Some(c.name.to_string()),
-            None => return Err(ReviewError::BadCategory { at: at.to_string(), value: v }),
-        },
-    };
+    if let Some(v) = category.as_deref() {
+        *category = known_category(v).map_err(|value| ReviewError::BadCategory { at: at.to_string(), value })?;
+    }
     Ok(())
 }
 
-/// The JSON Schema a codex reviewer's final message is held to
-/// (`codex exec --output-schema`, scope §2.4 / E3b). Strict, as the API's
-/// structured output requires: no extra keys anywhere and every property
-/// required, so `note` is always present and may be `""`. It only shapes the
-/// document; `parse_review` and `check_coverage` still decide whether it is a
-/// verdict.
+pub fn known_category(name: &str) -> Result<Option<String>, String> {
+    let name = name.trim();
+    if name.is_empty() || name.eq_ignore_ascii_case(NO_LABEL) {
+        return Ok(None);
+    }
+    match CATEGORIES.iter().find(|c| c.name.eq_ignore_ascii_case(name)) {
+        Some(c) => Ok(Some(c.name.to_string())),
+        None => Err(name.to_string()),
+    }
+}
+
 pub fn output_schema() -> serde_json::Value {
     let codes = serde_json::json!({"type": "array", "items": {"type": "string"}});
-    // Strict means required, so NO_LABEL stands for "no label" (a met
-    // criterion). Not "": Gemini refuses an empty enum value.
     let fix_size = serde_json::json!({"type": "string", "enum": FIX_SIZES.iter().chain([&NO_LABEL]).collect::<Vec<_>>()});
     let mut category_enum = category_names();
     category_enum.push(NO_LABEL);
     let category = serde_json::json!({"type": "string", "enum": category_enum});
-    // MEAS-1 (AC3): the marks on the previous REJECT's findings; strict, so
-    // every field is required and "" stands for no note or no diff_at.
     let prior_rejection = serde_json::json!({"type": "array", "items": {
         "type": "object",
         "additionalProperties": false,
@@ -692,13 +577,6 @@ pub fn output_schema() -> serde_json::Value {
     })
 }
 
-/// The criterion ids a review must judge (Open question 13).
-///
-/// v6 §10.5 writes `findings.criteria[].id` as `"AC1"`, but
-/// `spec.acceptance_criteria` is free text. The text before the first `:` is
-/// used when it looks like an id - non-empty, at most 16 characters, no
-/// whitespace - and otherwise the position decides. So both
-/// `"AC1: prints hello"` and `"prints hello"` become `AC1`.
 pub fn ac_ids(spec: &TaskSpec) -> Vec<String> {
     spec.acceptance_criteria
         .iter()
@@ -717,20 +595,6 @@ pub fn ac_ids(spec: &TaskSpec) -> Vec<String> {
         .collect()
 }
 
-/// brief §8: every acceptance criterion must appear **exactly once**, and
-/// nothing else may.
-///
-/// The second half matters as much as the first: a reviewer that invents `AC3`
-/// is either reading a different spec or making things up, and either way its
-/// verdict cannot be trusted.
-///
-/// Whole-branch review Minor 4: "at least once" let a document judge the same
-/// criterion twice with opposite answers (`[{AC1 met},{AC1 unmet}]`), which
-/// passed coverage and then had its verdict decided by whichever rule read the
-/// list first. This is the reviewer side of the guarantee; the spec side (two
-/// criteria whose ids collide, e.g. `"Build: a"` and `"Build: b"`, which
-/// `ac_ids` both derive `Build` from) is a documented Supervisor
-/// responsibility, not a code check.
 pub fn check_coverage(doc: &ReviewDocument, expected: &[String]) -> Result<(), ReviewError> {
     for id in expected {
         if !doc.findings.criteria.iter().any(|c| c.id.trim() == id) {
@@ -751,11 +615,30 @@ pub fn check_coverage(doc: &ReviewDocument, expected: &[String]) -> Result<(), R
     Ok(())
 }
 
-/// Every code the review cites anywhere, upper-cased, de-duplicated, in
-/// first-seen order.
 pub fn cited_codes(doc: &ReviewDocument) -> Vec<String> {
+    codes_where(doc, |_| true)
+}
+
+pub fn cited_codes_for(doc: &ReviewDocument, research: bool) -> Vec<String> {
+    if research {
+        codes_where(doc, is_evidence_code)
+    } else {
+        cited_codes(doc)
+    }
+}
+
+pub fn is_evidence_code(entry: &str) -> bool {
+    let entry = entry.trim();
+    let mut chars = entry.chars();
+    matches!(chars.next(), Some('E' | 'e')) && entry.len() > 1 && chars.all(|c| c.is_ascii_digit())
+}
+
+fn codes_where(doc: &ReviewDocument, keep: fn(&str) -> bool) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let push = |code: &String, out: &mut Vec<String>| {
+        if !keep(code) {
+            return;
+        }
         let code = code.trim().to_uppercase();
         if !code.is_empty() && !out.contains(&code) {
             out.push(code);
@@ -803,7 +686,6 @@ mod tests {
       }
     }"#;
 
-    /// Every object in the schema: no extra keys, every property required.
     fn assert_strict(v: &serde_json::Value, at: &str) {
         if v["type"] == "object" {
             assert_eq!(v["additionalProperties"], false, "{at}");
@@ -842,13 +724,6 @@ mod tests {
         assert_eq!(s, measured);
     }
 
-    // TESTS-1 (AC6): `SUITE_EVIDENCE_RULE` has no test of its own here. The
-    // rule is checked where it is used, as English, through the public
-    // prompt builders: `build_review_prompt_asks_for_fix_size_category_and_
-    // interface_tests` in src/adapter/claude_code.rs, src/adapter/codex.rs
-    // and src/adapter/antigravity/mod.rs (review round 1, test_interface).
-
-    /// Whether `fix_size` or `category` appears as a key anywhere in `v`.
     fn has_label_key(v: &serde_json::Value) -> bool {
         match v {
             serde_json::Value::Object(m) => m
@@ -881,7 +756,6 @@ mod tests {
         let e = &doc.findings.extra_findings[0];
         assert_eq!(e.fix_size.as_deref(), Some("L"));
         assert_eq!(e.category.as_deref(), Some("docs"));
-        // a met criterion carrying valid labels is accepted too
         let met = r#"{"verdict":"PASS","findings":{"criteria":[
             {"id":"AC1","verdict":"met","evidence":["E001"],"fix_size":"M","category":"other"}]}}"#;
         assert!(parse_review(met).is_ok());
@@ -936,8 +810,6 @@ mod tests {
         assert_strict(&s, "schema");
     }
 
-    /// Gemini's function declarations refuse an empty enum value, and agy's
-    /// reviewer is held to the same schemas as codex's.
     #[test]
     fn no_schema_offers_an_empty_enum_value() {
         fn empty_enum_paths(v: &serde_json::Value, at: &str, found: &mut Vec<String>) {
@@ -1062,8 +934,6 @@ mod tests {
         assert!(serde_json::to_value(Findings::default()).unwrap().get("sources").is_none());
     }
 
-    /// "none" is what the schema offers for "no label"; it reads as no label,
-    /// as does "" or leaving the key out.
     #[test]
     fn none_or_blank_fix_size_and_category_parse_as_no_label() {
         for v in ["none", " NONE ", ""] {
@@ -1086,14 +956,11 @@ mod tests {
         assert_eq!(parse_review(other).unwrap().findings.criteria[0].category.as_deref(), Some("other"));
     }
 
-    /// The strict schema makes `note` required, so a codex reviewer's met
-    /// criterion carries `"note": ""`; that is as good as no note.
     #[test]
     fn a_document_shaped_by_the_strict_schema_parses() {
         let doc = r#"{"verdict":"PASS","findings":{"criteria":[
             {"id":"AC1","verdict":"met","evidence":["E001"],"note":""}],"extra_findings":[]}}"#;
         assert!(parse_review(doc).is_ok());
-        // and an empty note is still no excuse for an unsupported unmet
         let bare = r#"{"verdict":"REJECT","findings":{"criteria":[
             {"id":"AC1","verdict":"unmet","evidence":[],"note":""}],"extra_findings":[]}}"#;
         assert!(matches!(parse_review(bare), Err(ReviewError::UnsupportedUnmet(_))));
@@ -1107,7 +974,6 @@ mod tests {
         assert_eq!(Verdict::parse(" PASS "), Some(Verdict::Pass));
         assert_eq!(Verdict::parse("pass"), None, "the vocabulary is uppercase");
         assert_eq!(Verdict::parse("MAYBE"), None);
-        // v6 §6.1's state machine
         assert_eq!(Verdict::Pass.task_status(), crate::model::TaskStatus::Pass);
         assert_eq!(Verdict::Reject.task_status(), crate::model::TaskStatus::Reject);
         assert_eq!(
@@ -1149,7 +1015,6 @@ mod tests {
             other => panic!("expected BadCriterionVerdict, got {other:?}"),
         }
         assert!(matches!(parse_review("{not json"), Err(ReviewError::Json(_))));
-        // a missing verdict is an empty string, which is not in the vocabulary
         assert!(matches!(
             parse_review(r#"{"findings":{"criteria":[]}}"#),
             Err(ReviewError::BadVerdict(_))
@@ -1158,8 +1023,6 @@ mod tests {
 
     #[test]
     fn an_unmet_criterion_must_carry_evidence_or_a_note() {
-        // v6 §4: a REJECT has to be actionable, and brief §9 folds exactly these
-        // notes back into the next attempt's spec.
         let bare = r#"{"verdict":"REJECT","findings":{"criteria":[{"id":"AC1","verdict":"unmet"}]}}"#;
         match parse_review(bare) {
             Err(ReviewError::UnsupportedUnmet(id)) => assert_eq!(id, "AC1"),
@@ -1169,10 +1032,6 @@ mod tests {
         assert!(parse_review(with_note).is_ok());
         let with_evidence = r#"{"verdict":"REJECT","findings":{"criteria":[{"id":"AC1","verdict":"unmet","evidence":["E002"]}]}}"#;
         assert!(parse_review(with_evidence).is_ok());
-        // Whole-branch review Important 2 (edit): a `met` criterion used to
-        // need neither. It now needs a citation - see
-        // `a_met_criterion_must_cite_evidence` below - so this case moved
-        // there and what is left here is the `unmet` rule alone.
         let met_uncited = r#"{"verdict":"PASS","findings":{"criteria":[{"id":"AC1","verdict":"met"}]}}"#;
         assert!(
             parse_review(met_uncited).is_err(),
@@ -1180,10 +1039,6 @@ mod tests {
         );
     }
 
-    /// Whole-branch review Important 2: the reviewer prompt's own rule 2
-    /// ("cite at least one evidence code for each judgement") is now enforced
-    /// for `met`, so an all-met, zero-citation PASS cannot settle a task
-    /// `pass` from a reviewer that opened nothing.
     #[test]
     fn a_met_criterion_must_cite_evidence() {
         let uncited = r#"{"verdict":"PASS","findings":{"criteria":[
@@ -1197,8 +1052,6 @@ mod tests {
             ReviewError::UncitedMet("AC2".into()).to_string(),
             "review.json criterion 'AC2' is met but cites no evidence"
         );
-        // A note is not a substitute: the absence of evidence can be
-        // described, its presence has to be pointed at.
         let noted = r#"{"verdict":"PASS","findings":{"criteria":[{"id":"AC1","verdict":"met","note":"looked fine"}]}}"#;
         assert!(matches!(
             parse_review(noted),
@@ -1208,8 +1061,6 @@ mod tests {
         assert!(parse_review(cited).is_ok());
     }
 
-    /// A blank citation is not a citation: `[""]` and `[" "]` are rejected like
-    /// `[]`, and a blank entry next to a real code is never looked up.
     #[test]
     fn a_blank_citation_does_not_count_as_evidence() {
         for blank in [r#"[""]"#, r#"[" "]"#, r#"["", "  "]"#] {
@@ -1226,9 +1077,6 @@ mod tests {
         assert_eq!(cited_codes(&doc), vec!["E001"]);
     }
 
-    /// Fix round 1 (I2): `pass` is terminal and trusted, so a PASS that admits
-    /// a criterion is unmet must not become one. This is the reviewer prompt's
-    /// own rule 5, which nothing downstream was re-checking.
     #[test]
     fn a_pass_that_marks_a_criterion_unmet_is_rejected() {
         let contradictory = r#"{"verdict":"PASS","findings":{"criteria":[
@@ -1238,31 +1086,25 @@ mod tests {
             Err(ReviewError::PassWithUnmetCriterion { id }) => assert_eq!(id, "AC2"),
             other => panic!("expected PassWithUnmetCriterion, got {other:?}"),
         }
-        // `review_invalid` puts this text in the event's `reason`, so it has to
-        // name both halves of the contradiction on its own.
         let msg = parse_review(contradictory).unwrap_err().to_string();
         assert!(msg.contains("PASS"), "got {msg}");
         assert!(msg.contains("AC2"), "got {msg}");
 
-        // an unmet criterion is exactly what REJECT and UNVERIFIED are for
         let rejecting = r#"{"verdict":"REJECT","findings":{"criteria":[
             {"id":"AC1","verdict":"unmet","note":"the retry never fires"}]}}"#;
         assert!(parse_review(rejecting).is_ok());
         let unverified = r#"{"verdict":"UNVERIFIED","findings":{"criteria":[
             {"id":"AC1","verdict":"unmet","evidence":["E002"]}]}}"#;
         assert!(parse_review(unverified).is_ok());
-        // and a PASS whose criteria are all met is still fine
         assert!(parse_review(PASS).is_ok());
     }
 
     #[test]
     fn ac_ids_come_from_the_criterion_text_with_a_positional_fallback() {
-        // Open question 13
         assert_eq!(
             ac_ids(&spec_with(&["AC1: retries three times", "AC2: logs each attempt"])),
             vec!["AC1".to_string(), "AC2".to_string()]
         );
-        // no colon at all, or a prefix with whitespace, falls back to position
         assert_eq!(
             ac_ids(&spec_with(&["prints hello", "exits zero"])),
             vec!["AC1".to_string(), "AC2".to_string()]
@@ -1271,9 +1113,7 @@ mod tests {
             ac_ids(&spec_with(&["the uploader: retries"])),
             vec!["AC1".to_string()]
         );
-        // a bare id is already an id
         assert_eq!(ac_ids(&spec_with(&["AC1"])), vec!["AC1".to_string()]);
-        // an implausibly long prefix falls back too
         let long = format!("{}: something", "X".repeat(20));
         assert_eq!(ac_ids(&spec_with(&[&long])), vec!["AC1".to_string()]);
     }
@@ -1297,8 +1137,6 @@ mod tests {
         }
     }
 
-    /// Whole-branch review Minor 4: "at least once" let one criterion be
-    /// judged twice, with opposite answers, and still pass coverage.
     #[test]
     fn a_criterion_judged_twice_is_rejected() {
         let twice = r#"{"verdict":"REJECT","findings":{"criteria":[
@@ -1328,12 +1166,23 @@ mod tests {
         let doc = parse_review(lower).unwrap();
         assert_eq!(cited_codes(&doc), vec!["E007".to_string()]);
 
-        // Whole-branch review Important 2 (edit): this used to use an
-        // all-`met`, zero-citation document, which `parse_review` now
-        // rejects. A REJECT whose single `unmet` criterion carries a note
-        // instead of a citation is the remaining shape of "a valid document
-        // that cites nothing at all", which is what this case is about.
         let none = r#"{"verdict":"REJECT","findings":{"criteria":[{"id":"AC1","verdict":"unmet","note":"never runs"}]}}"#;
         assert!(cited_codes(&parse_review(none).unwrap()).is_empty());
+    }
+
+    #[test]
+    fn revinv_a_source_check_cites_only_entries_shaped_like_an_evidence_code() {
+        let entries = [" e007 ", "E12", "E", "E1a", "EE1", "E 1", "src/a.rs:50-61", "file:///x/mod.rs:5", "see E1", ""];
+        let doc = ReviewDocument {
+            verdict: "PASS".into(),
+            findings: serde_json::from_value(serde_json::json!({
+                "sources": [{"id": "S1", "url": "file:///p", "verdict": "supported", "reason": ""}],
+                "extra_findings": [{"note": "n", "evidence": entries}],
+            }))
+            .unwrap(),
+        };
+        assert_eq!(cited_codes_for(&doc, true), vec!["E007".to_string(), "E12".to_string()]);
+        assert_eq!(cited_codes_for(&doc, false), cited_codes(&doc));
+        assert_eq!(cited_codes(&doc).len(), 9);
     }
 }

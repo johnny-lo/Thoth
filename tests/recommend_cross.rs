@@ -1,10 +1,3 @@
-//! CROSS-1: `thoth recommend`'s cross table. Each account's models carry the
-//! rows of the three filtered tables whose name matches one of the model's
-//! own names (AC3), the account's windows (AC2 (e)), and the human output is
-//! one table per account (AC5). Every state is made through the CLI (fake
-//! workers, `profile usage --refresh`, cache files the tests write); always a
-//! temporary THOTH_HOME, nothing reaches a network or a real harness.
-
 mod common;
 
 use common::Fixture;
@@ -40,7 +33,6 @@ fn recommend_tables(f: &Fixture) -> Value {
     json_out(f.cmd().args(["recommend", "--role", "implementer", "--tables", "--json"]))
 }
 
-/// The human output in `lang` (`None`: English).
 fn plain(f: &Fixture, lang: Option<&str>) -> String {
     let mut c = f.cmd();
     match lang {
@@ -74,7 +66,6 @@ fn unmatched<'a>(v: &'a Value, profile: &str, name: &str) -> Option<&'a Value> {
     v["unmatched"].as_array().unwrap().iter().find(|u| u["profile_id"] == profile && u["model"] == name)
 }
 
-/// A codex account whose cache lists `gpt-6.1-sol` and `gpt-6.1-pro`.
 fn add_codex(f: &Fixture, id: &str) {
     let cfg = f.add_codex_profile(id);
     fs::write(
@@ -88,10 +79,6 @@ fn add_codex(f: &Fixture, id: &str) {
     .unwrap();
 }
 
-/// The three caches with the names AC3 checks: two Agent Arena variants of
-/// GPT 6.1 Sol, one Artificial Analysis one, and AI Stupid Level rows that a
-/// prefix or a base without effort would wrongly match, plus `fake-model`
-/// (what fake-claude's init reports, so a claude alias that ran is named so).
 fn write_caches(f: &Fixture) {
     let now = time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).unwrap();
     fs::write(
@@ -125,9 +112,6 @@ fn write_caches(f: &Fixture) {
     .unwrap();
 }
 
-/// AC3: the cells are the `--tables` rows the model's names match; a model
-/// no table matches is listed in `unmatched` with the present tables it
-/// missed.
 #[test]
 fn cells_hold_the_table_rows_whose_names_match_and_unmatched_names_the_rest() {
     let f = init();
@@ -139,7 +123,6 @@ fn cells_hold_the_table_rows_whose_names_match_and_unmatched_names_the_rest() {
 
     let sol = model(&v, "codex-a", SOL);
     assert_eq!(sol["names"], json!([SOL, "GPT-6.1 Sol"]), "{sol}");
-    // both Agent Arena variants, in the table's (rank) order, without organization
     let arena: Vec<&str> = sol["agent_arena"].as_array().unwrap().iter().map(|r| r["model_name"].as_str().unwrap()).collect();
     assert_eq!(arena, ["GPT 6.1 Sol (Max)", "GPT 6.1 Sol (High)"], "{sol}");
     let mut full = tables["agent_arena"]["rows"][0].clone();
@@ -153,7 +136,6 @@ fn cells_hold_the_table_rows_whose_names_match_and_unmatched_names_the_rest() {
     let pro = unmatched(&v, "codex-a", PRO).unwrap();
     assert_eq!(pro["missing"], json!(["agent_arena", "artificial_analysis", "ai_stupid_level"]));
 
-    // a claude alias that never ran has no name: three null cells, unmatched
     let sonnet = model(&v, "claude-a", "sonnet");
     assert_eq!(sonnet["names"], json!([]), "{sonnet}");
     for key in ["agent_arena", "artificial_analysis", "ai_stupid_level"] {
@@ -161,7 +143,6 @@ fn cells_hold_the_table_rows_whose_names_match_and_unmatched_names_the_rest() {
     }
     assert_eq!(unmatched(&v, "claude-a", "sonnet").unwrap()["missing"], json!(["agent_arena", "artificial_analysis", "ai_stupid_level"]));
 
-    // fake-claude reports `fake-model`; after one run that is sonnet's name
     let (task, _) = f.create_task(Fixture::SPEC);
     let d = f.dispatch(&task, "claude-a", "ok", &["--model", "sonnet", "--effort", "medium"]);
     let run = d["run_id"].as_str().unwrap().to_string();
@@ -183,7 +164,6 @@ fn cells_hold_the_table_rows_whose_names_match_and_unmatched_names_the_rest() {
     assert_eq!(missing, &json!(["agent_arena", "artificial_analysis"]), "{v}");
     assert_eq!(sonnet["usage"].as_array().unwrap().len(), 1, "{sonnet}");
 
-    // a missing cache gives null cells and is not called missed
     fs::remove_file(f.home_path().join("model-scores-aa.json")).unwrap();
     let v = recommend(&f);
     for c in v["candidates"].as_array().unwrap() {
@@ -197,8 +177,6 @@ fn cells_hold_the_table_rows_whose_names_match_and_unmatched_names_the_rest() {
     assert!(unmatched(&v, "codex-a", SOL).is_some(), "{v}");
 }
 
-/// AC5 (b): one table per account, padded by display width, `no data` in
-/// the reader's language.
 #[test]
 fn the_human_output_is_one_table_per_account() {
     let f = init();
@@ -225,9 +203,6 @@ fn the_human_output_is_one_table_per_account() {
     assert!(zh.contains("no match:") && zh.contains("models read at") && zh.contains("add --tables"), "{zh}");
 }
 
-/// AC5 (c) and AC2 (e): a live reading of five_hour at 96% that has not
-/// reset shows on the first line, the reasons on the next, and the
-/// candidate's `windows` are `profile usage --json`'s.
 #[test]
 fn the_first_line_shows_the_windows_and_an_ineligible_account_its_reasons() {
     let f = init();

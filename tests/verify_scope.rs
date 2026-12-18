@@ -1,9 +1,3 @@
-//! VSCOPE-1: a check registered with `--scope cargo-test-targets` runs only
-//! the task's test targets. Everything goes through the CLI in a temporary
-//! THOTH_HOME: fake-claude is the worker (its `hooks` scenario plus an edit
-//! plan), fake-check's `args` mode is the scoped check, so the argv verify
-//! ran is visible in `verify --json` and in `evidence list --json`.
-
 mod common;
 
 use common::Fixture;
@@ -15,8 +9,6 @@ const FAKE_CHECK: &str = env!("CARGO_BIN_EXE_fake-check");
 const SCOPED: &str = "test-scope";
 const PLAIN: &str = "plain";
 
-/// The two files the fake worker's `hooks` scenario always writes, with the
-/// same bytes, so committing them to the base keeps them out of the diff.
 const FAKE_SRC: &str = "pub fn added() -> u8 { 7 }\n";
 const FAKE_TEST: &str =
     "#[test]\nfn added_is_seven() { assert_eq!(super_seven(), 7); }\nfn super_seven() -> u8 { 7 }\n";
@@ -40,7 +32,6 @@ fn exec(f: &Fixture, args: &[&str], envs: &[(&str, &str)]) -> Out {
     }
 }
 
-/// Runs `args`, which must exit 0, and returns its stdout as JSON.
 fn ok(f: &Fixture, args: &[&str], envs: &[(&str, &str)]) -> Value {
     let mut c = f.cmd();
     for (k, v) in envs {
@@ -51,7 +42,6 @@ fn ok(f: &Fixture, args: &[&str], envs: &[(&str, &str)]) -> Value {
     serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap()
 }
 
-/// `checks list --json`'s row for `id`.
 fn listed(f: &Fixture, id: &str) -> Value {
     let l = ok(f, &["checks", "list", "--json"], &[]);
     l["checks"]
@@ -61,7 +51,6 @@ fn listed(f: &Fixture, id: &str) -> Value {
         .unwrap_or_else(|| panic!("no {id} in checks list: {l}"))
 }
 
-/// `checks add ID --cmd "<fake-check> MODE"`, scoped or not.
 fn add_check(f: &Fixture, id: &str, mode: &str, scoped: bool) -> Value {
     let cmd = format!("\"{FAKE_CHECK}\" {mode}");
     let mut args = vec!["checks", "add", id, "--cmd", &cmd, "--shell", "argv"];
@@ -76,8 +65,6 @@ fn approve(f: &Fixture) -> Value {
     ok(f, &["checks", "approve", "--reason", REASON, "--json"], &[])
 }
 
-/// A repo whose base holds the fake worker's two files and `base_files`,
-/// with profiles registered.
 fn repo_with(base_files: &[&str]) -> Fixture {
     let f = common::fixture();
     let repo = f.repo_path();
@@ -106,8 +93,6 @@ fn spec(checks: &[&str], text: &str) -> String {
     .to_string()
 }
 
-/// A task with `spec_json`, whose first implementer run (the `hooks`
-/// scenario with `plan` applied) is `in_review`: (task, run).
 fn task_in_review(f: &Fixture, spec_json: &str, plan: &Value) -> (String, String) {
     let (task, _) = f.create_task(spec_json);
     let plan_path = f.home_path().join(format!("plan-{task}.json"));
@@ -127,7 +112,6 @@ fn task_in_review(f: &Fixture, spec_json: &str, plan: &Value) -> (String, String
     (task, run)
 }
 
-/// `verify RUN [extra] --json` (exit 0 or 1); its JSON document.
 fn verify(f: &Fixture, run: &str, extra: &[&str]) -> Value {
     let mut args = vec!["verify", run];
     args.extend_from_slice(extra);
@@ -145,8 +129,6 @@ fn row<'a>(v: &'a Value, id: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no {id} row in {v}"))
 }
 
-/// The argv of the newest control-plane evidence row for check `id`, from
-/// `evidence list TASK --json`.
 fn evidence_argv(f: &Fixture, task: &str, id: &str) -> Vec<String> {
     let rows = f.evidence_rows(task);
     let r = rows
@@ -161,7 +143,6 @@ fn evidence_argv(f: &Fixture, task: &str, id: &str) -> Vec<String> {
         .collect()
 }
 
-/// The arguments after the program and its mode word `args`.
 fn appended(argv: &[String]) -> Vec<String> {
     let at = argv.iter().position(|a| a == "args").unwrap_or_else(|| panic!("no mode word in {argv:?}"));
     argv[at + 1..].to_vec()
@@ -180,9 +161,6 @@ fn target<'a>(scope: &'a Value, name: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no target {name} in {scope}"))
 }
 
-/// AC1: `--scope cargo-test-targets` is stored and listed, pending until
-/// approved; any other value is refused with the catalogue unchanged; an
-/// unscoped check lists `scope: null`.
 #[test]
 fn checks_add_records_the_scope_and_refuses_an_unknown_one() {
     let f = repo_with(&[]);
@@ -208,15 +186,11 @@ fn checks_add_records_the_scope_and_refuses_an_unknown_one() {
         assert_ne!(out.code, 0, "--scope {bad:?} was taken: {}", out.stdout);
         assert!(out.stderr.contains("--scope"), "{}", out.stderr);
     }
-    // replacing an existing check with a bad scope leaves it as it was too
     let out = exec(&f, &["checks", "add", SCOPED, "--cmd", &cmd, "--scope", "bogus"], &[]);
     assert_ne!(out.code, 0);
     assert_eq!(ok(&f, &["checks", "list", "--json"], &[]), before);
 }
 
-/// AC1: the scope is part of the approval - the same command with and
-/// without a scope pins different fingerprints, so switching it needs a new
-/// approval.
 #[test]
 fn the_scope_is_part_of_the_fingerprint() {
     let f = repo_with(&[]);
@@ -229,11 +203,6 @@ fn the_scope_is_part_of_the_fingerprint() {
     assert_ne!(scoped, plain, "same command, different scope: the fingerprints must differ");
 }
 
-/// AC3 (1), (5), (6) and AC4: a spec-named test, an added one and a
-/// modified one become three targets with their sources; the argv ends in
-/// three `--test`; an unscoped check's row has no `scope` and its argv is
-/// the approved command; `--dry-run` rows carry `scope` too. The review
-/// packet's `test_scope` and `## Test scope` show the same.
 #[test]
 fn verify_appends_one_test_flag_per_target_and_the_packet_shows_them() {
     let f = repo_with(&["tests/spec_named.rs", "tests/to_modify.rs"]);
@@ -246,7 +215,6 @@ fn verify_appends_one_test_flag_per_target_and_the_packet_shows_them() {
     ]});
     let (task, run) = task_in_review(&f, &spec(&[SCOPED, PLAIN], "the tests live in tests/spec_named.rs"), &plan);
 
-    // (6) a dry run lists the scope and runs nothing
     let dry = verify(&f, &run, &["--dry-run"]);
     let d = row(&dry, SCOPED);
     assert_eq!(d["dry_run"], true, "{dry}");
@@ -268,11 +236,9 @@ fn verify_appends_one_test_flag_per_target_and_the_packet_shows_them() {
     assert_eq!(scope["appended_args"], json!(expected));
     assert_eq!(appended(&evidence_argv(&f, &task, SCOPED)), expected);
 
-    // (5) the unscoped check: no scope key, the approved argv
     assert!(row(&v, PLAIN).get("scope").is_none(), "{v}");
     assert_eq!(appended(&evidence_argv(&f, &task, PLAIN)), Vec::<String>::new());
 
-    // `--at-base`: the same list, less the file the base does not have
     let base = verify(&f, &run, &["--at-base"]);
     let at = &row(&base, SCOPED)["scope"];
     assert_eq!(names(at), ["spec_named", "to_modify"], "{base}");
@@ -280,7 +246,6 @@ fn verify_appends_one_test_flag_per_target_and_the_packet_shows_them() {
     assert_eq!(at["dropped"][0]["reason"], "missing_at_base", "{base}");
     assert_eq!(at["appended_args"], json!(["--test", "spec_named", "--test", "to_modify"]));
 
-    // AC4: the packet
     let p = ok(&f, &["review", "packet", &task, "--json"], &[]);
     let ts = p["test_scope"].as_array().unwrap_or_else(|| panic!("no test_scope in {p}"));
     assert_eq!(ts.len(), 1, "{p}");
@@ -303,7 +268,6 @@ fn verify_appends_one_test_flag_per_target_and_the_packet_shows_them() {
     );
 }
 
-/// AC3 (2): a change to a shared test helper runs every test target.
 #[test]
 fn a_changed_shared_test_helper_runs_all_tests() {
     let f = repo_with(&["tests/common/mod.rs"]);
@@ -321,9 +285,6 @@ fn a_changed_shared_test_helper_runs_all_tests() {
     assert!(md.contains(&format!("{SCOPED}: all tests (tests/common/mod.rs)")), "{md}");
 }
 
-/// AC3 (3) and AC7: only src changed and the spec names no test: no
-/// target, the approved argv unchanged. With only the scoped check in the
-/// spec's `checks`, nothing is missing and a PASS is taken.
 #[test]
 fn a_src_only_change_appends_nothing_and_a_pass_is_taken() {
     let f = repo_with(&[]);
@@ -352,16 +313,11 @@ fn a_src_only_change_appends_nothing_and_a_pass_is_taken() {
     assert_eq!(taken["task_status"], "pass", "{taken}");
 }
 
-/// AC3 (4) and AC7: a spec-named test the diff deletes is dropped and not in
-/// the argv. The full `test` check, listed in the spec but not approved, is
-/// the only check REV-3 reports as not run - the scoped check's row never
-/// counts as `test`.
 #[test]
 fn a_deleted_spec_named_test_is_dropped_and_the_full_test_is_still_required() {
     let f = repo_with(&["tests/doomed.rs", "tests/kept.rs"]);
     add_check(&f, SCOPED, "args", true);
     approve(&f);
-    // added after the approval, so it stays pending
     add_check(&f, "test", "exit 0", false);
     let plan = json!({"delete": ["tests/doomed.rs"], "write": [{"path": "src/other.rs", "text": "pub fn o() {}\n"}]});
     let (task, run) = task_in_review(&f, &spec(&[SCOPED, "test"], "see tests/doomed.rs and tests/kept.rs"), &plan);
@@ -376,7 +332,6 @@ fn a_deleted_spec_named_test_is_dropped_and_the_full_test_is_still_required() {
     let argv = appended(&evidence_argv(&f, &task, SCOPED));
     assert_eq!(argv, ["--test", "kept"]);
     assert!(!argv.iter().any(|a| a == "doomed"));
-    // the refused `test` row carries no scope
     assert!(row(&v, "test").get("scope").is_none(), "{v}");
     assert!(row(&v, "test")["error"].is_string(), "{v}");
 
@@ -386,7 +341,6 @@ fn a_deleted_spec_named_test_is_dropped_and_the_full_test_is_still_required() {
     assert!(md.contains(&format!("{SCOPED}: targets kept (spec); dropped doomed (deleted_in_diff)")), "{md}");
 }
 
-/// AC4: no verify yet: `test_scope` is `[]` and the section says `(none)`.
 #[test]
 fn the_packet_has_an_empty_test_scope_before_any_verify() {
     let f = repo_with(&[]);

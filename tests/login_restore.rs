@@ -1,16 +1,7 @@
-//! FC-1: a named `dispatch`, `review start` or `spec review start` whose auth
-//! check passes marks a `logged_out` profile active again and records one
-//! `login_restored` quota event; when the check fails nothing changes and no
-//! run is created. Everything runs on fake-claude and a temporary THOTH_HOME;
-//! `FAKE_LOGOUT_MARKER` makes `auth status` answer logged out while its file
-//! exists.
-
 mod common;
 
 use common::Fixture;
 use serde_json::{json, Value};
-
-// ---- copied from tests/failure_classes.rs
 
 fn profile_status(f: &Fixture, id: &str) -> String {
     f.global_conn()
@@ -18,7 +9,6 @@ fn profile_status(f: &Fixture, id: &str) -> String {
         .unwrap()
 }
 
-/// Every quota event kind of the profile, in seq order.
 fn quota_kinds(f: &Fixture, id: &str) -> Vec<String> {
     let conn = f.global_conn();
     let mut stmt = conn
@@ -30,7 +20,6 @@ fn quota_kinds(f: &Fixture, id: &str) -> Vec<String> {
         .unwrap()
 }
 
-/// The detail of the profile's newest quota event of `kind`.
 fn newest_quota_detail(f: &Fixture, id: &str, kind: &str) -> Value {
     let detail: String = f
         .global_conn()
@@ -42,8 +31,6 @@ fn newest_quota_detail(f: &Fixture, id: &str, kind: &str) -> Value {
         .unwrap();
     serde_json::from_str(&detail).unwrap()
 }
-
-// ---- this file's own helpers
 
 fn setup() -> Fixture {
     let f = common::fixture();
@@ -75,7 +62,6 @@ fn marker(f: &Fixture) -> std::path::PathBuf {
     f.home_path().join("logout.marker")
 }
 
-/// A thoth command for `task` with the scenario and the logout marker set.
 fn cmd_for(f: &Fixture, scenario: &str, task: &str, args: &[&str]) -> assert_cmd::Command {
     let mut c = f.cmd();
     c.env("FAKE_SCENARIO", scenario)
@@ -85,7 +71,6 @@ fn cmd_for(f: &Fixture, scenario: &str, task: &str, args: &[&str]) -> assert_cmd
     c
 }
 
-/// Runs a command that must be refused by the auth check (exit 1).
 fn assert_refused(c: &mut assert_cmd::Command) {
     let out = c.output().expect("spawn thoth");
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -93,7 +78,6 @@ fn assert_refused(c: &mut assert_cmd::Command) {
     assert!(stderr.contains("failed its auth check"), "stderr: {stderr}");
 }
 
-/// Runs a command that must succeed and returns its `run_id`.
 fn run_id_of(f: &Fixture, c: assert_cmd::Command, what: &str) -> String {
     let v: Value = serde_json::from_slice(&f.run_ok(c, what)).unwrap();
     v["run_id"].as_str().unwrap().to_string()
@@ -114,7 +98,6 @@ fn login_restore_named_dispatch_marks_a_logged_out_profile_active_once() {
     std::fs::write(marker(&f), "1\n").unwrap();
     let args = ["dispatch", t1.as_str(), "--profile", "claude-b", "--model", "sonnet", "--effort", "medium", "--json"];
 
-    // Deliberately wrong: the auth check fails, so nothing is restored.
     assert_refused(&mut cmd_for(&f, "ok", &t1, &args));
     assert_eq!(profile_status(&f, "claude-b"), "logged_out");
     assert_eq!(restored_count(&f, "claude-b"), 0);
@@ -130,7 +113,6 @@ fn login_restore_named_dispatch_marks_a_logged_out_profile_active_once() {
     );
     assert_eq!(f.wait_for(&t1, "180s").1, "in_review");
 
-    // Control: an active profile is not restored a second time.
     let (t2, _) = f.create_task(Fixture::SPEC);
     let args2 = ["dispatch", t2.as_str(), "--profile", "claude-b", "--model", "sonnet", "--effort", "medium", "--json"];
     f.run_ok(cmd_for(&f, "ok", &t2, &args2), "dispatch");
@@ -150,7 +132,6 @@ fn login_restore_review_start_marks_a_logged_out_reviewer_profile_active() {
     std::fs::write(marker(&f), "1\n").unwrap();
     let args = ["review", "start", t.as_str(), "--profile", "claude-a", "--model", "haiku", "--json"];
 
-    // Deliberately wrong: the auth check fails, so nothing is restored.
     assert_refused(&mut cmd_for(&f, "review_pass", &t, &args));
     assert_eq!(profile_status(&f, "claude-a"), "logged_out");
     assert_eq!(restored_count(&f, "claude-a"), 0);
@@ -176,7 +157,6 @@ fn login_restore_spec_review_start_marks_a_logged_out_profile_active() {
     std::fs::write(marker(&f), "1\n").unwrap();
     let args = ["spec", "review", "start", t.as_str(), "--profile", "claude-a", "--model", "haiku", "--json"];
 
-    // Deliberately wrong: the auth check fails, so nothing is restored.
     assert_refused(&mut cmd_for(&f, "spec_review_approve", &t, &args));
     assert_eq!(profile_status(&f, "claude-a"), "logged_out");
     assert_eq!(restored_count(&f, "claude-a"), 0);

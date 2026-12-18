@@ -2,8 +2,6 @@ mod common;
 
 use common::Fixture;
 
-/// Runs the `hooks` implementer scenario on a new task until it is
-/// `in_review`, and returns the task id.
 fn task_in_review(f: &Fixture) -> String {
     let (task_id, _) = f.create_task(Fixture::SPEC_TWO_AC);
     f.dispatch(&task_id, "claude-b", "hooks", &[]);
@@ -13,7 +11,6 @@ fn task_in_review(f: &Fixture) -> String {
     task_id
 }
 
-/// Records `review_json` for `task_id` through `thoth review record`.
 fn record(f: &Fixture, task_id: &str, review_json: &str) {
     let file = f.home_path().join(format!("review-{task_id}.json"));
     std::fs::write(&file, review_json).unwrap();
@@ -24,8 +21,6 @@ fn record(f: &Fixture, task_id: &str, review_json: &str) {
         .success();
 }
 
-/// H10: two tasks rejected for the same category make that category a
-/// candidate for a check; a finding without a category is unclassified.
 #[test]
 fn retro_groups_recorded_findings_by_category_across_tasks() {
     let f = common::fixture();
@@ -42,7 +37,6 @@ fn retro_groups_recorded_findings_by_category_across_tasks() {
         {"id":"AC2","verdict":"met","evidence":["E001"]}],
         "extra_findings":[{"severity":"minor","note":"a stray TODO","evidence":["E001"]}]}}"#);
 
-    // Run from outside any repo: retro reads every registered repo.
     let elsewhere = tempfile::tempdir().unwrap();
     let out = f
         .cmd()
@@ -71,8 +65,6 @@ fn retro_groups_recorded_findings_by_category_across_tasks() {
     assert_eq!(top["findings"][0]["id"], "AC1", "{v}");
     assert_eq!(top["findings"][0]["fix_size"], "S", "{v}");
 
-    // The AC7 contract: every key, and the values that come from the task and
-    // the recorded review.
     let keys = |o: &serde_json::Value| {
         let mut k: Vec<String> = o.as_object().unwrap().keys().cloned().collect();
         k.sort();
@@ -83,11 +75,9 @@ fn retro_groups_recorded_findings_by_category_across_tasks() {
         k.sort();
         k
     };
-    // REV-2 (AC6): `blocking_findings`, `advisory_findings` and each
-    // category's `blocking` are new keys.
     assert_eq!(
         keys(&v),
-        sorted(&["days", "since", "reviews", "findings", "blocking_findings", "advisory_findings", "sizes", "categories", "provider_split", "fixed_by_behaviour"]),
+        sorted(&["days", "since", "reviews", "findings", "blocking_findings", "advisory_findings", "sizes", "categories", "provider_split", "fixed_by_behaviour", "headline", "next_commands"]),
         "{v}"
     );
     assert_eq!(
@@ -145,7 +135,6 @@ fn retro_groups_recorded_findings_by_category_across_tasks() {
     assert!(human.contains(&first) && human.contains(&second), "{human}");
 }
 
-/// H10: with nothing recorded, retro still answers, with the same keys.
 #[test]
 fn retro_with_no_state_reports_nothing() {
     let f = common::fixture();
@@ -167,7 +156,6 @@ fn retro_with_no_state_reports_nothing() {
     assert_eq!(String::from_utf8(human).unwrap().trim(), "retro: no review findings in the last 7 days");
 }
 
-/// `--days` is a whole number from 1 to 3650.
 #[test]
 fn retro_refuses_days_outside_its_range() {
     let f = common::fixture();

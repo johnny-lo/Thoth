@@ -2,8 +2,6 @@ mod common;
 
 use serde_json::Value;
 
-/// A command whose executable resolves nowhere, so these tests do not depend on
-/// what is installed. `a.txt` is a tracked file of the fixture repo.
 const CMD: &str = "nosuchexe-zz a.txt";
 
 fn json_of(out: Vec<u8>) -> Value {
@@ -93,14 +91,12 @@ fn approve_pins_the_check_and_an_edited_input_turns_it_stale() {
     assert_eq!(v["unchanged"], serde_json::json!([]));
     assert_eq!(list(&f)["checks"][0]["status"], "approved");
 
-    // the pinned commit is the main tree's HEAD
     let commit: String = f
         .state_conn()
         .query_row("SELECT approved_commit FROM checks", [], |r| r.get(0))
         .unwrap();
     assert_eq!(commit, common::git(&f.repo_path(), &["rev-parse", "HEAD"]));
 
-    // a second approve has nothing to do
     let out = f
         .cmd()
         .args(["checks", "approve", "--reason", "test approval"])
@@ -111,13 +107,11 @@ fn approve_pins_the_check_and_an_edited_input_turns_it_stale() {
         .clone();
     assert_eq!(String::from_utf8(out).unwrap().trim(), "nothing to approve");
 
-    // one byte of the input changes: stale, and the changed line is named
     std::fs::write(f.repo_path().join("a.txt"), "onf\n").unwrap();
     let l = list(&f);
     assert_eq!(l["checks"][0]["status"], "stale");
     assert_eq!(l["checks"][0]["changed"], serde_json::json!(["input=a.txt"]));
 
-    // approving again re-pins it
     let v = json_of(
         f.cmd()
             .args(["checks", "approve", "--reason", "test approval", "--json"])
@@ -151,7 +145,6 @@ fn the_human_approve_output_names_the_command_and_each_input_hash_prefix() {
     assert!(text.contains("t1"), "{text}");
     assert!(text.contains("nosuchexe-zz a.txt"), "{text}");
     assert!(text.contains("a.txt  "), "{text}");
-    // the input's sha256 is shown as its first 12 hex characters
     let line = text.lines().find(|l| l.contains("input: a.txt")).unwrap();
     let shown = line.split_whitespace().last().unwrap();
     assert_eq!(shown.len(), 12, "{line}");
@@ -179,7 +172,6 @@ fn add_refuses_bad_ids_shells_cwds_and_missing_inputs_and_writes_nothing() {
     assert_eq!(check_rows(&f), 0);
     assert!(event_types(&f).is_empty());
 
-    // the missing file is listed in the message
     let err = f
         .cmd()
         .args(["checks", "add", "ok", "--cmd", "x", "--input", "nope.txt"])
@@ -275,7 +267,6 @@ fn a_run_environment_cannot_add_approve_or_remove() {
     assert_eq!(check_rows(&f), rows_before);
     assert_eq!(event_types(&f), events_before);
     assert_eq!(list(&f)["checks"][0]["status"], "pending");
-    // reading stays allowed
     f.cmd()
         .env("THOTH_RUN_ID", "01SOMERUN")
         .args(["checks", "list"])
@@ -289,10 +280,8 @@ fn approve_run_reads_the_runs_worktree_and_needs_a_settled_run() {
     let (_task, run_id, wt) = f.seed_run("p1", common::Fixture::SPEC);
     add(&f, "t1");
 
-    // the worker changed the input inside its worktree only
     std::fs::write(wt.join("a.txt"), "worker edit\n").unwrap();
 
-    // a queued run is refused, and nothing is approved
     f.cmd()
         .args(["checks", "approve", "--run", &run_id[..10]])
         .assert()
@@ -313,7 +302,6 @@ fn approve_run_reads_the_runs_worktree_and_needs_a_settled_run() {
     );
     assert_eq!(v["approved"][0]["source"], "run");
 
-    // pinned against the worktree's bytes, so the main tree differs: stale
     let l = list(&f);
     assert_eq!(l["checks"][0]["status"], "stale");
     assert_eq!(l["checks"][0]["changed"], serde_json::json!(["input=a.txt"]));
@@ -341,8 +329,6 @@ fn a_spec_may_list_checks_and_unapproved_ones_only_warn() {
     let f = initialised();
     add(&f, "test");
     f.cmd().args(["checks", "approve", "--reason", "test approval"]).assert().success();
-    // In the catalogue but pending: a check that is not in it at all is a
-    // spec lint error (tests/spec_lint.rs), not a warning.
     add(&f, "clippy");
     let spec = r#"{"goal":"g","acceptance_criteria":["AC1: x"],"checks":["test","clippy"]}"#;
     let file = f.home_path().join("s.json");
@@ -365,7 +351,6 @@ fn a_spec_may_list_checks_and_unapproved_ones_only_warn() {
         "check clippy is not approved yet; approve it with: thoth checks approve --reason \"WHY\""
     );
 
-    // without --json the warning goes to stderr
     let err = f
         .cmd()
         .args(["task", "create", "-f"])
@@ -377,7 +362,6 @@ fn a_spec_may_list_checks_and_unapproved_ones_only_warn() {
         .clone();
     assert!(String::from_utf8(err).unwrap().contains("check clippy is not approved yet"));
 
-    // a bad list is refused
     for bad in [r#"["test","test"]"#, r#"[""]"#, r#"["Test"]"#] {
         std::fs::write(
             &file,
@@ -404,8 +388,6 @@ fn a_v2_state_db_is_upgraded_in_place_on_first_use() {
     assert_eq!(check_rows(&f), 1);
 }
 
-/// P7-1b / AC7: the runner reads the catalogue when it builds the worker's
-/// prompt; a spec that lists ids gets exactly the approved ones among them.
 #[test]
 fn the_worker_prompt_lists_the_approved_checks_the_spec_names() {
     let f = initialised();
@@ -414,7 +396,6 @@ fn the_worker_prompt_lists_the_approved_checks_the_spec_names() {
     add(&f, "unlisted");
     add(&f, "pending");
     f.cmd().args(["checks", "approve", "--reason", "test approval", "--json"]).assert().success();
-    // added after the approval: not approved, so not in the prompt
     f.cmd()
         .args(["checks", "add", "pending", "--cmd", "nosuchexe-zz b.txt", "--json"])
         .assert()
@@ -436,11 +417,8 @@ fn the_worker_prompt_lists_the_approved_checks_the_spec_names() {
     assert!(at < prompt.find("write the file `.agent/result.json`").unwrap());
 }
 
-// ---- `--exe-pin path` -------------------------------------------------------
-
 const PINME: &str = if cfg!(windows) { "pinme.exe" } else { "pinme" };
 
-/// Copies the stand-in binary `src` into `dir` as the program `pinme`.
 fn put_program(dir: &std::path::Path, src: &str) {
     std::fs::create_dir_all(dir).unwrap();
     let to = dir.join(PINME);
@@ -452,15 +430,12 @@ fn put_program(dir: &std::path::Path, src: &str) {
     }
 }
 
-/// A folder `name` under the fixture's home (outside the repo and every
-/// worktree) holding the program `pinme`, a copy of fake-claude.
 fn program_dir(f: &common::Fixture, name: &str) -> std::path::PathBuf {
     let dir = f.home_path().join(name);
     put_program(&dir, env!("CARGO_BIN_EXE_fake-claude"));
     dir
 }
 
-/// `dirs` first, then the current PATH.
 fn path_with(dirs: &[&std::path::Path]) -> std::ffi::OsString {
     let mut all: Vec<std::path::PathBuf> = dirs.iter().map(|d| d.to_path_buf()).collect();
     if let Some(p) = std::env::var_os("PATH") {
@@ -496,11 +471,9 @@ fn approved_detail(f: &common::Fixture, id: &str) -> Value {
 
 #[test]
 fn a_path_only_check_pins_the_path_and_not_the_bytes() {
-    // 1.
     let f = initialised();
     let bin = program_dir(&f, "bin");
     let path = path_with(&[&bin]);
-    // 2.
     let v = run_json(f.cmd().env("PATH", &path).args(["checks", "add", "byhash", "--cmd", "pinme --version", "--json"]));
     assert_eq!(v["exe_pin"], "hash");
     let v = run_json(f.cmd().env("PATH", &path).args([
@@ -520,7 +493,6 @@ fn a_path_only_check_pins_the_path_and_not_the_bytes() {
         .clone();
     let out = String::from_utf8(out).unwrap();
     assert!(out.contains("program pinned by path only"), "{out}");
-    // 3.
     let v = run_json(f.cmd().env("PATH", &path).args(["checks", "approve", "--reason", "test approval", "--json"]));
     assert_eq!(v["approved"].as_array().unwrap().len(), 3, "{v}");
     let l = list_with(&f, &path);
@@ -535,7 +507,6 @@ fn a_path_only_check_pins_the_path_and_not_the_bytes() {
     assert!(line.contains("exe pinned by path only"), "{line}");
     let line = human.lines().find(|l| l.starts_with("byhash  ")).expect(&human);
     assert!(!line.contains("exe pinned by path only"), "{line}");
-    // 4.
     let d = approved_detail(&f, "byhash");
     let sha = d["exe"]["sha256"].as_str().unwrap();
     assert!(sha.len() == 64 && sha.chars().all(|c| c.is_ascii_hexdigit()), "{d}");
@@ -546,7 +517,6 @@ fn a_path_only_check_pins_the_path_and_not_the_bytes() {
     let p = d["exe"]["path"].as_str().unwrap();
     assert!(std::path::Path::new(p).is_absolute(), "{d}");
     assert!(p.ends_with(PINME), "{d}");
-    // 5.
     put_program(&bin, env!("CARGO_BIN_EXE_fake-codex"));
     let l = list_with(&f, &path);
     assert_eq!(row(&l, "byhash")["status"], "stale", "{l}");
@@ -558,7 +528,6 @@ fn a_path_only_check_pins_the_path_and_not_the_bytes() {
         assert_eq!(row(&l, id)["status"], "approved", "{l}");
         assert_eq!(row(&l, id)["changed"], serde_json::json!([]), "{l}");
     }
-    // 6.
     let bin2 = program_dir(&f, "bin2");
     let l = list_with(&f, &path_with(&[&bin2]));
     assert_eq!(row(&l, "bypath")["status"], "stale", "{l}");
@@ -584,7 +553,6 @@ fn exe_pin_path_is_refused_for_in_tree_programs_worktrees_relative_paths_and_mis
         String::from_utf8(out).unwrap()
     };
     let plain = path_with(&[]);
-    // 1.
     let f = initialised();
     let (tool, body) = if cfg!(windows) { ("tool.cmd", "@echo off\r\n") } else { ("tool", "#!/bin/sh\n") };
     std::fs::write(f.repo_path().join(tool), body).unwrap();
@@ -596,34 +564,27 @@ fn exe_pin_path_is_refused_for_in_tree_programs_worktrees_relative_paths_and_mis
     let err = refused(&f, &plain, "./tool", "path");
     assert!(err.contains("--exe-pin path is refused for"), "{err}");
     assert!(err.contains("inside the repository tree"), "{err}");
-    // 2.
     let repo_bin = f.repo_path().join("bin");
     put_program(&repo_bin, env!("CARGO_BIN_EXE_fake-claude"));
     let err = refused(&f, &path_with(&[&repo_bin]), "pinme --version", "path");
     assert!(err.contains("inside the repository tree"), "{err}");
-    // 3.
     let (_task, _run, wt) = f.seed_run("p1", common::Fixture::SPEC);
     let wt_bin = wt.join("bin");
     put_program(&wt_bin, env!("CARGO_BIN_EXE_fake-claude"));
     let err = refused(&f, &path_with(&[&wt_bin]), "pinme --version", "path");
     assert!(err.contains("inside a worktree"), "{err}");
-    // 4.
     assert_eq!(f.home_path().parent(), f.repo_path().parent());
     program_dir(&f, "bin");
     let home_name = f.home_path().file_name().unwrap().to_string_lossy().into_owned();
     let rel = format!("../{home_name}/bin/pinme --version");
     let err = refused(&f, &plain, &rel, "path");
     assert!(err.contains("named by a relative path"), "{err}");
-    // 5.
     let err = refused(&f, &plain, "nosuchexe-zz a.txt", "path");
     assert!(err.contains("does not resolve"), "{err}");
-    // 6.
     let err = refused(&f, &plain, "nosuchexe-zz a.txt", "bytes");
     assert!(err.contains("--exe-pin must be hash or path"), "{err}");
-    // 7.
     assert_eq!(check_rows(&f), 0);
     assert!(event_types(&f).is_empty(), "{:?}", event_types(&f));
-    // 8.
     let v = run_json(f.cmd().env("PATH", &plain).args(["checks", "add", "t", "--cmd", "nosuchexe-zz a.txt", "--json"]));
     assert_eq!(v["exe_pin"], "hash");
     assert_eq!(check_rows(&f), 1);
@@ -634,14 +595,12 @@ fn exe_pin_path_is_refused_for_in_tree_programs_worktrees_relative_paths_and_mis
 
 #[test]
 fn re_adding_with_exe_pin_path_clears_the_approval_and_needs_a_new_one() {
-    // 1.
     let f = initialised();
     let bin = program_dir(&f, "bin");
     let path = path_with(&[&bin]);
     f.cmd().env("PATH", &path).args(["checks", "add", "pin1", "--cmd", "pinme --version"]).assert().success();
     f.cmd().env("PATH", &path).args(["checks", "approve", "--reason", "test approval", "--json"]).assert().success();
     let h1 = row(&list_with(&f, &path), "pin1")["approved_fingerprint"].as_str().unwrap().to_string();
-    // 2.
     f.cmd()
         .env("PATH", &path)
         .args(["checks", "add", "pin1", "--cmd", "pinme --version", "--exe-pin", "path", "--json"])
@@ -662,7 +621,6 @@ fn re_adding_with_exe_pin_path_clears_the_approval_and_needs_a_new_one() {
     let detail: Value = serde_json::from_str(&detail).unwrap();
     assert_eq!(detail["replaced"], true, "{detail}");
     assert_eq!(detail["exe_pin"], "path", "{detail}");
-    // 3.
     let out = f.cmd().env("PATH", &path).args(["checks", "approve", "--reason", "test approval"]).assert().success().get_output().stdout.clone();
     let out = String::from_utf8(out).unwrap();
     assert!(out.contains("exe:   ") && out.contains("(pinned by path only)"), "{out}");
@@ -673,7 +631,6 @@ fn re_adding_with_exe_pin_path_clears_the_approval_and_needs_a_new_one() {
 
 #[test]
 fn approve_refuses_a_path_only_check_whose_program_now_resolves_inside_the_repo() {
-    // 1.
     let f = initialised();
     let home_bin = program_dir(&f, "bin");
     let home_only = path_with(&[&home_bin]);
@@ -682,7 +639,6 @@ fn approve_refuses_a_path_only_check_whose_program_now_resolves_inside_the_repo(
     ]));
     assert_eq!(v["status"], "pending");
     f.cmd().env("PATH", &home_only).args(["checks", "add", "other", "--cmd", CMD]).assert().success();
-    // 2.
     let repo_bin = f.repo_path().join("bin");
     put_program(&repo_bin, env!("CARGO_BIN_EXE_fake-claude"));
     let both = path_with(&[&repo_bin, &home_bin]);
@@ -694,7 +650,6 @@ fn approve_refuses_a_path_only_check_whose_program_now_resolves_inside_the_repo(
     assert_eq!(refused.len(), 1, "{v}");
     assert_eq!(refused[0]["check_id"], "inrepo", "{v}");
     assert!(refused[0]["reason"].as_str().unwrap().contains("inside the repository tree"), "{v}");
-    // 3.
     let l = list_with(&f, &both);
     assert_eq!(row(&l, "inrepo")["status"], "pending", "{l}");
     assert_eq!(row(&l, "inrepo")["approved_at"], Value::Null, "{l}");
@@ -706,14 +661,12 @@ fn approve_refuses_a_path_only_check_whose_program_now_resolves_inside_the_repo(
     };
     assert_eq!(approvals.len(), 1, "{approvals:?}");
     assert_eq!(serde_json::from_str::<Value>(&approvals[0]).unwrap()["check_id"], "other");
-    // 4.
     let out = f.cmd().env("PATH", &both).args(["checks", "approve", "--reason", "test approval"]).assert().code(0).get_output().stdout.clone();
     let out = String::from_utf8(out).unwrap();
     assert!(out.contains("not approved inrepo:"), "{out}");
     assert!(out.contains("inside the repository tree"), "{out}");
     assert!(!out.contains("nothing to approve"), "{out}");
     assert_eq!(row(&list_with(&f, &both), "inrepo")["status"], "pending");
-    // 5.
     let v = run_json(f.cmd().env("PATH", &home_only).args(["checks", "approve", "--reason", "test approval", "--json"]));
     let approved = v["approved"].as_array().unwrap();
     assert_eq!(approved.len(), 1, "{v}");
@@ -722,9 +675,6 @@ fn approve_refuses_a_path_only_check_whose_program_now_resolves_inside_the_repo(
     assert_eq!(row(&list_with(&f, &home_only), "inrepo")["status"], "approved");
 }
 
-/// REVFIX-3 (AC4): a program inside a git worktree whose path holds a
-/// newline (outside THOTH_HOME and the repository) is still found inside a
-/// worktree, so `--exe-pin path` is refused for it.
 #[cfg(unix)]
 #[test]
 fn exe_pin_path_is_refused_inside_a_git_worktree_whose_path_holds_a_newline() {
@@ -750,8 +700,6 @@ fn exe_pin_path_is_refused_inside_a_git_worktree_whose_path_holds_a_newline() {
     assert_eq!(l["checks"], serde_json::json!([]), "the refused check was stored: {l}");
 }
 
-/// REVFIX-3 (AC4): a git without `worktree list -z` (2.31 to 2.35) refuses
-/// the option with exit 129; Thoth then reads the line listing as before.
 #[cfg(unix)]
 #[test]
 fn exe_pin_path_works_with_a_git_that_has_no_nul_worktree_listing() {
@@ -774,7 +722,6 @@ fn exe_pin_path_works_with_a_git_that_has_no_nul_worktree_listing() {
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     let bin = program_dir(&f, "bin");
-    // `.output()`, not `.assert()`: a failure must not print the whole PATH.
     let out = f
         .cmd()
         .env("PATH", path_with(&[&git_bin, &bin]))

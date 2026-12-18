@@ -1,8 +1,3 @@
-//! SMALL-11 (3): `thoth spec lint` warns when a docs or research spec lists no
-//! checks, because `verify` then runs every approved check of the repository.
-//! A warning only; no other task type gets it, and neither does a repository
-//! whose check catalogue is empty.
-
 mod common;
 
 use common::Fixture;
@@ -25,7 +20,6 @@ fn write_spec(f: &Fixture, name: &str, contents: &str) -> PathBuf {
     p
 }
 
-/// `spec lint FILE --json`: (exit code, document).
 fn lint(f: &Fixture, contents: &str) -> (i32, Value) {
     let file = write_spec(f, "spec-under-lint.json", contents);
     let out = f.cmd().args(["spec", "lint"]).arg(&file).arg("--json").output().unwrap();
@@ -79,7 +73,6 @@ fn a_docs_or_research_spec_without_checks_gets_a_warning_and_still_passes() {
 #[test]
 fn no_warning_with_a_listed_check_for_another_task_type_or_before_any_check_exists() {
     let f = initialized();
-    // the catalogue is still empty: nothing for verify to run by accident
     let (code, v) = lint(&f, &spec(json!({"task_type": "docs"})));
     assert_eq!((code, hits(&v).len()), (0, 0), "{v}");
 

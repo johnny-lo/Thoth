@@ -1,11 +1,3 @@
-//! DT-3: the shared records folder. Every computer writes only its own
-//! `NAME.jsonl` there, one line per run, regenerated whole; `thoth models`
-//! reads the other computers' files. Always the fakes and a temporary
-//! THOTH_HOME; nothing here reaches a real harness or the network.
-//!
-//! The helpers are copies of tests/launch_choice.rs's, because those files
-//! are not modules.
-
 mod common;
 
 use common::Fixture;
@@ -15,8 +7,6 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-
-// --- copied from tests/launch_choice.rs -----------------------------------------
 
 fn init() -> Fixture {
     let f = common::fixture();
@@ -28,8 +18,6 @@ fn json_out(c: &mut assert_cmd::Command) -> Value {
     let out = c.assert().success().get_output().stdout.clone();
     serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap()
 }
-
-// --- this file's own -----------------------------------------------------------
 
 fn records_dir(f: &Fixture) -> PathBuf {
     let dir = f.home_path().join("records");
@@ -58,8 +46,6 @@ fn read_lines(path: &Path) -> Vec<Value> {
         .collect()
 }
 
-/// Rereads `path` every 250 ms until `pred` holds. The runner exports after it
-/// has settled the run, so `wait` can return before the file is written.
 fn poll_lines(path: &Path, pred: impl Fn(&[Value]) -> bool, secs: u64) -> Vec<Value> {
     let deadline = Instant::now() + Duration::from_secs(secs);
     loop {
@@ -129,7 +115,6 @@ fn run_dir(f: &Fixture, run_id: &str) -> PathBuf {
     f.home_path().join("repos").join(f.repo_id()).join("runs").join(run_id)
 }
 
-/// The local data of tests (g) and (h): one reviewed implementer run.
 fn insert_local_history(f: &Fixture) {
     let conn = f.state_conn();
     insert_task(&conn, "t1", "local task", r#"{"task_type":"code","difficulty":"high"}"#, "normal");
@@ -157,13 +142,11 @@ fn insert_local_history(f: &Fixture) {
     .unwrap();
 }
 
-/// Every key of a v2 line: v1's list without `recommended`, `deviates` and
-/// `exempt` (RJ-3), nothing added.
-const LINE_KEYS: [&str; 27] = [
+const LINE_KEYS: [&str; 28] = [
     "v", "machine", "repo_id", "repo", "run_id", "task_id", "task_title", "attempt", "role",
     "profile", "provider", "harness", "model", "effort_requested", "effort", "task_type",
     "difficulty", "risk", "status", "interrupted_reason", "exit_code", "started_at", "ended_at",
-    "verdict", "tokens", "quota", "reason",
+    "verdict", "tokens", "quota", "reason", "task_disposition",
 ];
 
 fn keys_of(line: &Value) -> Vec<String> {
@@ -178,7 +161,6 @@ fn line_keys() -> Vec<String> {
     keys
 }
 
-/// A complete line as another computer would have written it.
 fn remote_line(run_id: &str, machine: &str, profile: &str) -> Value {
     json!({
         "v": 2, "machine": machine, "repo_id": "deadbeef0000", "repo": "Thoth",
@@ -196,7 +178,6 @@ fn remote_line(run_id: &str, machine: &str, profile: &str) -> Value {
     })
 }
 
-/// The same line as a computer whose thoth is not rebuilt yet writes it (v1).
 fn remote_line_v1(run_id: &str, machine: &str, profile: &str) -> Value {
     let mut line = remote_line(run_id, machine, profile);
     line["v"] = json!(1);
@@ -213,19 +194,11 @@ fn write_jsonl(path: &Path, lines: &[String]) {
     fs::write(path, text).unwrap();
 }
 
-// (a) the two settings ------------------------------------------------------------
-
 #[test]
 fn the_two_settings_are_listed_validated_and_overridden_by_env() {
     let f = init();
     let list = json_out(f.cmd().args(["config", "list", "--json"]));
     let settings = list["settings"].as_array().unwrap();
-    // RJ-2 added `arena-url` after `aa-url`, and SMALL-9a
-    // `quota-reserve-percent` after `live-quota-timeout-ms`: the two records
-    // settings two places later. AUTO-1a added `verify-slots` last, which
-    // moves nothing here.
-    // AUTO-1a: no hard-coded total (verify-slots was added last); every key
-    // is listed once.
     let keys: std::collections::BTreeSet<&str> = settings.iter().map(|s| s["key"].as_str().unwrap()).collect();
     assert_eq!(keys.len(), settings.len(), "{list}");
     assert_eq!(settings[12]["key"], "machine-name");
@@ -268,7 +241,10 @@ fn the_two_settings_are_listed_validated_and_overridden_by_env() {
     assert_eq!(v["value"], "host-1.local", "{v}");
     assert_eq!(v["previous"], Value::Null, "{v}");
     let v = json_out(f.cmd().args(["config", "get", "machine-name", "--json"]));
-    assert_eq!(v, json!({"key": "machine-name", "value": "host-1.local"}));
+    assert_eq!(
+        v,
+        json!({"key": "machine-name", "value": "host-1.local", "headline": v["headline"], "next_commands": []})
+    );
 
     let v = json_out(
         f.cmd()
@@ -303,8 +279,6 @@ fn the_two_settings_are_listed_validated_and_overridden_by_env() {
     assert_eq!(v["value"], "unset", "{v}");
     assert_eq!(v["source"], "default", "{v}");
 }
-
-// (b) the refusals ----------------------------------------------------------------
 
 #[test]
 fn export_refuses_when_unset_missing_or_inside_a_run() {
@@ -345,8 +319,6 @@ fn export_refuses_when_unset_missing_or_inside_a_run() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("THOTH_RUN_ID"));
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
 }
-
-// (c) the whole history, in a fixed shape -----------------------------------------
 
 #[test]
 fn export_regenerates_the_whole_history_in_a_fixed_shape() {
@@ -400,7 +372,6 @@ fn export_regenerates_the_whole_history_in_a_fixed_shape() {
         [r#"{"window":"five_hour","points":1.5,"seven_day":{"points":0.5},"reliable":true,"unreliable_reasons":[],"source":"claude_stream"}"#],
     )
     .unwrap();
-    // RJ-3: the shape `LaunchChoice::detail` writes since RJ-1, with --reason
     conn.execute(
         "INSERT INTO events(ts,task_id,run_id,type,detail) VALUES('2026-01-01T02:00:00Z','t2','r3','launch_choice',?1)",
         [r#"{"role":"implementer","source":"dispatch","task_type":null,"difficulty":null,"risk":"low","actual":{"profile":"codex-a","model":"gpt-5.6-luna","effort_requested":null,"effort":null},"inherited":{"model":false,"effort":false},"previous_run":"r2","reason":"claude-a is out of quota","require_reason":false}"#],
@@ -423,13 +394,10 @@ fn export_regenerates_the_whole_history_in_a_fixed_shape() {
     let order: Vec<&str> = lines.iter().map(|l| l["run_id"].as_str().unwrap()).collect();
     assert_eq!(order, ["r1", "r2", "r3", "rv"]);
 
-    // RJ-3: every line has exactly v1's keys less the three about a
-    // recommendation; none of the launch_choice-only keys is added
     for line in &lines {
         assert_eq!(keys_of(line), line_keys(), "{line}");
     }
 
-    // r1's launch_choice is a DT-2 one: its reason is read, the old keys are not
     let r1 = line_of(&lines, "r1");
     assert_eq!(r1["v"], 2);
     assert_eq!(r1["machine"], "alpha");
@@ -480,7 +448,6 @@ fn export_regenerates_the_whole_history_in_a_fixed_shape() {
         json!({"input": null, "cache_read": null, "cache_write": null, "output": null, "reasoning": null, "total": null})
     );
     assert_eq!(r2["quota"], Value::Null);
-    // no launch_choice at all (a run from before DT-2)
     assert_eq!(r2["reason"], Value::Null);
     assert_eq!(r2["task_title"], "second");
 
@@ -495,7 +462,6 @@ fn export_regenerates_the_whole_history_in_a_fixed_shape() {
     assert_eq!(r3["harness"], "codex");
     assert_eq!(r3["model"], "gpt-5.6-luna");
     assert_eq!(r3["attempt"], 2);
-    // an RJ-1 launch_choice: the reason given with --reason
     assert_eq!(r3["reason"], "claude-a is out of quota");
 
     for line in &lines {
@@ -527,8 +493,6 @@ fn export_regenerates_the_whole_history_in_a_fixed_shape() {
     assert!(dir.join("env-box.jsonl").exists());
 }
 
-// (d) the runner writes the file when a run ends ----------------------------------
-
 #[test]
 fn the_runner_writes_the_file_when_a_run_ends() {
     let f = init();
@@ -536,8 +500,6 @@ fn the_runner_writes_the_file_when_a_run_ends() {
     f.add_profile("claude-a");
     let dir = records_dir(&f);
     set_records(&f, &dir, "beta");
-    // RJ-1: the launch_choice event records the labels as written, so the
-    // task carries them
     let mut spec: Value = serde_json::from_str(Fixture::SPEC_TWO_AC).unwrap();
     spec["task_type"] = json!("code");
     spec["difficulty"] = json!("normal");
@@ -579,8 +541,6 @@ fn the_runner_writes_the_file_when_a_run_ends() {
     assert_eq!(l["quota"]["source"], "claude_stream");
     assert_eq!(l["quota"]["five_hour_points"], Value::Null);
     assert_eq!(l["quota"]["seven_day_points"], Value::Null);
-    // RJ-3: the line carries the reason given with --reason, and no key
-    // about a recommendation
     assert_eq!(l["v"], 2);
     assert_eq!(l["reason"], "tests are many");
     assert_eq!(keys_of(l), line_keys(), "{l}");
@@ -614,11 +574,6 @@ fn the_runner_writes_the_file_when_a_run_ends() {
     assert_eq!(rv["quota"]["reliable"], true);
 }
 
-/// REVFIX-2 (AC2 d): a run of an ordinary state directory (not one thoth demo
-/// made) still gets what the systemd user manager holds: a records folder and
-/// machine name only the manager has (a `systemd-run` first on PATH adds them
-/// before its own arguments) receive its line. claude-bin is stored, so a
-/// runner without THOTH_CLAUDE_BIN would still start fake-claude.
 #[cfg(target_os = "linux")]
 #[test]
 fn an_ordinary_runner_still_gets_the_user_managers_records_folder() {
@@ -668,8 +623,6 @@ fn an_ordinary_runner_still_gets_the_user_managers_records_folder() {
     assert_eq!(l["role"], "implementer", "{l}");
 }
 
-// (e) review record updates the file ----------------------------------------------
-
 #[test]
 fn review_record_updates_the_file() {
     let f = init();
@@ -702,8 +655,6 @@ fn review_record_updates_the_file() {
     assert_eq!(lines[0]["verdict"], "REJECT");
     assert_eq!(f.task_status(&task), "reject");
 }
-
-// (f) an export failure does not touch the run ------------------------------------
 
 #[test]
 fn an_export_failure_does_not_touch_the_run() {
@@ -747,8 +698,6 @@ fn an_export_failure_does_not_touch_the_run() {
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("is not a directory"));
 }
-
-// (g) thoth models merges the other computers' files ------------------------------
 
 #[test]
 fn models_merges_the_other_machines_files() {
@@ -794,7 +743,6 @@ fn models_merges_the_other_machines_files() {
         .iter()
         .find(|m| m["model"] == "sonnet")
         .unwrap();
-    // RJ-3 (AC10): the JSON has no pass or reject counts
     assert_eq!(
         sonnet["thoth"],
         json!({"implementer_runs": 2, "reviewed": 2}),
@@ -834,9 +782,6 @@ fn models_merges_the_other_machines_files() {
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
 }
 
-/// Review finding on (g): a blank or whitespace-only line does not parse as a
-/// line, so it counts as skipped; and the machine of `NAME.jsonl` is the file
-/// name minus one `.jsonl`, so `foo.jsonl.jsonl` belongs to `foo.jsonl`.
 #[test]
 fn blank_lines_count_as_skipped_and_only_one_suffix_is_removed_from_a_name() {
     let f = init();
@@ -864,9 +809,6 @@ fn blank_lines_count_as_skipped_and_only_one_suffix_is_removed_from_a_name() {
     );
 }
 
-/// RJ-3: a computer whose thoth is not rebuilt yet still writes v1 lines;
-/// they are read (their old keys ignored), and a version this thoth does not
-/// know is skipped.
 #[test]
 fn a_v1_line_is_read_and_an_unknown_version_is_skipped() {
     let f = init();
@@ -895,8 +837,6 @@ fn a_v1_line_is_read_and_an_unknown_version_is_skipped() {
     }
 }
 
-// (h) without records-dir nothing changes -----------------------------------------
-
 #[test]
 fn without_records_dir_nothing_changes() {
     let f = init();
@@ -923,7 +863,6 @@ fn without_records_dir_nothing_changes() {
         .iter()
         .find(|m| m["model"] == "sonnet")
         .unwrap();
-    // RJ-3 (AC10): the JSON has no pass or reject counts
     assert_eq!(
         sonnet["thoth"],
         json!({"implementer_runs": 1, "reviewed": 1}),
@@ -938,8 +877,6 @@ fn without_records_dir_nothing_changes() {
     assert!(!String::from_utf8_lossy(&out.stdout).contains("records:"));
 }
 
-// (i) doctor reports the records dir ----------------------------------------------
-
 const SHELL_VARS: [&str; 7] = [
     "MSYSTEM",
     "SHLVL",
@@ -950,9 +887,6 @@ const SHELL_VARS: [&str; 7] = [
     "THOTH_LANG",
 ];
 
-/// Copied from tests/doctor.rs: `init`, profile `claude-a` and an approved
-/// check once per fixture, then a `doctor` command with the fakes, a thoth
-/// plugin of this version and a clean shell environment.
 fn healthy_base(f: &Fixture) -> assert_cmd::Command {
     if !f.state_db().exists() {
         f.cmd().arg("init").assert().success();

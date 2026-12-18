@@ -81,15 +81,10 @@ fn snapshot(root: &Path) -> Vec<(String, u64, std::time::SystemTime)> {
     out
 }
 
-/// RJ-2: without a key `--refresh` still runs (exit 0): it says the two keyed
-/// sources were skipped and fetches Agent Arena, which needs none; here curl
-/// cannot start, so that only warns and nothing is written.
 #[test]
 fn t1_refresh_without_key_skips_keyed_sources_and_touches_nothing() {
     let f = setup();
     let empty = tempfile::tempdir().unwrap();
-    // SQLite's -wal / -shm sidecars of the read-only open that now follows
-    // the refresh are not files Thoth writes (as `snapshot` treats them).
     let names = |f: &Fixture| -> Vec<String> {
         let mut v: Vec<String> = fs::read_dir(f.home_path())
             .unwrap()
@@ -264,8 +259,6 @@ fn refresh_freshness_messages_only_name_attempted_sources() {
     assert!(!text.contains("AI Stupid Level updates roughly hourly"));
 }
 
-/// RJ-2: an alias that never ran has no name to look up: `score_name` and
-/// `aa` are null; there is no hard-coded alias table to fall back to.
 #[test]
 fn claude_aa_name_uses_newest_harness_init_across_repos_and_nothing_without_a_run() {
     let f = setup();
@@ -440,9 +433,6 @@ fn t2_models_without_refresh_needs_no_key_or_curl() {
     assert_eq!(v["source"]["name"], "AI Stupid Level");
 }
 
-/// RJ-2: a Claude alias is looked up under the model its newest
-/// `harness_init` reported (date suffix removed), so the two aliases that are
-/// to match a score get one run each; `haiku` never ran and has none.
 #[test]
 fn t3_refresh_maps_v1_scores_and_never_leaks_key() {
     let f = setup();
@@ -562,10 +552,6 @@ fn t6_legacy_cache_is_unavailable_and_named_in_plain_output() {
         .stdout(predicates::str::contains("--refresh"));
 }
 
-/// SMALL-16 (DT-6): a model-scores.json that is not an AI Stupid Level v1
-/// cache gets the one line that says so, not that line and a second one
-/// saying nothing is cached. A missing cache still gets the stale line, and
-/// the other sources' stale lines do not change.
 #[test]
 fn a_cache_with_the_wrong_schema_gets_one_message() {
     const STALE: &str = "stale: no AI Stupid Level scores cached";
@@ -588,7 +574,6 @@ fn a_cache_with_the_wrong_schema_gets_one_message() {
     assert_eq!(wrong.lines().filter(|l| *l == message).count(), 1, "{wrong}");
     assert!(!wrong.contains(STALE), "{wrong}");
     assert_eq!(others(&wrong), others(&missing), "{wrong}");
-    // --json says what it said: no usable cache
     let v = output(&f);
     assert_eq!(v["cache"]["present"], false, "{v}");
     assert_eq!(v["cache"]["stale"], true, "{v}");
@@ -718,8 +703,6 @@ fn thoth_counts_runs_reviewed_pass_and_reject() {
     c.execute("INSERT INTO runs (run_id, role, account, model, status) VALUES ('r1','implementer','claude-a','sonnet','completed'),('r2','implementer','claude-a','sonnet','completed'),('r3','reviewer','claude-a','sonnet','completed')", []).unwrap();
     c.execute("INSERT INTO reviews (review_id,target_run_id,verdict,findings,created_at) VALUES (?1,'r1','PASS','{}','2026-01-01T00:00:00Z'),(?2,'r1','REJECT','{}','2026-01-02T00:00:00Z')", params!["v1", "v2"]).unwrap();
     let v = output(&f);
-    // RJ-3 (AC10): the JSON has no pass or reject counts; the human output
-    // still prints them
     assert_eq!(
         v["profiles"][0]["models"][1]["thoth"],
         json!({"implementer_runs":2,"reviewed":1})
@@ -731,7 +714,6 @@ fn plain(f: &Fixture) -> String {
     String::from_utf8(f.cmd().args(["models"]).assert().success().get_output().stdout.clone()).unwrap()
 }
 
-/// Every key anywhere in `v`, objects and arrays walked all the way down.
 fn all_keys(v: &Value, out: &mut Vec<String>) {
     match v {
         Value::Object(map) => {
@@ -745,9 +727,6 @@ fn all_keys(v: &Value, out: &mut Vec<String>) {
     }
 }
 
-/// RJ-3 (AC10): with reviewed runs on this computer and on another one, no
-/// pass, reject, pass rate or verdict reaches the commander through
-/// `thoth models --json` (the same document as MCP `thoth_models`).
 #[test]
 fn models_json_carries_no_pass_reject_or_verdict_anywhere() {
     let f = setup();
@@ -777,7 +756,6 @@ fn models_json_carries_no_pass_reject_or_verdict_anywhere() {
     f.cmd().args(["config", "set", "machine-name", "alpha"]).assert().success();
 
     let v = output(&f);
-    // the fixture really reached the document: both computers, both runs
     assert_eq!(v["records"]["files"][0]["lines"], 1, "{v}");
     assert_eq!(v["decision_table"]["summary"]["machines"], 2, "{v}");
     assert_eq!(v["decision_table"]["choices"].as_array().unwrap().len(), 3, "{v}");
@@ -788,7 +766,6 @@ fn models_json_carries_no_pass_reject_or_verdict_anywhere() {
     for banned in ["pass", "reject", "pass_rate", "verdict"] {
         assert!(!keys.iter().any(|k| k == banned), "{banned} in {v}");
     }
-    // the human output still prints them
     assert!(plain(&f).contains("PASS 1 REJECT 1"));
 }
 
@@ -843,8 +820,6 @@ fn thoth_breakdown_groups_specs_usage_and_latest_quota() {
     assert_eq!(null_group["implementer_runs"], 1);
     assert_eq!(null_group["completed"], 1);
     assert_eq!(null_group["reviewed"], 0);
-    // RJ-3 (AC10): no pass or reject counts in the JSON; the labelled
-    // groups' counts are checked in the human output below
     assert!(null_group.get("pass").is_none());
     assert!(null_group.get("reject").is_none());
     assert_eq!(null_group["input_tokens"], 1);

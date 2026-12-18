@@ -40,10 +40,6 @@ fn profile_add_then_list_shows_the_profile() {
         .stdout(predicate::str::contains("\"status\":\"active\""))
         .stdout(predicate::str::contains("\"harness\":\"claude-code\""));
 
-    // The stored path becomes CLAUDE_CONFIG_DIR for the worker, so it must be the
-    // plain path, not the `\\?\` verbatim form std::fs::canonicalize returns on
-    // Windows - otherwise it would not match what `claude auth status --json`
-    // reports for the same directory.
     let g = rusqlite::Connection::open(home.path().join("global.db")).unwrap();
     let stored: String = g
         .query_row(
@@ -174,7 +170,6 @@ fn profile_set_config_dir_repoints_an_existing_profile() {
         "stored path must resolve to the new dir"
     );
 
-    // Unknown profile and missing directory both fail and leave the row alone.
     thoth(home.path())
         .args(["profile", "set-config-dir", "nope"])
         .arg(&new)

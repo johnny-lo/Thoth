@@ -1,10 +1,3 @@
-//! Adapter for Antigravity CLI (`agy`) 1.2.12. Stream and transcript shapes
-//! are pinned by the real recordings under `tests/fixtures/antigravity`.
-//! AGY-1 (agy 1.4.4): the tool names moved (`read_file` for `view_file`) while
-//! the stream's `init.tools` still lists the old ones, so the allow-lists hold
-//! both generations and `init.tools` is only recorded; `--effort` is passed
-//! through unless the model name carries its level.
-
 pub mod hook;
 mod launch;
 
@@ -16,18 +9,12 @@ use crate::db::state;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
-/// The `profiles.harness` value.
 pub const HARNESS_NAME: &str = "antigravity";
 
-/// SMALL-16: where the runner puts an agy prompt too long for the command
-/// line, relative to the run's working directory: `.agent/prompt.md` for an
-/// implementer, `.agent/review-input/prompt.md` for a reviewer or a spec
-/// reviewer (the input folder the reviewer already reads).
 pub fn prompt_file_path(is_review: bool) -> &'static str {
     if is_review { ".agent/review-input/prompt.md" } else { ".agent/prompt.md" }
 }
 
-/// The `-p` value that stands in for a prompt written to `path`.
 pub fn prompt_file_instruction(path: &str) -> String {
     format!(
         "Your full instructions are in the file {path}. Read that whole file with your file tool \
@@ -35,25 +22,20 @@ pub fn prompt_file_instruction(path: &str) -> String {
     )
 }
 
-/// The registry entry (`adapter::HARNESSES`).
 pub const HARNESS: Harness = Harness {
     name: HARNESS_NAME,
     adapter: || Box::new(AntigravityAdapter::from_env()),
     bin: agy_bin,
 };
 
-/// The Antigravity CLI executable. Tests override it with `fake-agy`.
 pub fn agy_bin() -> String {
     crate::commands::settings::effective("agy-bin")
 }
 
-/// agy's own data directory for this machine user: `.gemini/antigravity-cli`
-/// under `USERPROFILE`, else `HOME`. One agy account per machine user.
 pub fn fixed_config_dir() -> Result<PathBuf> {
     fixed_config_dir_from(&|k| std::env::var(k).ok())
 }
 
-/// `fixed_config_dir` with the environment passed in, for tests.
 pub fn fixed_config_dir_from(get: &dyn Fn(&str) -> Option<String>) -> Result<PathBuf> {
     let home = crate::config::home_dir_from(&|k| get(k).map(std::ffi::OsString::from))
         .ok_or_else(|| anyhow::anyhow!("neither USERPROFILE nor HOME is set, so agy's directory is unknown"))?;
@@ -70,10 +52,6 @@ impl AntigravityAdapter {
     }
 }
 
-/// The names a Claude alias, an empty name or a codex model is refused with.
-/// MODELS-1: agy's own list is not written down here any more; it comes from
-/// `agy models` on every login check and is stored on the profile, and
-/// `known_models` is that stored list (or the sentence saying none is stored).
 pub fn check_model(profile_id: &str, model: &str, known_models: &str) -> Result<()> {
     let normalized = model.trim().to_lowercase();
     if normalized.is_empty() || matches!(normalized.as_str(), "haiku" | "sonnet" | "opus" | "fable") {
@@ -85,12 +63,6 @@ pub fn check_model(profile_id: &str, model: &str, known_models: &str) -> Result<
     Ok(())
 }
 
-/// MODELS-1: the model list in `agy models`' stdout. Every line holding a TAB
-/// is one model: the text before the first TAB, trimmed, is the id (kept only
-/// when it is not empty and has no whitespace), the rest, trimmed, the display
-/// name (the id when empty). Lines without a TAB (`Fetching available
-/// models...`, blank lines) are skipped; a repeated id keeps its first line;
-/// the order is agy's. CRLF endings are trimmed away with the rest.
 pub fn parse_models(stdout: &str) -> Vec<ModelEntry> {
     let mut out: Vec<ModelEntry> = Vec::new();
     for line in stdout.lines() {
@@ -111,17 +83,6 @@ pub fn parse_models(stdout: &str) -> Vec<ModelEntry> {
     out
 }
 
-/// The agy tools an implementer may call when `dispatch` is given the default
-/// `--allowed-tools` (scope G2): shell, read, write and finishing tools, and
-/// nothing that reaches the network or starts a subagent.
-///
-/// AGY-1: agy 1.4.4 renamed its file tools without a changelog entry
-/// (`view_file` became `read_file`, parameter `Path`; `write_file` and
-/// `edit_file` are read from the binary's source file names and still to be
-/// confirmed on a real run). The old names stay beside the new ones: this is
-/// an allow-list, so a name agy no longer has grants nothing, while a machine
-/// still on agy 1.4.2 keeps working. Names come only from a recorded hook
-/// payload, agy's own `init.tools`, or the tool source files in agy.exe.
 pub const AGY_IMPLEMENTER_TOOLS: &[&str] = &[
     "run_command", "command_status", "send_command_input", "read_file", "view_file", "list_dir",
     "find_by_name", "grep_search", "write_file", "edit_file", "write_to_file",
@@ -129,29 +90,13 @@ pub const AGY_IMPLEMENTER_TOOLS: &[&str] = &[
     "wait_5_seconds",
 ];
 
-/// The agy tools a research task's worker or source checker gets on top of its list
-/// (RES-1a): web search and reading one URL. Never `browser_subagent` or
-/// `invoke_subagent`, which start a subagent outside the tool lock.
 pub const AGY_RESEARCH_TOOLS: &[&str] = &["search_web", "read_url_content"];
 
-/// The agy tools a reviewer may call (scope G2b): reading and finishing only.
-/// No shell at all, so it cannot run thoth, git or a redirect, and no tool
-/// that writes a file. AGY-1: `read_file` (agy 1.4.4) beside `view_file`
-/// (1.4.2 and before); a write, edit, shell, subagent, task or message name
-/// must never be added here, new or old.
 pub const AGY_REVIEWER_TOOLS: &[&str] = &[
     "read_file", "view_file", "list_dir", "find_by_name", "grep_search", "finish", "wait",
     "wait_5_seconds",
 ];
 
-/// AGY-1: every agy tool name Thoth knows of, for telling a renamed tool
-/// from a merely disallowed one in the tool lock's denial (`hook.rs`). The
-/// 57 names of the recorded 1.2.x `init.tools`
-/// (`tests/fixtures/antigravity/e5-worktree-edit-commit-stream.jsonl`), the
-/// three agy added to that list later (`run_workflow`,
-/// `list_plugin_accounts`, `search_marketplace`), and the 1.4.4 file tools
-/// (`read_file`, `write_file`, `edit_file`). Recognition only: it never
-/// produces or widens an allow-list.
 pub const AGY_KNOWN_TOOLS: &[&str] = &[
     "ask_custom_permission", "ask_permission", "ask_question", "browser_click_element",
     "browser_drag_pixel_to_pixel", "browser_get_dom", "browser_get_network_request",
@@ -171,21 +116,14 @@ pub const AGY_KNOWN_TOOLS: &[&str] = &[
     "read_file", "write_file", "edit_file",
 ];
 
-/// AGY-1: whether `tool` is a name Thoth knows (an exact match in
-/// `AGY_KNOWN_TOOLS`). Says nothing about whether it is allowed.
 pub fn is_known_tool(tool: &str) -> bool {
     AGY_KNOWN_TOOLS.contains(&tool)
 }
 
-/// The hook's policy, beside the worktree's other control-plane files.
 pub const POLICY_FILE: &str = "agy-hook.json";
-/// One line per denied tool call, appended by `thoth hook --agy-pre`.
 pub const DENIALS_FILE: &str = "agy-hook-denials.jsonl";
-/// agy's hooks.json maps each hook name to its event config (scope §1 E4).
 pub const HOOK_NAME: &str = "thoth-tool-lock";
 
-/// What `runs.allowed_tools` holds for an antigravity run: the implementer
-/// list for the clap default (which names Claude's tools), else the string given.
 pub fn stored_allowed_tools(given: &str) -> String {
     if given == crate::cli::DEFAULT_ALLOWED_TOOLS {
         AGY_IMPLEMENTER_TOOLS.join(",")
@@ -194,17 +132,10 @@ pub fn stored_allowed_tools(given: &str) -> String {
     }
 }
 
-/// `runs.allowed_tools` as the policy's list: split on `,`, trimmed, no empties.
 pub fn policy_tools(stored: &str) -> Vec<String> {
     stored.split(',').map(str::trim).filter(|t| !t.is_empty()).map(String::from).collect()
 }
 
-/// The hook command string for hooks.json. Non-Windows: the quoted thoth path
-/// plus ` hook --agy-pre`. Windows: agy 1.2.14 cannot run a hook command that
-/// starts with a quoted program (every tool call errors, and agy ends with the
-/// misleading `invalid UTF-8`), nor any path containing a space, so the path
-/// goes in unquoted; a path with whitespace is first turned into its 8.3 short
-/// path and refused if it still has whitespace.
 #[cfg(not(windows))]
 pub fn agy_hook_command(thoth_exe: &Path) -> Result<String> {
     Ok(format!("\"{}\" hook --agy-pre", thoth_exe.display()))
@@ -235,14 +166,16 @@ pub fn agy_hook_command(thoth_exe: &Path) -> Result<String> {
     Ok(format!("{exe} hook --agy-pre"))
 }
 
-/// The 8.3 short form of an existing path, or `None` when Windows has none
-/// (missing file, or short names are disabled on that volume).
 #[cfg(windows)]
 fn windows_short_path(path: &Path) -> Option<String> {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     // SAFETY: `wide` is NUL-terminated; the buffer length passed matches `buf`.
+    // `wide` and `buf` are local vectors that outlive the calls using them.
+    // The first call passes a null buffer with length zero, which
+    // GetShortPathNameW documents as a size query: it writes nothing and
+    // returns the length needed, terminating NUL included.
     unsafe {
         let needed = GetShortPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0);
         if needed == 0 {
@@ -258,9 +191,6 @@ fn windows_short_path(path: &Path) -> Option<String> {
     }
 }
 
-/// Writes `<worktree>/.agents/hooks.json`, whose one PreToolUse handler runs
-/// `thoth hook --agy-pre` for every tool. The command carries exactly one
-/// token, the absolute thoth path (see `agy_hook_command` for the quoting).
 pub fn write_agy_hooks(worktree: &Path, thoth_exe: &Path) -> Result<PathBuf> {
     let dir = worktree.join(".agents");
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -279,12 +209,6 @@ pub fn write_agy_hooks(worktree: &Path, thoth_exe: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Writes `<worktree>/.agent/agy-hook.json` for this launch and removes the
-/// previous launch's denials, so the runner reads only this launch's. A row
-/// still holding Claude's default names (dispatched before G2a) gets the
-/// implementer list, as `stored_allowed_tools` would have stored. `role` is
-/// the run's role; a reviewer row holds `AGY_REVIEWER_TOOLS`, never the
-/// Claude default, so the mapping never widens it.
 pub fn write_agy_policy(worktree: &Path, run_id: &str, role: &str, allowed_tools: &str) -> Result<PathBuf> {
     let dir = worktree.join(".agent");
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -305,9 +229,6 @@ pub fn write_agy_policy(worktree: &Path, run_id: &str, role: &str, allowed_tools
     Ok(path)
 }
 
-/// The reviewer's prompt (scope G2b). The input and rules are the codex
-/// reviewer's; what differs is the toolbox: no shell and no write tool, so it
-/// reads with its file tools and answers through `--json-schema`.
 pub fn build_review_prompt(
     task_id: &str,
     spec: &crate::spec::TaskSpec,
@@ -332,7 +253,6 @@ pub fn build_review_prompt(
     s.push_str(&format!("The whole stored output behind each code in the index is in {input}/evidence/<CODE>.txt (for example {input}/evidence/E001.txt). Open them with your file-viewing tool, and read the worktree's own files to check the code itself.\n"));
     s.push_str(&crate::review_json::result_file_line(input));
     s.push_str("Do not run thoth: you have no shell to run it with, and everything it would show you is already in those files.\n");
-    // RVI-1: what the delivered result and a silent check do and do not prove.
     s.push_str(&crate::review_json::delivery_and_checks_section(input, &spec.checks));
 
     s.push_str("\n## Rules\n");
@@ -346,14 +266,9 @@ pub fn build_review_prompt(
     }
     s.push_str("2. Judge every acceptance criterion exactly once, as met or unmet. Every met criterion must cite at least one code from the packet's evidence index; an unmet one needs a code or a note saying what is missing. Do not invent codes.\n");
     s.push_str("3. Do not trust the implementer's summary or claims. A claim is not evidence.\n");
-    // REV-1 (AC2): only a blocking finding is a reason to REJECT; the same
-    // rule text for all three harnesses.
     s.push_str(&format!("4. {}\n", crate::review_json::VERDICT_RULE));
     s.push_str(&format!("5. {}\n", crate::review_json::INTERFACE_TEST_RULE));
-    // TESTS-1 (AC6): the whole suite is the control plane's verify row, not
-    // something the implementer proves itself.
     s.push_str(&format!("6. {}\n", crate::review_json::SUITE_EVIDENCE_RULE));
-    // REV-3 (AC2): a required check that did not run blocks.
     s.push_str(&format!("7. {}\n", crate::review_json::REQUIRED_CHECKS_RULE));
 
     s.push_str("\n## Output\n");
@@ -375,12 +290,6 @@ fn string(v: &serde_json::Value) -> Option<String> {
     v.as_str().filter(|s| !s.is_empty()).map(String::from)
 }
 
-/// AGY-1 (AC3): the tool list agy's `init` line reports, kept as written
-/// (order, repeats and the exact strings) so the `harness_init` event can
-/// record it. Missing, null, not an array, or any element not a string is
-/// `None`; an empty array is `Some([])`. The list is a record, never a
-/// permission list: agy 1.4.4 still reports the pre-rename names here while
-/// its model calls `read_file`.
 pub fn init_tools(v: &serde_json::Value) -> Option<Vec<String>> {
     v.as_array()?
         .iter()
@@ -388,7 +297,6 @@ pub fn init_tools(v: &serde_json::Value) -> Option<Vec<String>> {
         .collect()
 }
 
-/// agy's `--print-timeout` value: the run's limit plus 300 s, in seconds.
 fn print_timeout(timeout_seconds: i64) -> String {
     format!("{}s", timeout_seconds.max(0) + 300)
 }
@@ -397,31 +305,18 @@ impl HarnessAdapter for AntigravityAdapter {
     fn build_command(&self, req: &LaunchRequest<'_>) -> CommandPlan {
         let mut args = vec!["-p".into(), req.prompt.clone(), "--output-format".into(),
             "stream-json".into(), "--model".into(), req.model.into()];
-        // AGY-1: agy's own `--effort`, right after the model, unless the
-        // model name already carries that level (`gemini-3.8-flash-high`):
-        // agy refuses the pair with `--model X conflicts with --effort=Y`.
-        // Same for a fresh run, a resume, a reviewer and a spec reviewer.
         let carried = super::effort::carried_level(HARNESS_NAME, req.model);
         if req.effort.is_some() && carried != req.effort {
             args.extend(super::effort::launch_args(HARNESS_NAME, req.effort.as_deref()));
         }
         args.push("--dangerously-skip-permissions".into());
-        // agy < 1.2.6 stops itself after 5 minutes and quietly returns partial
-        // output; give it a limit past thoth's own so thoth's timeout lands first.
         args.extend(["--print-timeout".into(), print_timeout(req.timeout_seconds)]);
         if let Some(id) = req.resume_session_id {
             args.extend(["--conversation".into(), id.into()]);
         }
-        // A reviewer answers with `structured_output` (scope §1 E7); agy has
-        // no output-file flag, so `ReviewOutput.output` is the runner's to write.
         if let Some(review) = &req.review_output {
             args.extend(["--json-schema".into(), review.schema.display().to_string()]);
         }
-        // W3: the prompt stays on argv - agy's `-p` always takes the next
-        // token as the prompt (`-p -` is a literal "-"). SMALL-16: a prompt
-        // that would push the command line past the cap is moved into a file
-        // by the runner (`runner::launch`), not here: building a command
-        // writes nothing.
         CommandPlan { program: self.bin.clone(), args, env: req.extra_env.clone(), cwd: req.cwd.clone(), stdin: None }
     }
 
@@ -429,8 +324,6 @@ impl HarnessAdapter for AntigravityAdapter {
         CommandPlan { program: self.bin.clone(), args: vec!["models".into()], env: vec![], cwd: cwd.into(), stdin: None }
     }
 
-    /// Bare `agy`: it keeps its data in its own fixed directory, so like
-    /// `auth_command` no config dir is passed.
     fn login_command(&self, _config_dir: &str, cwd: &Path) -> CommandPlan {
         CommandPlan { program: self.bin.clone(), args: vec![], env: vec![], cwd: cwd.into(), stdin: None }
     }
@@ -440,11 +333,8 @@ impl HarnessAdapter for AntigravityAdapter {
     }
 
     fn parse_auth_output(&self, success: bool, stdout: &str, stderr: &str) -> Result<AuthStatus> {
-        // FC-1: `agy models` prints `Please sign in to use Antigravity` when
-        // logged out; a failed run of it (the network) is not a logout.
         let logged_in = success && !stdout.contains("Please sign in")
             && !stderr.contains("Please sign in");
-        // MODELS-1: the same stdout is the account's model list.
         let models = Some(parse_models(stdout)).filter(|m| logged_in && !m.is_empty());
         Ok(AuthStatus { logged_in,
             signed_out: stdout.contains("Please sign in") || stderr.contains("Please sign in"),
@@ -469,7 +359,9 @@ impl HarnessAdapter for AntigravityAdapter {
                         output: string(&step["tool_info"]["output"]), done: step["state"] == "DONE",
                         tool_name: tool }
                 } else if let Some(tokens) = step["usage"]["output_tokens"].as_i64() {
-                    StreamEvent::StepUsage { step_index: step["step_index"].as_i64().unwrap_or_default(), output_tokens: tokens }
+                    StreamEvent::StepUsage { step_index: step["step_index"].as_i64().unwrap_or_default(), output_tokens: tokens,
+                        input_tokens: step["usage"]["input_tokens"].as_i64(),
+                        cache_read_tokens: step["usage"]["cache_read_tokens"].as_i64() }
                 } else {
                     StreamEvent::Other { kind: "step_update".into() }
                 }
@@ -479,7 +371,6 @@ impl HarnessAdapter for AntigravityAdapter {
                 let status = r["status"].as_str().unwrap_or("");
                 let is_error = status != "SUCCESS";
                 let text = if is_error { string(&r["error"]) } else { string(&r["response"]) };
-                // UNTESTED against a real quota failure: scope §1 E9 never triggered one.
                 let quota = text.as_deref().map(|t| {
                     let lower = t.to_lowercase();
                     t.contains("RESOURCE_EXHAUSTED") || lower.contains("quota exceeded")
@@ -487,8 +378,6 @@ impl HarnessAdapter for AntigravityAdapter {
                 let usage = &r["usage"];
                 let input_tokens = usage["input_tokens"].as_i64();
                 let output_tokens = usage["output_tokens"].as_i64();
-                // `thinking_tokens` is inside `output_tokens`; there is no
-                // cache-write kind.
                 let total_tokens = if input_tokens.is_none() && output_tokens.is_none() {
                     None
                 } else {
@@ -501,7 +390,6 @@ impl HarnessAdapter for AntigravityAdapter {
                     cache_write_tokens: None,
                     reasoning_tokens: usage["thinking_tokens"].as_i64(),
                     total_tokens,
-                    // The usage is the whole conversation's so far, across resumes.
                     usage_cumulative: true,
                     quota,
                     structured_output: r.get("structured_output").filter(|v| !v.is_null()).cloned(),
@@ -515,9 +403,6 @@ impl HarnessAdapter for AntigravityAdapter {
         check_model(profile_id, model, known_models)
     }
 
-    /// The clap default names Claude's tools, so it becomes agy's
-    /// implementer list; anything given explicitly is kept verbatim. A
-    /// research task's worker also gets `AGY_RESEARCH_TOOLS`.
     fn implementer_allowed_tools(&self, given: &str, research: bool) -> String {
         let stored = stored_allowed_tools(given);
         if research {
@@ -527,8 +412,7 @@ impl HarnessAdapter for AntigravityAdapter {
         }
     }
 
-    /// Scope G2b: the tool lock allows reading tools only.
-    fn reviewer_allowed_tools(&self, _default: &str, research: bool, _thoth_exe: &str) -> String {
+    fn reviewer_allowed_tools(&self, _default: &str, research: bool, _thoth_exe: &str, _worktree: &Path) -> String {
         let tools = AGY_REVIEWER_TOOLS.join(",");
         if research {
             super::with_tools(&tools, AGY_RESEARCH_TOOLS)
@@ -537,13 +421,10 @@ impl HarnessAdapter for AntigravityAdapter {
         }
     }
 
-    /// agy names its conversation in `init`.
     fn names_session_late(&self) -> bool {
         true
     }
 
-    /// An agy reviewer has no shell to run thoth with, so it gets the
-    /// review packet as files, like codex's (scope G2b).
     fn reads_review_packet(&self) -> bool {
         true
     }
@@ -556,7 +437,6 @@ impl HarnessAdapter for AntigravityAdapter {
         _thoth_exe: &str,
         diff_code: Option<&str>,
         _index_rows: &[crate::evidence::IndexRow],
-        // In the packet file too (`## Protected files changed`).
         _protected_changes: &[String],
         sources: Option<&[crate::review_json::SourceToCheck]>,
     ) -> String {
@@ -566,7 +446,6 @@ impl HarnessAdapter for AntigravityAdapter {
         build_review_prompt(task_id, spec, criterion_ids, diff_code)
     }
 
-    /// SR-2: no shell; the document is the `structured_output`.
     fn build_spec_review_prompt(
         &self,
         task_id: &str,
@@ -583,14 +462,8 @@ impl HarnessAdapter for AntigravityAdapter {
         )
     }
 
-    /// Scope G2: agy's tool lock is a workspace PreToolUse hook that reads
-    /// this launch's policy, written fresh on dispatch and resume. A reviewer
-    /// gets the same lock in its review worktree, with its own read-only
-    /// list (scope G2b).
     fn prepare_launch(&self, run: &state::Run, run_dir: &Path, thoth_exe: &Path) -> Result<()> {
         let worktree_dir = Path::new(&run.worktree);
-        // A worktree made before G2a (a resume) may not exclude `.agents/`
-        // yet; like dispatch, a failure here only leaves it untracked.
         if let Some(warning) = crate::worktree::exclude_agent_dir_or_warn(worktree_dir) {
             crate::runner::log_runner_error(run_dir, &warning);
         }
@@ -599,11 +472,6 @@ impl HarnessAdapter for AntigravityAdapter {
         Ok(())
     }
 
-    /// Scope G2b: an agy reviewer cannot write files, so its verdict is the
-    /// result line's `structured_output`, written here for the unchanged
-    /// ingest. AGYOUT-1: without one, the last JSON object of the response
-    /// text; without that either nothing is written, and the ingest reports
-    /// `review_invalid` (read) with the returned reason.
     fn write_review_output(&self, path: &Path, result: Option<&ResultEvent>, run_dir: &Path) -> Option<String> {
         launch::write_agy_review(path, result, run_dir)
     }
@@ -622,7 +490,6 @@ pub fn transcript_path(config_dir: &Path, conversation_id: &str) -> PathBuf {
 pub enum ExitCodeSource { Generic, BackgroundTask }
 
 impl ExitCodeSource {
-    /// `detail.exit_code_source` of the evidence row.
     pub fn as_str(self) -> &'static str {
         match self {
             ExitCodeSource::Generic => "generic",
@@ -636,7 +503,6 @@ pub enum StepExitCode { Known { code: i64, source: ExitCodeSource }, Pending }
 
 const EXIT_SENTENCE: &str = "The command exited with code ";
 
-/// `N.` where N is an optionally negative integer; anything else is not a code.
 fn code_before_period(rest: &str) -> Option<i64> {
     let digits_from = if rest.starts_with('-') { 1 } else { 0 };
     let digit_count = rest[digits_from..].bytes().take_while(u8::is_ascii_digit).count();
@@ -647,16 +513,12 @@ fn code_before_period(rest: &str) -> Option<i64> {
     rest[..end].parse().ok()
 }
 
-/// The code of a foreground command: the sentence agy writes in the header,
-/// the text before the first `\nOutput:`. The command's own output is never read.
 fn header_exit_code(content: &str) -> Option<i64> {
     let header = content.split("\nOutput:").next().unwrap_or(content);
     header.match_indices(EXIT_SENTENCE)
         .find_map(|(at, _)| code_before_period(&header[at + EXIT_SENTENCE.len()..]))
 }
 
-/// The code of one background task: the sentence right after that task's own
-/// `Task id "<task>" finished with result:` marker, whitespace only in between.
 fn finished_task_exit_code(content: &str, task: &str) -> Option<i64> {
     let marker = format!("Task id \"{task}\" finished with result:");
     content.match_indices(&marker).find_map(|(at, _)| {
@@ -665,9 +527,6 @@ fn finished_task_exit_code(content: &str, task: &str) -> Option<i64> {
     })
 }
 
-/// Whether the header (the text before the first `\nOutput:`) carries this
-/// step's background marker, ending at a newline, `\r` or the header's end,
-/// so a marker the command printed, or `task-40` for step 4, never counts.
 fn header_has_background_marker(content: &str, marker: &str) -> bool {
     let header = content.split("\nOutput:").next().unwrap_or(content);
     header.match_indices(marker).any(|(at, _)| {
@@ -721,9 +580,6 @@ mod tests {
         assert_eq!(fresh.env, vec![("EXTRA".into(), "yes".into())]);
         let resumed = adapter().build_command(&request(Some("conv")));
         assert_eq!(&resumed.args[9..], ["--conversation", "conv"]);
-        // AGY-1 (AC4): an effort the model name already carries adds no
-        // flag; one it does not goes right after the model, before
-        // `--dangerously-skip-permissions`, on a fresh run and a resume.
         let mut carried = request(None);
         carried.effort = Some("low".to_string());
         assert_eq!(adapter().build_command(&carried).args, fresh.args);
@@ -746,9 +602,6 @@ mod tests {
         }
     }
 
-    /// AGY-1 (AC4): the suffix check is trimmed and case-insensitive, so a
-    /// name agy itself might refuse still never gets a conflicting flag; a
-    /// reviewer launch (`--json-schema`) places the flag the same way.
     #[test]
     fn effort_flag_is_left_out_whenever_the_model_name_carries_that_level() {
         for model in ["gemini-3.8-flash-high", " Gemini-3.8-Flash-HIGH ", "gemini-3.8-flash-high "] {
@@ -775,9 +628,6 @@ mod tests {
         assert!(!adapter().build_command(&none).args.iter().any(|a| a == "--effort"));
     }
 
-    /// AGY-1 (AC1): every allow-list is made of names Thoth knows, the
-    /// reviewer list holds no write, edit, shell, subagent, task or message
-    /// name, and the known list only recognises (`is_known_tool`).
     #[test]
     fn every_allow_list_is_a_subset_of_the_known_tools() {
         for (name, list) in [("implementer", AGY_IMPLEMENTER_TOOLS), ("reviewer", AGY_REVIEWER_TOOLS),
@@ -807,7 +657,6 @@ mod tests {
         assert!(!is_known_tool("frobnicate_file") && !is_known_tool("") && !is_known_tool("READ_FILE"));
     }
 
-    /// AGY-1 (AC3): `init.tools` as written, or `None` when unusable.
     #[test]
     fn init_tools_keeps_the_list_as_written_or_none() {
         let parse = |line: &str| match adapter().parse_stream_line(line) {
@@ -926,8 +775,6 @@ mod tests {
         assert_eq!(result_of(&codex, review).structured_output, None);
     }
 
-    /// AGYOUT-1: the document of a response without structured_output is
-    /// the last complete object found by scanning each `{`.
     #[test]
     fn the_response_scan_takes_the_last_complete_object() {
         use serde_json::json;
@@ -989,14 +836,10 @@ mod tests {
         let rule = p.find(crate::review_json::INTERFACE_TEST_RULE).expect("the interface rule");
         assert!(rules < rule && rule < output, "{p}");
         assert!(p.contains("\n5. New or changed tests must check behaviour through the interface"), "{p}");
-        // TESTS-1 (AC6): the suite-evidence rule is rule 6, right after the
-        // interface rule, once, and the last rule before ## Output
         const SUITE_RULE: &str = "The implementer is told to run only the tests the spec names; the whole suite is run by the control plane's verify, which appears in the evidence index as rows labelled verify: with collected_by control_plane. Do not judge a criterion unmet or UNVERIFIED because the implementer did not run the whole suite itself, and do not count an implementer's cut-off or empty whole-suite output as missing evidence when a verify row covers the same check. Use only a candidate verify row for the same run and check, with successful completion and usable output; a verify@base: row, a failed, refused, timed-out or incomplete verify does not prove that check passed. When no usable verify row exists for a check, report what is missing in an extra finding with category evidence; do not treat an existing row as success or waive an explicit evidence requirement.";
         let suite = p.find(SUITE_RULE).expect("the suite rule");
         assert!(rule < suite && suite < output, "{p}");
         assert_eq!(p.matches(SUITE_RULE).count(), 1, "{p}");
-        // REV-3 (AC2): the required-checks rule follows it as rule 7, the
-        // last rule before ## Output.
         assert!(p.contains(&format!(
             "\n5. {}\n6. {SUITE_RULE}\n7. {}\n\n## Output\n",
             crate::review_json::INTERFACE_TEST_RULE,
@@ -1016,9 +859,6 @@ mod tests {
         ] {
             assert!(after.contains(line), "missing {line:?} in:\n{after}");
         }
-        // REV-1 (AC2): the shared verdict rule replaces "PASS only if every
-        // criterion is met", and every category line names its class, both
-        // taken from the public definitions in src/review_json.rs.
         assert!(p.contains(&format!("\n4. {}\n", crate::review_json::VERDICT_RULE)), "{p}");
         assert!(!p.contains("PASS only if every criterion is met"), "{p}");
         for c in crate::review_json::CATEGORIES {
@@ -1131,9 +971,6 @@ mod tests {
         assert_eq!(stored_allowed_tools("read_file,invoke_subagent"), "read_file,invoke_subagent");
     }
 
-    // MODELS-1: the refusal lists whatever the caller knows (the stored
-    // list, or the sentence saying none is stored); the rule itself only
-    // knows aliases, the empty name and codex models.
     #[test]
     fn model_rule_refuses_only_aliases_empty_and_codex_models() {
         let known = "gemini-3.8-flash-low, claude-sonnet-4-6";
@@ -1151,9 +988,6 @@ mod tests {
         }
     }
 
-    /// MODELS-1 (AC1): the real `agy models` shape (a first line without a
-    /// TAB, display names with brackets and spaces), plus a repeat, CRLF
-    /// endings, a blank line and an id with a space.
     #[test]
     fn parse_models_reads_tab_lines_keeps_order_and_drops_repeats() {
         let stdout = "Fetching available models...\r\n\
@@ -1177,8 +1011,6 @@ mod tests {
         assert!(parse_models("").is_empty());
     }
 
-    /// The list rides on the login check: only a logged-in answer with at
-    /// least one model carries one.
     #[test]
     fn auth_output_carries_the_model_list_only_when_logged_in() {
         let listed = "Fetching available models...\ngemini-3.8-flash-low\tGemini 3.8 Flash (Low)\n";
@@ -1399,8 +1231,6 @@ mod tests {
         assert_eq!(exit_code_for_step(&text, CONV, 4), StepExitCode::Pending);
     }
 
-    /// Antigravity is not special-cased: its result line goes through the
-    /// same rules, and only the process exit or `ERROR` fails a run.
     #[test]
     fn antigravity_results_classify_like_every_other_harness() {
         use crate::ingest::IngestOutcome;
@@ -1424,7 +1254,6 @@ mod tests {
         assert_eq!(o.interrupted_reason, Some(InterruptedReason::Quota));
     }
 
-    // DT-1 u3: the result's usage is the whole conversation's.
     #[test]
     fn a_result_carries_every_token_kind_and_a_cumulative_usage() {
         let agy = AntigravityAdapter { bin: "agy".into() };
@@ -1477,5 +1306,25 @@ mod tests {
         let generic = line(2, "GENERIC", "Created At: t\n\nThe command exited with code -1.\nOutput:\n");
         assert_eq!(exit_code_for_step(&generic, CONV, 2),
             StepExitCode::Known { code: -1, source: ExitCodeSource::Generic });
+    }
+
+    #[test]
+    fn first_turn_usage_comes_from_the_first_usage_step_of_the_real_recording() {
+        let e4 = include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/antigravity/e4-two-commands-stream.jsonl"));
+        let first = e4.lines().map(|line| adapter().parse_stream_line(line))
+            .find(|e| matches!(e, StreamEvent::StepUsage { .. })).unwrap();
+        assert!(matches!(first, StreamEvent::StepUsage {
+            input_tokens: Some(12_362), cache_read_tokens: Some(0), output_tokens: 120, .. }), "{first:?}");
+    }
+
+    #[test]
+    fn first_turn_step_counters_are_none_when_absent_or_not_numbers() {
+        let e = adapter().parse_stream_line(
+            r#"{"event":"step_update","step_update":{"step_index":3,"usage":{"output_tokens":5,"input_tokens":"x"}}}"#);
+        assert_eq!(e, StreamEvent::StepUsage { step_index: 3, output_tokens: 5, input_tokens: None, cache_read_tokens: None });
+        let tool = adapter().parse_stream_line(
+            r#"{"event":"step_update","step_update":{"step_index":4,"step_type":"tool","tool_name":"x","usage":{"output_tokens":5,"input_tokens":7}}}"#);
+        assert!(matches!(tool, StreamEvent::ToolStep { .. }));
     }
 }

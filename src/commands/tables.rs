@@ -1,10 +1,3 @@
-//! The three external tables `recommend` sends, filtered by fact only (RJ-2):
-//! the organizations the registered accounts belong to, and the columns the
-//! commander can use. The tables themselves name no account and Thoth never
-//! ranks; `cross` puts the rows whose name matches an account's model next
-//! to that model (CROSS-1). The full tables stay in the caches and at their
-//! sources.
-
 use crate::commands::{arena, models};
 use crate::config::Paths;
 use crate::db::global::{Profile, StoredModels};
@@ -16,11 +9,6 @@ const ARENA_FILTERED: &str = "Filtered by Thoth from the Agent Arena main board:
 const AA_FILTERED: &str = "Filtered by Thoth from the Artificial Analysis free endpoint: only the model creators with an account registered here, and only the three indexes; see the source for the full table.";
 const ASL_FILTERED: &str = "Filtered by Thoth from AI Stupid Level: only the providers with an account registered here, and only whether the model may have degraded lately (status not good, or trend down); see the source for the scores.";
 
-/// The organizations of the registered accounts (any status), normalized:
-/// each profile's provider, plus what the prefix of each model name in an
-/// antigravity profile's stored list (what its last login check read,
-/// MODELS-1; none stored adds nothing) says: `claude-` anthropic, `gpt-`
-/// openai, `gemini-` google.
 pub(crate) fn organizations(profiles: &[Profile], stored: &BTreeMap<String, StoredModels>) -> BTreeSet<String> {
     let mut orgs = BTreeSet::new();
     for p in profiles {
@@ -38,7 +26,6 @@ pub(crate) fn organizations(profiles: &[Profile], stored: &BTreeMap<String, Stor
     orgs
 }
 
-/// The organization an antigravity model name's prefix names, or none.
 pub(crate) fn agy_organization(model: &str) -> Option<&'static str> {
     let lower = model.to_ascii_lowercase();
     if lower.starts_with("claude-") {
@@ -82,8 +69,6 @@ fn as_rank(v: Option<&Value>) -> f64 {
     v.and_then(Value::as_f64).unwrap_or(f64::MAX)
 }
 
-/// Agent Arena: the main board's rows of the given organizations, by rank,
-/// with each subset board's score and rank for the identical model name.
 pub(crate) fn arena_rows(cache: &Value, orgs: &BTreeSet<String>) -> Vec<Value> {
     let Some(boards) = cache.get("boards").and_then(Value::as_object) else {
         return Vec::new();
@@ -147,8 +132,6 @@ fn creator_matches(value: Option<&str>, orgs: &BTreeSet<String>) -> bool {
         .any(|org| normalized == *org || normalized.starts_with(&format!("{org}-")))
 }
 
-/// Artificial Analysis: the rows whose creator slug or name is one of the
-/// organizations (or starts with it and a dash), with the three indexes.
 pub(crate) fn aa_rows(cache: &Value, orgs: &BTreeSet<String>) -> Vec<Value> {
     cache
         .get("data")
@@ -175,8 +158,6 @@ pub(crate) fn aa_rows(cache: &Value, orgs: &BTreeSet<String>) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-/// AI Stupid Level: only whether a model of the given providers may have
-/// degraded lately, as `may_have_degraded` judges it in `thoth models`.
 pub(crate) fn asl_rows(cache: &Value, orgs: &BTreeSet<String>) -> Vec<Value> {
     cache
         .pointer("/models/data")
@@ -202,9 +183,6 @@ pub(crate) fn asl_rows(cache: &Value, orgs: &BTreeSet<String>) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-/// The `tables` object of `recommend --json`: exactly `artificial_analysis`,
-/// `agent_arena` and `ai_stupid_level`, read from the caches once. `stored`
-/// is the profiles' stored model lists (`organizations`).
 pub(crate) fn build(paths: &Paths, profiles: &[Profile], stored: &BTreeMap<String, StoredModels>) -> Value {
     let orgs = organizations(profiles, stored);
     let empty = Value::Null;
@@ -264,7 +242,6 @@ pub(crate) fn build(paths: &Paths, profiles: &[Profile], stored: &BTreeMap<Strin
     json!(tables)
 }
 
-/// One line per table for the human output: row count and fetch time.
 pub(crate) fn human_lines(tables: &Value) -> Vec<String> {
     ["agent_arena", "artificial_analysis", "ai_stupid_level"]
         .iter()
@@ -313,7 +290,6 @@ mod tests {
         let none = BTreeMap::new();
         let only_claude = organizations(&[profile("claude-a", "Anthropic", "claude-code")], &none);
         assert_eq!(only_claude.into_iter().collect::<Vec<_>>(), ["anthropic"]);
-        // an agy account without a stored list is its provider only
         let agy_unlisted = organizations(&[profile("agy-a", "google", "antigravity")], &none);
         assert_eq!(agy_unlisted.into_iter().collect::<Vec<_>>(), ["google"]);
         let only_agy = organizations(
@@ -325,7 +301,6 @@ mod tests {
             ["anthropic", "google", "openai"],
             "the stored agy list names claude-, gpt- and gemini- models"
         );
-        // a claude-code account's stored list (there is none) adds nothing
         let claude_listed = organizations(
             &[profile("claude-a", "anthropic", "claude-code")],
             &stored("claude-a", &["gpt-oss-120b-medium"]),

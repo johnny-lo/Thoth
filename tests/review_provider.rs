@@ -1,15 +1,8 @@
-//! MEAS-0: every review start records whether the reviewer shares the
-//! implementer's provider; `review show --json` carries the same flag, and
-//! `thoth retro` splits its counts into same-provider, cross-provider and
-//! unknown reviews. Everything is read through the CLI.
-
 mod common;
 
 use common::Fixture;
 use serde_json::Value;
 
-/// A provider no other profile in this file uses, for the cross-provider
-/// reviewer (still the claude-code harness, so fake-claude runs it).
 const OTHER_PROVIDER: &str = "acme";
 
 fn json_of(f: &Fixture, args: &[&str], what: &str) -> Value {
@@ -20,7 +13,6 @@ fn json_of(f: &Fixture, args: &[&str], what: &str) -> Value {
         .unwrap_or_else(|e| panic!("{what}: not JSON ({e}): {}", String::from_utf8_lossy(&out)))
 }
 
-/// A new task run to `in_review` by claude-b's `hooks` scenario.
 fn task_in_review(f: &Fixture) -> String {
     let (task, _) = f.create_task(Fixture::SPEC_TWO_AC);
     f.dispatch(&task, "claude-b", "hooks", &[]);
@@ -33,7 +25,6 @@ fn show(f: &Fixture, task: &str) -> Value {
     json_of(f, &["review", "show", task, "--json"], "review show")
 }
 
-/// The `review_started` event of `run`, from `events --since 0 --task TASK --json`.
 fn started_event(f: &Fixture, task: &str, run: &str) -> Value {
     f.events_json(task)
         .into_iter()
@@ -41,8 +32,6 @@ fn started_event(f: &Fixture, task: &str, run: &str) -> Value {
         .unwrap_or_else(|| panic!("no review_started event for {run}\n{}", f.explain_task(task)))
 }
 
-/// Starts a review of `task` by `profile` with `scenario`, waits for it, and
-/// returns (`review start --json`, `wait --run --json`).
 fn review(f: &Fixture, task: &str, profile: &str, scenario: &str) -> (Value, Value) {
     let started = f.review_start(task, profile, scenario, &["--reason", "MEAS-0 test"]);
     let run = started["run_id"].as_str().unwrap_or_else(|| panic!("no run_id: {started}")).to_string();
@@ -50,8 +39,6 @@ fn review(f: &Fixture, task: &str, profile: &str, scenario: &str) -> (Value, Val
     (started, waited)
 }
 
-/// One test for the whole file: it shares one fixture with three implementer
-/// runs and two reviewer runs.
 #[test]
 fn reviews_record_and_count_same_and_cross_provider() {
     let f = common::fixture();
@@ -75,14 +62,12 @@ fn reviews_record_and_count_same_and_cross_provider() {
     assert_eq!(implementer_provider, provider("claude-a"), "claude-a is the same-provider reviewer: {profiles}");
     assert_ne!(implementer_provider, provider("claude-x"), "claude-x is the cross-provider reviewer: {profiles}");
 
-    // (a) no review yet: the key is there, null.
     let same_task = task_in_review(&f);
     let before = show(&f, &same_task);
     assert!(before.as_object().unwrap().contains_key("same_provider_as_implementer"), "{before}");
     assert_eq!(before["same_provider_as_implementer"], Value::Null, "{before}");
     assert_eq!(before["review_count"], 0, "{before}");
 
-    // (b) same provider: claude-b implemented, claude-a reviews.
     let (started, same_wait) = review(&f, &same_task, "claude-a", "review_reject");
     let run = started["run_id"].as_str().unwrap();
     let event = started_event(&f, &same_task, run);
@@ -94,7 +79,6 @@ fn reviews_record_and_count_same_and_cross_provider() {
     assert_eq!(shown["reviewer_run_id"], run, "{shown}");
     assert_eq!(shown["same_provider_as_implementer"], true, "{shown}");
 
-    // (c) cross provider: claude-b implemented, claude-x reviews.
     let cross_task = task_in_review(&f);
     let (started, cross_wait) = review(&f, &cross_task, "claude-x", "review_pass");
     let run = started["run_id"].as_str().unwrap();
@@ -107,7 +91,6 @@ fn reviews_record_and_count_same_and_cross_provider() {
     assert_eq!(shown["reviewer_run_id"], run, "{shown}");
     assert_eq!(shown["same_provider_as_implementer"], false, "{shown}");
 
-    // (d) an external review has no reviewer run: null.
     let external_task = task_in_review(&f);
     let file = f.home_path().join("external-review.json");
     std::fs::write(
@@ -124,7 +107,6 @@ fn reviews_record_and_count_same_and_cross_provider() {
     assert!(shown.as_object().unwrap().contains_key("same_provider_as_implementer"), "{shown}");
     assert_eq!(shown["same_provider_as_implementer"], Value::Null, "{shown}");
 
-    // (e) retro, from outside any repo, splits the three reviews.
     let elsewhere = tempfile::tempdir().unwrap();
     let mut c = f.cmd_in(elsewhere.path());
     c.args(["retro", "--json"]);
@@ -172,7 +154,6 @@ fn reviews_record_and_count_same_and_cross_provider() {
         assert_eq!(count, cat["count"].as_u64().unwrap(), "{name}: {v}");
     }
 
-    // The human retro of the same state shows each side's numbers.
     let mut c = f.cmd_in(elsewhere.path());
     c.arg("retro");
     let human = String::from_utf8(f.run_ok(c, "retro")).unwrap();

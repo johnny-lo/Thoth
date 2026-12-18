@@ -1,9 +1,3 @@
-//! The shared records folder (DT-3): one `NAME.jsonl` per computer, one line
-//! per run, regenerated whole from every registered repository of this
-//! computer. `thoth models` reads the other computers' files from the same
-//! folder. Only the fields the decision table needs are written: no spec,
-//! prompt, error text, code, conversation or absolute path.
-
 use crate::commands::{settings, usage};
 use crate::config::Paths;
 use crate::output;
@@ -15,9 +9,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 const LINE_VERSION: u32 = 2;
-/// Versions `load_shared` reads: a computer whose thoth is not rebuilt yet
-/// still writes v1, whose extra `recommended`, `deviates` and `exempt` are
-/// ignored.
 const READABLE_VERSIONS: [u32; 2] = [1, 2];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,12 +59,9 @@ pub struct Line {
     pub verdict: Option<String>,
     pub tokens: Tokens,
     pub quota: Option<Quota>,
-    /// Why this profile, model and effort were chosen: the `reason` of the
-    /// run's newest `launch_choice`.
     pub reason: Option<String>,
 }
 
-/// The columns of a `runs` row this file needs; every one may be NULL.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RunRow {
     pub(crate) run_id: Option<String>,
@@ -98,14 +86,11 @@ pub(crate) struct TaskRow {
     pub(crate) risk: Option<String>,
 }
 
-/// The last path component of a repository root, tolerating a trailing
-/// separator of either kind; never more than that.
 fn repo_name(root_path: Option<&str>) -> Option<String> {
     let trimmed = root_path?.trim_end_matches(['/', '\\']);
     if trimmed.is_empty() {
         return None;
     }
-    // A Windows path read on Unix has no `/` to split on, so split by hand.
     let last = trimmed.rsplit(['/', '\\']).next()?;
     let name = Path::new(last).file_name()?.to_str()?;
     (!name.is_empty()).then(|| name.to_string())
@@ -124,7 +109,6 @@ fn spec_key(spec: Option<&str>, key: &str, allowed: &[&str]) -> Option<String> {
 const TASK_TYPES: [&str; 5] = ["code", "research", "review", "docs", "mechanical"];
 const DIFFICULTIES: [&str; 3] = ["low", "normal", "high"];
 
-/// Puts the pieces read from the databases together; no I/O.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn line_from_parts(
     machine: &str,
@@ -199,24 +183,36 @@ fn latest_verdict(conn: &Connection, role: &str, run_id: &str) -> Option<String>
     crate::db::reports::latest_verdict_of_role(conn, role, run_id).ok().flatten()
 }
 
-/// Every run of this computer, from every registered repository, as lines.
 pub fn collect(paths: &Paths) -> Result<Vec<Line>> {
-    Ok(collect_counted(paths)?.0.into_iter().map(|(line, _)| line).collect())
+    Ok(collect_counted(paths)?.0.into_iter().map(|c| c.line).collect())
 }
 
-/// A line and the `previous_run` of its run's newest `launch_choice`.
 pub(crate) type LineWithPrevious = (Line, Option<String>);
 
-/// `collect`, each line with the `previous_run` of its run's newest
-/// `launch_choice` (null when missing or not a string). The decision table
-/// shows it for this computer's runs; the line format does not carry it.
 pub(crate) fn collect_with_previous_run(paths: &Paths) -> Result<Vec<LineWithPrevious>> {
-    Ok(collect_counted(paths)?.0)
+    Ok(collect_counted(paths)?.0.into_iter().map(|c| (c.line, c.previous_run)).collect())
 }
 
-/// `collect_with_previous_run`, plus how many repositories had a state
-/// database to read.
-fn collect_counted(paths: &Paths) -> Result<(Vec<LineWithPrevious>, usize)> {
+struct Collected {
+    line: Line,
+    previous_run: Option<String>,
+    task_disposition: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct Written<'a> {
+    #[serde(flatten)]
+    line: &'a Line,
+    task_disposition: Option<&'static str>,
+}
+
+fn disposition(task_status: Option<&str>) -> Option<&'static str> {
+    task_status
+        .is_some_and(crate::commands::merged_outside::is)
+        .then_some(crate::model::TaskStatus::MergedOutside.as_str())
+}
+
+fn collect_counted(paths: &Paths) -> Result<(Vec<Collected>, usize)> {
     let machine = settings::machine_name(&paths.home);
     let global = usage::global_read_only(paths)?;
     let repos = usage::registered_repos(&global)?;
@@ -231,8 +227,6 @@ fn collect_counted(paths: &Paths) -> Result<(Vec<LineWithPrevious>, usize)> {
         read_repos += 1;
         let root_path = crate::db::reports::repo_root_path(&global, repo_id)?;
         let conn = usage::read_only(&state)?;
-        // A repository not yet opened by a version with DT-1 has no token-kind
-        // columns; they read as NULL (`runs_with_tasks` asks once per call).
         let rows = crate::db::reports::runs_with_tasks(&conn)?;
         for row in rows {
             let run = RunRow {
@@ -250,6 +244,7 @@ fn collect_counted(paths: &Paths) -> Result<(Vec<LineWithPrevious>, usize)> {
                 started_at: row.started_at,
                 ended_at: row.ended_at,
             };
+            let task_disposition = disposition(row.task_status.as_deref());
             let tokens = Tokens {
                 input: row.input_tokens,
                 cache_read: row.cache_read_tokens,
@@ -293,10 +288,10 @@ fn collect_counted(paths: &Paths) -> Result<(Vec<LineWithPrevious>, usize)> {
                 verdict.as_deref(),
                 tokens,
             );
-            lines.push((line, previous_run));
+            lines.push(Collected { line, previous_run, task_disposition });
         }
     }
-    lines.sort_by(|(a, _), (b, _)| a.run_id.cmp(&b.run_id));
+    lines.sort_by(|a, b| a.line.run_id.cmp(&b.line.run_id));
     Ok((lines, read_repos))
 }
 
@@ -306,7 +301,6 @@ pub struct Export {
     pub repos: usize,
 }
 
-/// Regenerates `records-dir/NAME.jsonl` from this computer's databases.
 pub fn export(paths: &Paths) -> Result<Export> {
     let Some(dir) = settings::records_dir(&paths.home) else {
         bail!("records-dir is not set; run `thoth config set records-dir PATH` with the absolute path of the shared folder")
@@ -318,15 +312,13 @@ pub fn export(paths: &Paths) -> Result<Export> {
         )
     }
     let (lines, repos) = collect_counted(paths)?;
-    // The records folder is a shared git repository: masked before it is
-    // written (RD-1). A line with nothing masked keeps `Line`'s field order;
-    // a masked `Value` would list its keys by name.
     let masker = crate::redact::Masker::load(Some(&paths.home));
     let mut text = String::new();
-    for (line, _) in &lines {
-        let mut value = serde_json::to_value(line)?;
+    for Collected { line, task_disposition, .. } in &lines {
+        let written = Written { line, task_disposition: *task_disposition };
+        let mut value = serde_json::to_value(&written)?;
         if masker.mask_value(&mut value).is_empty() {
-            text.push_str(&serde_json::to_string(line)?);
+            text.push_str(&serde_json::to_string(&written)?);
         } else {
             text.push_str(&value.to_string());
         }
@@ -343,8 +335,14 @@ pub fn export(paths: &Paths) -> Result<Export> {
     Ok(Export { path, lines: lines.len(), repos })
 }
 
-/// For the runner: writes nothing when records-dir is unset, logs a failure
-/// to `runner-error.log`, and never fails.
+pub fn export_or_warn(paths: &Paths) {
+    if settings::records_dir(&paths.home).is_some() {
+        if let Err(e) = export(paths) {
+            masked_eprintln!("warning: records export failed: {e:#}");
+        }
+    }
+}
+
 pub fn export_quietly(paths: &Paths, run_dir: &Path) {
     if settings::records_dir(&paths.home).is_none() {
         return;
@@ -354,7 +352,6 @@ pub fn export_quietly(paths: &Paths, run_dir: &Path) {
     }
 }
 
-/// `thoth records export [--json]`.
 pub fn export_command(paths: &Paths, json_mode: bool) -> Result<i32> {
     if std::env::var_os("THOTH_RUN_ID").is_some() {
         bail!("records export is only for the human operator or the commander; it is refused while THOTH_RUN_ID is set")
@@ -362,9 +359,19 @@ pub fn export_command(paths: &Paths, json_mode: bool) -> Result<i32> {
     let done = export(paths)?;
     let machine = settings::machine_name(&paths.home);
     let path = done.path.display().to_string();
+    let mut doc = json!({"ok": true, "path": path, "machine": machine, "lines": done.lines, "repos": done.repos});
+    crate::commands::hints::attach(
+        &mut doc,
+        &crate::commands::hints::fit(
+            "Records of this machine written to ",
+            &path,
+            &format!(": {} runs from {} repositories; nothing is to be done.", done.lines, done.repos),
+        ),
+        Vec::new(),
+    );
     output::emit(
         json_mode,
-        &json!({"ok": true, "path": path, "machine": machine, "lines": done.lines, "repos": done.repos}),
+        &doc,
         &format!("wrote {} run(s) from {} repositor(y/ies) to {path}", done.lines, done.repos),
     );
     Ok(0)
@@ -385,7 +392,6 @@ pub struct Shared {
     pub error: Option<String>,
 }
 
-/// The other computers' lines from the records folder; never fails.
 pub fn load_shared(paths: &Paths) -> Shared {
     let machine = settings::machine_name(&paths.home);
     let mut shared = Shared {
@@ -414,14 +420,12 @@ pub fn load_shared(paths: &Paths) -> Shared {
     for name in names {
         let Ok(bytes) = std::fs::read(dir.join(&name)) else { continue };
         let text = String::from_utf8_lossy(&bytes);
-        // The names were filtered on this suffix, so exactly one is removed.
         let mut file = SharedFile {
             machine: name.strip_suffix(".jsonl").unwrap_or(&name).to_string(),
             name,
             lines: 0,
             skipped_lines: 0,
         };
-        // A blank line is not a line of the format: it is skipped and counted.
         for raw in text.lines() {
             match serde_json::from_str::<Line>(raw) {
                 Ok(line) if READABLE_VERSIONS.contains(&line.v) => {

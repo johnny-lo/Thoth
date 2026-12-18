@@ -1,15 +1,8 @@
-//! SMALL-17 (b): fewer false `missing_path` and `two_dot_diff` warnings from
-//! `thoth spec lint`, in sentences taken from earlier specs, and the
-//! sentences whose warnings stay. Driven only through `spec lint FILE --json`
-//! in a temporary repository; no runner is started.
-
 mod common;
 
 use common::Fixture;
 use serde_json::{json, Value};
 
-/// An initialised repository whose main work tree holds the files the
-/// sentences below name, and an empty `src/db/` folder kept by one file.
 fn noise_fixture() -> Fixture {
     let f = common::fixture();
     f.cmd().arg("init").assert().success();
@@ -34,8 +27,6 @@ fn noise_fixture() -> Fixture {
     f
 }
 
-/// The findings of `rule` in the warnings of `spec lint --json` for a spec
-/// whose one acceptance criterion is `criterion`.
 fn warnings(f: &Fixture, criterion: &str, rule: &str) -> Vec<Value> {
     let file = f.home_path().join("noise-spec.json");
     let spec = json!({"goal": "lint noise", "acceptance_criteria": [criterion]});
@@ -53,7 +44,6 @@ fn warnings(f: &Fixture, criterion: &str, rule: &str) -> Vec<Value> {
         .collect()
 }
 
-/// The paths the `missing_path` warnings name, in order.
 fn missing_paths(f: &Fixture, criterion: &str) -> Vec<String> {
     warnings(f, criterion, "missing_path")
         .iter()

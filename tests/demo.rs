@@ -1,13 +1,3 @@
-//! DEMO-1 (AC7): `thoth demo` plays one whole round on this computer with a
-//! scripted worker and a scripted reviewer. Every test runs the round through
-//! the CLI (`thoth demo`), then reads what Thoth recorded with Thoth's own
-//! commands (`status`, `events`, `review show|packet`, `evidence list`), with
-//! THOTH_HOME at the printed state folder, in the printed repository.
-//!
-//! `thoth demo` starts its runners through its own child thoth commands, which
-//! no pattern of the derivation in .github/workflows/ci.yml sees, so this file
-//! is one of the files that list leaves out by hand.
-
 mod common;
 
 use serde_json::Value;
@@ -18,23 +8,14 @@ use std::time::{Duration, Instant};
 
 const EXE: &str = env!("CARGO_BIN_EXE_thoth");
 
-/// The note the scripted reviewer writes on attempt 1's AC1.
 const NOTE: &str = "greeting.txt says Hello Thoth! without the comma that AC1 asks for (Hello, Thoth!)";
-/// The worker's check of the exact line (an anchored pattern: git grep has no
-/// `-x`).
 const EXACT_GREP: &str = "git grep -q \"^Hello, Thoth!$\" -- greeting.txt";
 const ATTEMPT1_LABELS: [&str; 3] =
     ["git add greeting.txt", "git grep -n Hello -- greeting.txt", "git commit -m \"Add greeting.txt\""];
 const ATTEMPT2_LABELS: [&str; 4] =
     [EXACT_GREP, "git add greeting.txt", EXACT_GREP, "git commit -m \"Add the missing comma\""];
-/// AC3's refusal, after `profile ID`.
 const DEMO_ONLY: &str = "uses harness demo, which runs only in a folder made by thoth demo";
 
-// ---------------------------------------------------------------- set-up
-
-/// The folders one `thoth demo` gets: an empty HOME (and USERPROFILE), the
-/// user's state directory (THOTH_HOME) and the system temporary folder
-/// (TMPDIR, TMP, TEMP), each empty at the start.
 struct Sandbox {
     root: tempfile::TempDir,
 }
@@ -64,14 +45,10 @@ impl Sandbox {
         self.path().join("user-state")
     }
 
-    /// The system temporary folder the demo gets; its name is a piece of the
-    /// printed folder at least 8 characters long and not all digits.
     fn tmp(&self) -> PathBuf {
         self.path().join("demo-tmp-area")
     }
 
-    /// `thoth demo ARGS` with this sandbox's folders, tests/common's
-    /// OPERATOR_ENV and THOTH_LANG removed, started outside any repository.
     fn demo(&self, args: &[&str]) -> Command {
         let mut c = common::scrubbed(Command::new(EXE));
         c.arg("demo").args(args);
@@ -87,7 +64,6 @@ impl Sandbox {
         c
     }
 
-    /// `thoth ARGS` on the user's state directory (`config set` and the like).
     fn user_thoth(&self, state: &Path, args: &[&str], stdin: Option<&str>) -> Output {
         let mut c = common::scrubbed_assert(assert_cmd::Command::new(EXE));
         c.args(args).env("THOTH_HOME", state).env_remove("THOTH_LANG").current_dir(self.path());
@@ -98,11 +74,6 @@ impl Sandbox {
     }
 }
 
-/// A folder of its own holding fake-curl as `curl` (and, on Windows, a copy of
-/// thoth beside it, because Windows looks for a program in the running
-/// program's folder and in System32, which holds a real curl.exe, before
-/// PATH), and FAKE_CURL_LOG at a file in another folder of its own. Both lie
-/// outside the temporary folder the demo gets.
 struct Offline {
     bin: tempfile::TempDir,
     log_dir: tempfile::TempDir,
@@ -128,8 +99,6 @@ impl Offline {
         self.log_dir.path().join("curl-calls.jsonl")
     }
 
-    /// `thoth demo ARGS` from `sb`, started from this folder's thoth, with the
-    /// fake curl first on PATH and FAKE_CURL_LOG set.
     fn demo(&self, sb: &Sandbox, args: &[&str]) -> Command {
         let wired = sb.demo(args);
         let mut c = Command::new(&self.thoth);
@@ -149,7 +118,6 @@ impl Offline {
     }
 }
 
-/// The full path of `name` on the current PATH.
 fn on_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     which_in(name, &path)
@@ -162,8 +130,6 @@ fn which_in(name: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
     })
 }
 
-/// Linux: a folder holding links to git, systemd-run and systemctl and
-/// nothing else, for a PATH without xdg-open, claude, codex or agy.
 #[cfg(target_os = "linux")]
 fn linked_tools(dir: &Path, names: &[&str]) {
     std::fs::create_dir_all(dir).unwrap();
@@ -173,9 +139,6 @@ fn linked_tools(dir: &Path, names: &[&str]) {
     }
 }
 
-// ---------------------------------------------------------------- reading
-
-/// `thoth ARGS --json` with THOTH_HOME at `state`, in `repo`.
 fn thoth_json(state: &Path, repo: &Path, args: &[&str]) -> Value {
     let mut c = common::scrubbed(Command::new(EXE));
     c.args(args).arg("--json").env("THOTH_HOME", state).env_remove("THOTH_LANG").current_dir(repo);
@@ -189,7 +152,6 @@ fn thoth_json(state: &Path, repo: &Path, args: &[&str]) -> Value {
     serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("thoth {args:?}: {e}"))
 }
 
-/// `thoth ARGS` with THOTH_HOME at `state`, in `repo`, as it ran.
 fn thoth_raw(state: &Path, repo: &Path, args: &[&str]) -> Output {
     let mut c = common::scrubbed(Command::new(EXE));
     c.args(args).env("THOTH_HOME", state).env_remove("THOTH_LANG").current_dir(repo);
@@ -200,7 +162,6 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// What a round printed and the paths and task it named.
 struct Round {
     stdout: String,
     stderr: String,
@@ -210,8 +171,6 @@ struct Round {
     task: String,
 }
 
-/// A text round that passed, read from its step lines (`zh`: the Traditional
-/// Chinese ones). The state folder is read from the printed bash commands.
 fn text_round(out: &Output, zh: bool) -> Round {
     let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
     assert!(out.status.success(), "thoth demo exited {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}", out.status.code());
@@ -241,7 +200,6 @@ fn text_round(out: &Output, zh: bool) -> Round {
     }
 }
 
-/// A `--json` round that passed: its one document.
 fn json_round(out: &Output) -> (Value, Round) {
     let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
     assert!(out.status.success(), "thoth demo --json exited {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}", out.status.code());
@@ -259,7 +217,6 @@ fn json_round(out: &Output) -> (Value, Round) {
     (doc, round)
 }
 
-/// One evidence row as `evidence list --json` gives it.
 #[derive(Debug, Clone, PartialEq)]
 struct Row {
     code: String,
@@ -269,7 +226,6 @@ struct Row {
     run_id: String,
 }
 
-/// What Thoth recorded about the round, read through its own commands.
 struct Facts {
     status: Value,
     rows: Vec<Row>,
@@ -315,17 +271,14 @@ impl Facts {
         Facts { implementers: of_role("implementer"), reviewers: of_role("reviewer"), status, rows, events }
     }
 
-    /// The command rows of one run, in code order.
     fn commands_of(&self, run: &str) -> Vec<&Row> {
         self.rows.iter().filter(|r| r.kind == "command" && r.run_id == run).collect()
     }
 
-    /// The verdict events, in order.
     fn verdicts(&self) -> Vec<&Value> {
         self.events.iter().filter(|e| e["type"] == "verdict").collect()
     }
 
-    /// The red and the green exact-line grep of attempt 2.
     fn red_green(&self) -> (String, String) {
         let greps: Vec<&Row> =
             self.commands_of(&self.implementers[1]).into_iter().filter(|r| r.label == EXACT_GREP).collect();
@@ -333,7 +286,6 @@ impl Facts {
         (greps[0].code.clone(), greps[1].code.clone())
     }
 
-    /// The codes review 1 cited for AC1.
     fn rejected_codes(&self) -> String {
         let reject = self.verdicts()[0];
         let ac1 = reject["detail"]["criteria"]
@@ -346,8 +298,6 @@ impl Facts {
     }
 }
 
-/// The step lines of a round that passed, built from what Thoth recorded,
-/// up to the report line.
 fn step_lines(zh: bool, r: &Round, f: &Facts) -> Vec<String> {
     let codes: Vec<String> = f
         .commands_of(&f.implementers[0])
@@ -391,7 +341,6 @@ fn step_lines(zh: bool, r: &Round, f: &Facts) -> Vec<String> {
     }
 }
 
-/// The commands printed for bash, the folder's removal last.
 fn bash_commands(r: &Round) -> Vec<String> {
     let state = r.state.display().to_string();
     vec![
@@ -404,7 +353,6 @@ fn bash_commands(r: &Round) -> Vec<String> {
     ]
 }
 
-/// A `Done in N s.` line (or its Traditional Chinese form), N a whole number.
 fn is_done_line(line: &str, zh: bool) -> bool {
     let n = if zh {
         line.strip_prefix("完成，用了 ").and_then(|l| l.strip_suffix(" 秒。"))
@@ -414,7 +362,6 @@ fn is_done_line(line: &str, zh: bool) -> bool {
     n.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// The whole stdout of a text round with `--no-open --shell bash`.
 fn assert_text_round(zh: bool, r: &Round, f: &Facts) {
     let lines: Vec<&str> = r.stdout.lines().collect();
     let steps = step_lines(zh, r, f);
@@ -434,11 +381,6 @@ fn assert_text_round(zh: bool, r: &Round, f: &Facts) {
     assert_eq!(&lines[steps.len() + 1..], &tail[..], "commands of:\n{}", r.stdout);
 }
 
-/// Every file and folder under `dir`: a folder by its path only (a change
-/// inside it shows as an added, removed or changed entry of its own), a file
-/// with its size and modification time read from the file itself. REVFIX-2
-/// (AC10): not from the directory listing, where on Windows a folder's time
-/// can lag behind a file just created in it.
 fn listing(dir: &Path) -> Vec<(PathBuf, Option<(u64, std::time::SystemTime)>)> {
     let mut out = Vec::new();
     let mut pending = vec![dir.to_path_buf()];
@@ -465,8 +407,6 @@ fn names_in(dir: &Path) -> Vec<String> {
     v
 }
 
-/// The temporary folder holds exactly the printed folder, named
-/// thoth-demo- and six characters.
 fn assert_only_the_folder(sb: &Sandbox, r: &Round) {
     let name = r.folder.file_name().unwrap().to_string_lossy().into_owned();
     let tail = name.strip_prefix("thoth-demo-").unwrap_or_else(|| panic!("{name}"));
@@ -474,8 +414,6 @@ fn assert_only_the_folder(sb: &Sandbox, r: &Round) {
     assert!(tail.chars().all(|c| c.is_ascii_alphanumeric()), "{name}");
     assert_eq!(names_in(&sb.tmp()), [name], "the temporary folder");
 }
-
-// ---------------------------------------------------------------- the round
 
 #[test]
 fn demo_runs_one_whole_round() {
@@ -488,7 +426,6 @@ fn demo_runs_one_whole_round() {
     assert!(took < Duration::from_secs(60), "the round took {took:?}");
     let f = Facts::read(&r);
 
-    // status: the task passed, two implementer and two reviewer runs.
     assert_eq!(f.status["status"], "pass", "{}", f.status);
     assert_eq!((f.implementers.len(), f.reviewers.len()), (2, 2), "{}", f.status);
     for run in f.status["runs"].as_array().unwrap() {
@@ -498,7 +435,6 @@ fn demo_runs_one_whole_round() {
         assert_eq!(run["model"], "scripted", "{run}");
     }
 
-    // evidence: what each worker ran, a diff and a commit per implementer run.
     let a1 = f.commands_of(&f.implementers[0]);
     assert_eq!(a1.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(), ATTEMPT1_LABELS, "{a1:?}");
     assert!(a1.iter().all(|r| r.exit_code == Some(0)), "{a1:?}");
@@ -515,7 +451,6 @@ fn demo_runs_one_whole_round() {
         assert!(!f.rows.iter().any(|r| &r.run_id == run), "reviewer {run} recorded evidence: {:?}", f.rows);
     }
 
-    // events: the task's path, two deliveries, a REJECT then a PASS.
     let mut path: Vec<String> = Vec::new();
     for e in &f.events {
         let to = match e["type"].as_str() {
@@ -541,12 +476,10 @@ fn demo_runs_one_whole_round() {
     let ac1 = verdicts[0]["detail"]["criteria"].as_array().unwrap().iter().find(|c| c["id"] == "AC1").unwrap();
     assert_eq!((ac1["verdict"].as_str(), ac1["note"].as_str()), (Some("unmet"), Some(NOTE)), "{ac1}");
 
-    // review show: the PASS, every cited code opened.
     let show = thoth_json(&r.state, &r.repo, &["review", "show", &r.task]);
     assert_eq!(show["verdict"], "PASS", "{show}");
     assert_eq!(show["unopened_citation"], serde_json::json!([]), "{show}");
 
-    // packet: the REJECT with its labels, then the PASS.
     let packet = thoth_json(&r.state, &r.repo, &["review", "packet", &r.task]);
     let reviews = packet["reviews"].as_array().unwrap();
     assert_eq!(reviews.len(), 2, "{packet}");
@@ -555,11 +488,9 @@ fn demo_runs_one_whole_round() {
     assert_eq!((c["verdict"].as_str(), c["category"].as_str(), c["fix_size"].as_str()), (Some("unmet"), Some("spec_mismatch"), Some("S")), "{c}");
     assert_eq!(reviews[1]["verdict"], "PASS");
 
-    // the report page, written into the state folder.
     let page = std::fs::read_to_string(r.state.join("report.html")).unwrap();
     assert!(page.contains("add a greeting") && page.contains(NOTE), "report.html lacks the title or the note");
 
-    // the step lines in order, then the commands.
     assert_text_round(false, &r, &f);
     assert!(!r.stdout.contains("Opening it in your browser."), "{}", r.stdout);
     assert!(r.stderr.trim().is_empty(), "stderr: {}", r.stderr);
@@ -619,9 +550,6 @@ fn demo_prints_traditional_chinese_with_thoth_lang() {
     assert_text_round(true, &r, &f);
 }
 
-// ---------------------------------------------------------------- isolation
-
-/// AC6 (a): a user state directory with settings and a key stored.
 fn configure_user_state(sb: &Sandbox, state: &Path) -> (PathBuf, Value, Value) {
     let records = sb.path().join("records");
     std::fs::create_dir_all(&records).unwrap();
@@ -649,8 +577,6 @@ fn configure_user_state(sb: &Sandbox, state: &Path) -> (PathBuf, Value, Value) {
     (records, profiles, config)
 }
 
-/// AC6 (a, b) once: the round passes in English, the printed folder is not
-/// masked, and the user's state directory is the same as before.
 fn assert_round_leaves_the_user_state_alone(sb: &Sandbox, state: &Path, unset_home: bool) {
     let (records, profiles, config) = configure_user_state(sb, state);
     let before = listing(state);
@@ -663,7 +589,6 @@ fn assert_round_leaves_the_user_state_alone(sb: &Sandbox, state: &Path, unset_ho
     let r = text_round(&out, false);
     assert!(r.stdout.starts_with("Thoth demo: one whole round"), "{}", r.stdout);
     assert!(r.stdout.contains("8. Review 2: PASS."), "{}", r.stdout);
-    // The stored key is a piece of the printed folder: it is not masked.
     let piece = sb.tmp().file_name().unwrap().to_string_lossy().into_owned();
     assert!(r.folder.display().to_string().contains(&piece), "{}", r.stdout);
     assert!(!r.stdout.contains("[redacted"), "{}", r.stdout);
@@ -678,17 +603,14 @@ fn assert_round_leaves_the_user_state_alone(sb: &Sandbox, state: &Path, unset_ho
 
 #[test]
 fn demo_never_touches_the_real_state_directory() {
-    // THOTH_HOME set.
     let sb = Sandbox::new();
     assert_round_leaves_the_user_state_alone(&sb, &sb.user_state(), false);
-    // THOTH_HOME unset: the default state directory in HOME.
     let sb = Sandbox::new();
     let default = sb.home().join(".thoth");
     std::fs::create_dir_all(&default).unwrap();
     assert_round_leaves_the_user_state_alone(&sb, &default, true);
 }
 
-/// DEMO-2 (AC3): `curl` on the PATH `c` gets resolves to `offline`'s stand-in.
 fn assert_curl_is_the_stand_in(offline: &Offline, c: &Command) {
     let path = c.get_envs().find(|(k, _)| *k == "PATH").and_then(|(_, v)| v).unwrap().to_os_string();
     let stand_in = offline.bin.path().join(format!("curl{}", std::env::consts::EXE_SUFFIX));
@@ -748,7 +670,6 @@ fn demo_needs_no_harness_program_and_no_network() {
     assert!(!offline.log().exists(), "curl was started");
 }
 
-/// The state of one repository the demo must leave alone.
 fn repo_state(repo: &Path) -> Vec<String> {
     let git = |args: &[&str]| {
         let out = Command::new("git").args(args).current_dir(repo).env_remove("GIT_DIR").env_remove("GIT_WORK_TREE").output().unwrap();
@@ -799,16 +720,11 @@ fn demo_leaves_the_users_repositories_alone() {
     assert!(!offline.log().exists(), "curl was started");
 }
 
-// ---------------------------------------------------------------- the user manager (REVFIX-2)
-
-/// `value` as one word of an sh script, taken literally.
 #[cfg(target_os = "linux")]
 fn sh_quoted(value: &str) -> String {
     format!("'{}'", value.replace('\'', r"'\''"))
 }
 
-/// A stand-in `name`: an sh script with `body`, in a temporary folder of its
-/// own (returned, so it lives as long as the test).
 #[cfg(target_os = "linux")]
 fn stand_in(name: &str, body: &str) -> tempfile::TempDir {
     use std::os::unix::fs::PermissionsExt;
@@ -819,9 +735,6 @@ fn stand_in(name: &str, body: &str) -> tempfile::TempDir {
     dir
 }
 
-/// A `systemd-run` that starts the real one, found by its absolute path on
-/// PATH, with `setenv` (NAME=VALUE) before its own arguments: a user manager
-/// that holds those variables, as the unit sees them.
 #[cfg(target_os = "linux")]
 fn systemd_run_with(setenv: &[String]) -> tempfile::TempDir {
     let real = on_path("systemd-run").expect("systemd-run must be on PATH for this test");
@@ -829,7 +742,6 @@ fn systemd_run_with(setenv: &[String]) -> tempfile::TempDir {
     stand_in("systemd-run", &format!("exec {} {} \"$@\"\n", sh_quoted(&real.display().to_string()), args.join(" ")))
 }
 
-/// `c` with `dirs` first on its PATH, in that order.
 #[cfg(target_os = "linux")]
 fn first_on_path(c: &mut Command, dirs: &[&Path]) {
     let path = c
@@ -842,7 +754,6 @@ fn first_on_path(c: &mut Command, dirs: &[&Path]) {
     c.env("PATH", std::env::join_paths(all).unwrap());
 }
 
-/// A `--json` round that passed with REJECT then PASS.
 #[cfg(target_os = "linux")]
 fn assert_round_passed(out: &Output) {
     let (doc, _r) = json_round(out);
@@ -851,11 +762,6 @@ fn assert_round_passed(out: &Output) {
     assert_eq!(verdicts, ["REJECT", "PASS"], "{doc}");
 }
 
-/// REVFIX-2 (AC2 a): on Linux a run's unit starts from the systemd user
-/// manager's environment; a records folder, machine name, account folder and
-/// state directory the manager holds never reach the demo's runners. The
-/// systemctl stand-in reports the same four, all of them names the units
-/// drop or set, so the demo does not refuse.
 #[cfg(target_os = "linux")]
 #[test]
 fn demo_runners_never_get_a_records_folder_or_machine_name_from_the_user_manager() {
@@ -889,9 +795,6 @@ fn demo_runners_never_get_a_records_folder_or_machine_name_from_the_user_manager
     assert!(!offline.log().exists(), "curl was started");
 }
 
-/// REVFIX-2 (AC2 b): a repository the user manager points git at never
-/// reaches the demo's runners: the round passes and that repository is left
-/// as it was.
 #[cfg(target_os = "linux")]
 #[test]
 fn demo_runners_never_get_a_git_repository_from_the_user_manager() {
@@ -916,7 +819,6 @@ fn demo_runners_never_get_a_git_repository_from_the_user_manager() {
 
 #[test]
 fn demo_keeps_everything_in_one_folder_and_remove_deletes_it() {
-    // Kept: the temporary folder holds exactly the printed folder, HOME stays empty.
     let offline = Offline::new();
     let sb = Sandbox::new();
     let mut c = offline.demo(&sb, &["--no-open", "--shell", "bash"]);
@@ -930,7 +832,6 @@ fn demo_keeps_everything_in_one_folder_and_remove_deletes_it() {
     }
     assert_eq!(names_in(&r.folder.join("accounts")), ["demo-reviewer", "demo-worker"]);
 
-    // --remove without --no-open: the page is never opened and the folder goes.
     let sb = Sandbox::new();
     let mut c = offline.demo(&sb, &["--remove", "--shell", "bash"]);
     #[cfg(target_os = "linux")]
@@ -951,7 +852,6 @@ fn demo_keeps_everything_in_one_folder_and_remove_deletes_it() {
     assert!(!Path::new(&folder).exists());
     assert!(names_in(&sb.tmp()).is_empty(), "the temporary folder: {:?}", names_in(&sb.tmp()));
 
-    // --remove --json: opened false, removed true, no commands.
     let mut c = offline.demo(&sb, &["--remove", "--json", "--shell", "bash"]);
     assert_curl_is_the_stand_in(&offline, &c);
     let out = c.output().unwrap();
@@ -992,8 +892,6 @@ fn a_demo_profile_check_starts_no_program() {
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["logged_in"], true, "{v}");
 
-    // DEMO-2 (AC4 a): with no process allowed at all, which an absolute path
-    // cannot get around. The control shows the limit refuses a start.
     #[cfg(target_os = "linux")]
     {
         let ctl_state = sb.path().join("ctl-state");
@@ -1046,8 +944,6 @@ fn a_demo_profile_check_starts_no_program() {
     }
 }
 
-/// DEMO-2 (AC4 a): the process `c` starts may start no program, by any path:
-/// its process limit (soft and hard) is 0, set in the child just before exec.
 #[cfg(target_os = "linux")]
 fn no_process_may_start(c: &mut Command) {
     use std::os::unix::process::CommandExt;
@@ -1064,11 +960,6 @@ fn no_process_may_start(c: &mut Command) {
     }
 }
 
-// ---------------------------------------------------------------- git settings (DEMO-2)
-
-/// `git ARGS` in `dir` deciding from no developer setting: GIT_CONFIG_GLOBAL
-/// at `global`, no system file, and none of the variables that point git at
-/// another repository or configuration. Its stdout without the final newline.
 fn plain_git(dir: &Path, global: &Path, args: &[&str]) -> String {
     let mut c = Command::new("git");
     c.args(args).current_dir(dir).env("GIT_CONFIG_GLOBAL", global).env("GIT_CONFIG_NOSYSTEM", "1");
@@ -1080,15 +971,12 @@ fn plain_git(dir: &Path, global: &Path, args: &[&str]) -> String {
     text(&out.stdout).trim_end_matches(['\r', '\n']).to_string()
 }
 
-/// An empty file `name` in the sandbox.
 fn empty_file(sb: &Sandbox, name: &str) -> PathBuf {
     let file = sb.path().join(name);
     std::fs::write(&file, "").unwrap();
     file
 }
 
-/// `thoth demo ARGS` without the four git identity variables, which the round
-/// keeps on purpose: one set where the tests run would author the root commit.
 fn demo_without_git_identity(sb: &Sandbox, args: &[&str]) -> Command {
     let mut c = sb.demo(args);
     for var in ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"] {
@@ -1097,7 +985,6 @@ fn demo_without_git_identity(sb: &Sandbox, args: &[&str]) -> Command {
     c
 }
 
-/// AC4 (b): the repository the round set up, read back with git.
 fn assert_demo_repository(sb: &Sandbox, r: &Round) {
     let empty = empty_file(sb, "reader-gitconfig");
     let git = |args: &[&str]| plain_git(&r.repo, &empty, args);
@@ -1145,7 +1032,6 @@ fn demo_round_ignores_the_users_git_settings() {
         plain_git(sb.path(), &writer, &["config", "--file", &file.display().to_string(), key, value]);
     };
 
-    // Hooks that would leave a line in the marker file and refuse the commit.
     let marker = sb.path().join("hook-marker");
     let hooks = sb.path().join("user-hooks");
     std::fs::create_dir_all(&hooks).unwrap();
@@ -1196,7 +1082,6 @@ fn demo_round_ignores_the_users_git_settings() {
     assert_eq!(doc["status"], "pass", "{doc}");
     assert_eq!(doc["warnings"], serde_json::json!([]), "{doc}");
 
-    // The same step results as an ordinary round.
     let attempts = doc["attempts"].as_array().unwrap();
     assert_eq!(attempts.len(), 2, "{doc}");
     let rows = |a: &Value| -> Vec<(String, Option<i64>)> {
@@ -1217,7 +1102,6 @@ fn demo_round_ignores_the_users_git_settings() {
     assert_eq!(attempts[1]["verdict"], "PASS");
     assert_eq!(attempts[1]["findings"], serde_json::json!([]));
 
-    // None of the user's settings was used or changed.
     assert!(!marker.exists(), "a hook of the user's ran");
     assert_eq!(std::fs::read(&config_env).unwrap(), b"", "GIT_CONFIG's file was written");
     assert_eq!(std::fs::read(&global).unwrap(), global_before, "the global file changed");
@@ -1225,12 +1109,6 @@ fn demo_round_ignores_the_users_git_settings() {
     assert_demo_repository(&sb, &r);
 }
 
-// ---------------------------------------------------------------- AC3 refusals
-
-/// One round made once for the refusals, whose state/demo.json is then
-/// deleted: its state folder is no longer one made by thoth demo. No refusal
-/// changes a task, run or event, so the tests share it; each checks its own
-/// task or run.
 struct Shared {
     sandbox: Sandbox,
     round: Round,
@@ -1240,11 +1118,6 @@ struct Shared {
 fn shared() -> &'static Shared {
     static SHARED: OnceLock<Shared> = OnceLock::new();
     SHARED.get_or_init(|| {
-        // A static is never dropped, so the folder outlives the run; the ones
-        // earlier runs left (older than an hour) go now. REVFIX-3: in the
-        // system temporary folder, not target/tmp: inside a suite checkout
-        // target/tmp is deep enough to push the round's review worktree's
-        // `.git` past the length git for Windows allows GIT_DIR.
         let base = std::env::temp_dir();
         for e in std::fs::read_dir(&base).into_iter().flatten().flatten() {
             let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
@@ -1262,7 +1135,6 @@ fn shared() -> &'static Shared {
     })
 }
 
-/// A new task of the shared round's repository.
 fn new_task(s: &Shared, name: &str) -> String {
     let spec = s.sandbox.path().join(format!("{name}.json"));
     std::fs::write(
@@ -1280,7 +1152,6 @@ fn assert_demo_refusal(out: &Output, profile: &str) {
     assert!(stderr.contains(&format!("profile {profile} {DEMO_ONLY}")), "stderr: {stderr}");
 }
 
-/// The run rows of a task, without what `status` computes from the clock.
 fn runs_of(s: &Shared, task: &str) -> (Value, Vec<Value>) {
     let mut v = thoth_json(&s.round.state, &s.round.repo, &["status", task]);
     let runs = v["runs"].as_array_mut().unwrap();
@@ -1353,11 +1224,6 @@ fn pipeline_defaults_set_refuses_a_demo_profile_outside_a_demo_folder() {
     assert!(shown["implementers"].is_null(), "{shown}");
 }
 
-// ---------------------------------------------------------------- git settings (SMALL-20)
-
-/// SMALL-20 T2: in a temporary folder whose name holds `#`, `;`, `"` and a
-/// backslash, the round's own gitconfig still names its empty file exactly
-/// (git would cut an unquoted value at `#` or `;`, and refuse a bare `"`).
 #[cfg(unix)]
 #[test]
 fn demo_reads_its_own_gitconfig_exactly_from_a_folder_with_git_comment_and_quote_characters() {
@@ -1383,11 +1249,6 @@ fn demo_reads_its_own_gitconfig_exactly_from_a_folder_with_git_comment_and_quote
     }
 }
 
-/// SMALL-20 T3: every git command of the round runs with GIT_CONFIG_NOSYSTEM
-/// and GIT_ATTR_NOSYSTEM at 1, though the demo was started without either.
-/// A `git` first on PATH logs both (or `unset`) with its arguments, then runs
-/// the real git; only the `git --version` probe, which runs before the
-/// round's settings exist and reads no setting, may lack them.
 #[cfg(unix)]
 #[test]
 fn every_git_command_of_the_round_reads_no_system_config_or_attributes() {

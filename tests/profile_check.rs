@@ -23,7 +23,6 @@ fn profile_check_flips_a_rate_limited_profile_back_to_active() {
     f.cmd().arg("init").assert().success();
     f.add_profile("claude-b");
 
-    // simulate what the runner does when it detects a quota interruption
     {
         let g = f.global_conn();
         g.execute(
@@ -69,9 +68,6 @@ fn profile_check_on_an_unknown_profile_fails() {
         .stderr(predicate::str::contains("no such profile"));
 }
 
-/// A `.cmd` that is not an npm shim is refused, never run: it would go through
-/// cmd.exe, which rewrites the arguments. The file it would write proves it
-/// did not run.
 #[test]
 #[cfg(windows)]
 fn profile_check_refuses_to_run_a_non_shim_cmd() {

@@ -1,177 +1,14 @@
-//! Test double for `codex exec --json`, `codex login status` and
-//! `codex app-server --listen stdio://`. Never used in
-//! production: `THOTH_CODEX_BIN` points here only from tests. Every event
-//! it prints copies a shape recorded from codex-cli 0.154 in
-//! `tests/fixtures/codex/` (docs/post-phase2/codex-worker-scope-2026-09-27.md
-//! §1); no invented field names. The usage-limit error is the one exception:
-//! it could not be triggered for real, so it is the E6 error shape carrying
-//! the strings found in the codex binary, and it is marked as such below.
-//!
-//! Test switches, all unset by default:
-//! - `FAKE_SCENARIO`: `ok` | `research_ok` | `research_unsourced` |
-//!   `research_no_sources` | `error` | `quota` | `resume` | `crash` | `slow` |
-//!   `commits_anyway` | `no_changes` | `review_pass` | `review_reject` |
-//!   `review_bad` | `review_uncited` | `auth_expired` (FC-1: writes
-//!   `FAKE_LOGOUT_MARKER`'s file, then fails with synthetic text) |
-//!   `disconnected` (FC-1: one command, then fails with the synthetic
-//!   `stream disconnected before completion` text H5 names) |
-//!   `spec_review_approve` | `spec_review_revise` | `spec_review_bad` (SR-2:
-//!   need `--output-schema` and `-o`, read
-//!   `.agent/spec-review-input/spec.json`, take the ids from the prompt's
-//!   `Every id in "criteria" must be one of:` line, and answer with the spec
-//!   review document as the final message; `bad`: `{not json`) |
-//!   `spec_review_edit` (SR-3: the same, answering a REVISE with every
-//!   criterion ok and three edits built from the spec's text: replace the
-//!   first acceptance criterion keeping its id, append a constraint, delete
-//!   the last non_goal, the last one only when there is a non_goal) |
-//!   `spec_confirm_approve` (SR-3: reads `.agent/spec-review-input/edits.json`
-//!   and `proposed.json`, answers every index ok as the final message)
-//! - `FAKE_CODEX_SCENARIO`: replaces `FAKE_SCENARIO` when set
-//! - `FAKE_TASK_ID`: the task id written into result.json
-//! - `FAKE_CODEX_ARGS_LOG`: append one JSON line per invocation with argv,
-//!   cwd and `CODEX_HOME`, so a test can pin what thoth launched
-//! - `FAKE_CODEX_LOGGED_OUT=1`: `login status` answers logged out
-//! - `FAKE_LOGOUT_MARKER=<path>` (FC-1): once that file exists, `login
-//!   status` prints `Not logged in` on stderr and exits 1
-//! - `FAKE_CODEX_EXTRA_ITEMS=1`: the `ok` run also shows a collab (subagent)
-//!   item and an MCP tool call, which a locked-down worker should never have
-//! - `FAKE_CODEX_WEB_SEARCH=1` (RES-1a): the `ok` and research runs also show
-//!   one `web_search` item (synthetic: only `id` and `type`)
-//! - RES-1a scenarios `research_ok`, `research_unsourced` and
-//!   `research_no_sources`: the `ok` run with its summary, but the claims are
-//!   the completion claim plus, for `research_ok`, `research claim 1` (with
-//!   the first item of `FAKE_SOURCES`, a JSON array of `{"url", "quote"}`)
-//!   and `research claim 2` (the rest; unset, each gets
-//!   `https://example.invalid/fake` with quote `fake quote`); for
-//!   `research_no_sources`, one research claim with `sources: []`; for
-//!   `research_unsourced`, nothing more. No URL is ever opened
-//! - `FAKE_CODEX_LAUNCHER=<symlink named node>` (Unix): re-exec through it
-//!   first, the way the npm launcher's pid turns from `codex` into `node`
-//! - `FAKE_CODEX_ROLLOUT=1`: before the `ok` run ends, write a rollout file
-//!   named after the thread under `$CODEX_HOME/sessions/2026/01/01/` with two
-//!   `token_count` lines, five-hour `used_percent` 10 then 13, same
-//!   `resets_at`; `FAKE_CODEX_ROLLOUT=reset`: the same two lines, but the
-//!   second has a later `resets_at` (the window reset mid-run);
-//!   `FAKE_CODEX_ROLLOUT=over` (SMALL-19): the two lines with readings
-//!   outside 0-100, five-hour `used_percent` 98.0 then 104.0 (same
-//!   `resets_at`) and weekly -1.0 then 2.0
-//! - `FAKE_ATTEMPTS_FILE=<path>` (FC-2): every `exec` launch appends
-//!   `resume <thread>` (`exec ... resume <thread>`) or `fresh <thread>` to
-//!   that file before it picks its scenario, and counts the file's lines:
-//!   that is launch k (from 1). `login`, `app-server` and `--version` do not
-//! - `FAKE_FIRST_SCENARIO=<name>` (FC-2): the scenario of launches 1 to
-//!   `FAKE_FIRST_TIMES` (default 1, unparsable is 1); later ones use the
-//!   usual scenario. Without `FAKE_ATTEMPTS_FILE`, k is always 1, so every
-//!   launch runs `FAKE_FIRST_SCENARIO`
-//! - `FAKE_SCENARIO_SEQUENCE=a,b,c` (AUTO-1b, as in fake-claude): the
-//!   scenario of launch k (the `FAKE_ATTEMPTS_FILE` count; always 1 without
-//!   it), the last entry once the list is used up; it wins over
-//!   `FAKE_FIRST_SCENARIO`, `FAKE_CODEX_SCENARIO` and `FAKE_SCENARIO`. Fakes
-//!   sharing one `FAKE_ATTEMPTS_FILE` share the sequence; `login`,
-//!   `app-server` and `--version` take no entry
-//! - `FAKE_CRASH_GATE=<path>` (AUTO-1b): `crash` waits (up to 120 s) for that
-//!   file after `turn.started`, then crashes as usual; unset: no wait
-//!
-//! `--version` prints `codex-cli 0.0.0-fake` (thoth doctor); no switch.
-//!
-//! `app-server` (first argument; `thoth profile usage --refresh`) reads JSON
-//! lines on stdin and answers from `tests/fixtures/codex/app-server-rate-limits.jsonl`:
-//! `initialize` gets the recorded id 0 reply, then the recorded
-//! `remoteControl/status/changed` notification; `account/rateLimits/read`
-//! gets the recorded rate-limits reply with the request's id; stdin closing
-//! exits 0. `FAKE_CODEX_APP_SERVER` changes the rate-limits answer: `ok`
-//! (default); `error` (the signed-out error, code -32600); `hang` (no answer,
-//! stdin is no longer read: writes `FAKE_CODEX_HANG_STARTED` if set when the
-//! request arrives, sleeps `FAKE_CODEX_HANG_SECS` seconds from the request (a
-//! positive integer; unset or anything else is 6), writes
-//! `FAKE_CODEX_HANG_MARKER` if set, then exits); `denied` (the recorded
-//! reply with `ordinaryUsageAllowed` false); `denied_empty` (the same, and
-//! `rateLimits.primary`/`secondary` and `rateLimitsByLimitId` null); `exit`
-//! (exit 3 right after the initialize reply).
-//!
-//! TIER-1 switch, unset by default: `FAKE_CODEX_PLAN_TYPE` changes the
-//! `planType` of the rate-limits reply (the recorded one says `plus`) on
-//! `result.rateLimits` and on every object under `result.rateLimitsByLimitId`
-//! (a non-object entry is skipped): `none` removes it, any other value
-//! replaces it. `error`, `hang` and `exit` are not affected.
-//!
-//! `thoth profile login` switches, unset by default: `codex login` is the
-//! interactive login and writes `fake-login.ok` in `CODEX_HOME`;
-//! `FAKE_LOGIN_FAIL=1` makes it exit 1 without writing; `FAKE_LOGIN_SLEEP_MS`
-//! sleeps that long first; `FAKE_LOGIN_BY_FILE=1` makes `login status` also
-//! need that file (`FAKE_CODEX_LOGGED_OUT=1` still wins).
-//!
-//! W3: the prompt is the first positional argument after `exec` (skipping
-//! options, their values and `resume <thread>`); when it is `-` or missing,
-//! stdin is read to EOF instead, as codex does. `FAKE_PROMPT_COPY=<path>`
-//! writes the prompt received, byte for byte, to that file (overwriting).
-//! Unset by default.
-//!
-//! RD-2 switch, unset by default: `FAKE_ENV_LOG=<path>` makes every `exec`
-//! launch (where `FAKE_PROMPT_COPY` is written; not `login`, `app-server` or
-//! `--version`) append one JSON line `{"names":[...]}`: the sorted names of
-//! its environment variables, never a value.
-//!
-//! `exec ... resume <thread> ...` refuses `-C`, `--add-dir` and `-s` after
-//! `resume`, exactly as codex-cli 0.154 does.
-//!
-//! Reviewer scenarios (`review_pass` | `review_reject` | `review_bad` |
-//! `review_uncited` | `review_delivery`, RVI-1, see `support/delivery_review.rs`) need `--output-schema <file>` and `-o <file>`, the way
-//! thoth launches a codex reviewer (scope §2.4, E3b). The fake reads the
-//! input thoth put in `.agent/review-input/` (with a `cat` item on the
-//! stream, as the real reviewer would), makes its final message the review
-//! document, and writes that message to the `-o` file itself - as the codex
-//! CLI does, outside the sandbox. A schema the OpenAI API would refuse for
-//! structured output (an object without `additionalProperties: false` or
-//! with a property missing from `required`) fails the turn with a 400.
-//! `FAKE_REVIEW_GATE` holds `review_pass`, `review_reject`, `review_bad` and
-//! `review_uncited` before the final message, as fake-claude's review
-//! scenarios do: the run stays `running` and nothing is recorded until the
-//! test creates the file.
-//!
-//! EVOPEN-1 switches for `review_pass`, `review_reject` and `review_bad`
-//! (unset, each behaves as before: it reads packet.md and the first code's
-//! file and cites that code):
-//! - `FAKE_REVIEW_READS` (comma-separated codes; set, even empty): after
-//!   packet.md, `cat` each listed code's file in order instead of the first
-//!   code's file; empty reads packet.md only. A missing file is still one
-//!   item, with cat's error text
-//! - `FAKE_REVIEW_CITES` (comma-separated codes): every criterion, and
-//!   `review_reject`'s extra finding, cites these instead of the first code
-//! - `FAKE_REVIEW_READ_FORM`: how each path is written: `relative` (the
-//!   default), `dot` (`./` first), `absolute` (the current folder's absolute
-//!   path, `/`-joined) or `backslash` (relative with `\`)
-//! - `FAKE_REVIEW_READ_TOGETHER=1`: one `cat` command naming every listed file
-//! - `FAKE_REVIEW_EXTRA_READS` (a JSON array of strings): after those reads,
-//!   one completed `command_execution` item per string with that text as
-//!   `command`, empty output and exit 0 (nothing is run)
-
-// Source-check scenarios: `source_check` checks file:// pages from the prompt;
-// `source_check_bad` returns {not json. Both require --output-schema and -o.
-// FAKE_SOURCE_CHECK_VERDICT overrides the computed verdict;
-// FAKE_REVIEW_GATE holds output until its file exists.
 #[path = "support/source_check.rs"]
 mod source_check;
-// RFIX-1: the same scenarios as fake-claude's (`review_fix`,
-// `fix_confirm_approve`, `fix_confirm_revise`, `fix_confirm_bad`), answered
-// as the final message to `-o` under a strict `--output-schema`.
 #[path = "support/review_fix.rs"]
 mod review_fix;
-// RVI-1: `review_delivery` reads packet.md, the evidence files and the
-// delivered result.json, judges from them and records what it read in
-// `FAKE_REVIEW_CAPTURE`; the same in fake-agy.
 #[path = "support/delivery_review.rs"]
 mod delivery_review;
 
 use std::io::Write;
 
-/// The file `codex login` writes; Thoth itself never knows it.
 const LOGIN_MARKER: &str = "fake-login.ok";
 
-/// FC-2: appends `resume <thread>` or `fresh <thread>` to
-/// `FAKE_ATTEMPTS_FILE` and returns how many lines it now holds (this
-/// launch's number, from 1). Unset: writes nothing, and every launch is the
-/// first.
 fn record_attempt(resumed: bool, id: &str) -> usize {
     let Ok(path) = std::env::var("FAKE_ATTEMPTS_FILE") else {
         return 1;
@@ -185,9 +22,6 @@ fn record_attempt(resumed: bool, id: &str) -> usize {
         .max(1)
 }
 
-/// AUTO-1b: entry `launch` (from 1) of `FAKE_SCENARIO_SEQUENCE`, the last one
-/// past its end; `None` when it is unset or holds no entry. The same rule as
-/// fake-claude's, so fakes sharing one `FAKE_ATTEMPTS_FILE` share the list.
 fn sequence_scenario(launch: usize) -> Option<String> {
     let list = std::env::var("FAKE_SCENARIO_SEQUENCE").ok()?;
     let entries: Vec<&str> = list.split(',').map(str::trim).filter(|e| !e.is_empty()).collect();
@@ -195,8 +29,6 @@ fn sequence_scenario(launch: usize) -> Option<String> {
     Some(entries.get(launch.saturating_sub(1)).unwrap_or(last).to_string())
 }
 
-/// FC-2: `FAKE_FIRST_SCENARIO` for launches 1 to `FAKE_FIRST_TIMES` (default
-/// 1, unparsable is 1); `None` otherwise or when it is unset.
 fn first_scenario(launch: usize) -> Option<String> {
     let scenario = std::env::var("FAKE_FIRST_SCENARIO").ok()?;
     let times = std::env::var("FAKE_FIRST_TIMES")
@@ -219,9 +51,6 @@ fn arg_value(args: &[String], name: &str) -> Option<String> {
         .cloned()
 }
 
-/// RD-2: appends `{"names":[...]}` to `FAKE_ENV_LOG`, the sorted names of
-/// this `exec` launch's environment variables. Names only, never a value.
-/// Unset: writes nothing.
 fn log_env_names() {
     let Some(path) = std::env::var_os("FAKE_ENV_LOG") else { return };
     let mut names: Vec<String> =
@@ -246,21 +75,14 @@ fn log_args(args: &[String]) {
     }
 }
 
-/// `codex exec` options that take a value, so their value is not mistaken for
-/// the `resume` subcommand or its thread id.
 const VALUE_OPTIONS: &[&str] = &[
     "-m", "--model", "-c", "--config", "-s", "--sandbox", "--disable", "--enable",
     "--add-dir", "-C", "--cd", "-p", "--profile", "-o", "--output-last-message",
     "--output-schema", "-i", "--image",
 ];
 
-/// Options `codex exec resume` rejects as unexpected arguments (measured on
-/// codex-cli 0.154, 2026-09-27): they belong before `resume`.
 const REJECTED_AFTER_RESUME: &[&str] = &["-C", "--cd", "--add-dir", "-s", "--sandbox"];
 
-/// The arguments after `exec`: `Ok(Some(thread))` for `exec ... resume
-/// <thread> ...`, `Ok(None)` for a fresh run, `Err` for what the real codex
-/// refuses.
 fn parse_exec(args: &[String]) -> Result<Option<String>, String> {
     let mut i = 0;
     while i < args.len() {
@@ -274,7 +96,7 @@ fn parse_exec(args: &[String]) -> Result<Option<String>, String> {
             continue;
         }
         if a != "resume" {
-            return Ok(None); // the prompt of a fresh run
+            return Ok(None);
         }
         let thread = args
             .get(i + 1)
@@ -291,10 +113,6 @@ fn parse_exec(args: &[String]) -> Result<Option<String>, String> {
     Ok(None)
 }
 
-/// The prompt of an `exec` launch (`args` after `exec`): the first
-/// positional argument - skipping options (except `-` itself), the values of
-/// `VALUE_OPTIONS` and `resume <thread>` - or stdin to EOF when that is `-` or
-/// there is none.
 fn exec_prompt(args: &[String]) -> String {
     let mut positional = None;
     let mut i = 0;
@@ -338,9 +156,6 @@ fn agent_message(id: usize, text: &str) -> serde_json::Value {
         "id": format!("item_{id}"), "type": "agent_message", "text": text}})
 }
 
-/// `item.started` then `item.completed` for one shell command, exactly as
-/// codex prints them: `/bin/bash -lc '<cmd>'`, the output folded into
-/// `aggregated_output`, the real exit code, and `failed` for a non-zero exit.
 fn command(id: usize, cmd: &str, output: &str, exit_code: i64) {
     let command = format!("/bin/bash -lc '{cmd}'");
     emit(&serde_json::json!({"type": "item.started", "item": {
@@ -366,8 +181,6 @@ fn turn_completed(output_tokens: i64) -> serde_json::Value {
         "output_tokens": output_tokens, "reasoning_output_tokens": 22}})
 }
 
-/// E6: a top-level `error` whose message is itself a JSON string, then
-/// `turn.failed` carrying the same message, then exit 1.
 fn fail_turn(inner: &serde_json::Value) -> ! {
     let message = inner.to_string();
     emit(&serde_json::json!({"type": "error", "message": message}));
@@ -375,7 +188,6 @@ fn fail_turn(inner: &serde_json::Value) -> ! {
     std::process::exit(1);
 }
 
-/// FC-1: `fail_turn`'s shape with a plain-text message.
 fn fail_turn_text(message: &str) -> ! {
     emit(&serde_json::json!({"type": "error", "message": message}));
     emit(&serde_json::json!({"type": "turn.failed", "error": {"message": message}}));
@@ -392,9 +204,6 @@ fn git_quiet(args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
-/// Polls the control-plane-generated index until it holds at least `min` rows,
-/// then returns their codes - what the worker prompt tells a real worker to
-/// read before it writes result.json.
 fn wait_for_index(min: usize, timeout: std::time::Duration) -> Vec<String> {
     let path = std::path::Path::new(".agent").join("evidence-index.json");
     let deadline = std::time::Instant::now() + timeout;
@@ -433,7 +242,6 @@ fn write_result(task_id: &str, summary: &str, codes: &[String]) {
     let _ = std::fs::write(dir.join("result.json"), serde_json::to_string_pretty(&body).unwrap());
 }
 
-/// A completed result.json with exactly these claims.
 fn write_claims_result(task_id: &str, summary: &str, claims: Vec<serde_json::Value>) {
     let dir = std::path::Path::new(".agent");
     let _ = std::fs::create_dir_all(dir);
@@ -447,8 +255,6 @@ fn write_claims_result(task_id: &str, summary: &str, claims: Vec<serde_json::Val
     let _ = std::fs::write(dir.join("result.json"), serde_json::to_string_pretty(&body).unwrap());
 }
 
-/// RES-1a: the research claims a research scenario adds after its completion
-/// claim, as in fake-claude. Opens no URL.
 fn research_claims(scenario: &str) -> Vec<serde_json::Value> {
     let claim = |n: usize, sources: serde_json::Value| {
         serde_json::json!({"kind": "research", "text": format!("research claim {n}"),
@@ -473,22 +279,13 @@ fn research_claims(scenario: &str) -> Vec<serde_json::Value> {
     }
 }
 
-/// Writes one file and reports the `file_change` item codex would print.
-/// The real codex cannot commit inside a linked worktree (scope §2.6, E9), so
-/// the normal scenarios below leave the file uncommitted; thoth commits on
-/// its behalf.
 fn add_file(id: usize, path: &str, body: &str) {
     let _ = std::fs::write(path, body);
     file_change(id, path);
 }
 
-/// `FAKE_CODEX_ROLLOUT`: the rollout file codex keeps for a thread, reduced
-/// to its `token_count` lines (shape as in codex-cli 0.154: the general
-/// bucket's `limit_id` "codex", a 300-minute `primary` and a weekly
-/// `secondary`). Unset or any other value: nothing is written.
 fn write_rollout(thread_id: &str) {
-    const RESETS_AT: i64 = 1_767_243_600; // 2026-01-01T05:00:00Z
-    // (first five-hour, second five-hour, second resets_at, first weekly, second weekly)
+    const RESETS_AT: i64 = 1_767_243_600;
     let (first, second, second_resets_at, week_first, week_second) =
         match std::env::var("FAKE_CODEX_ROLLOUT").as_deref() {
             Ok("1") => (10.0, 13.0, RESETS_AT, 2.0, 2.0),
@@ -527,9 +324,6 @@ fn write_rollout(thread_id: &str) {
     );
 }
 
-/// `FAKE_SCENARIO=commits_anyway`: a worker that bypasses the sandbox and
-/// commits its own change, exercising the case where thoth's own commit
-/// step finds nothing left to commit (AC3's third case).
 fn commit_file(id: usize, name: &str, body: &str) {
     let _ = std::fs::write(name, body);
     file_change(id, name);
@@ -543,9 +337,6 @@ fn commit_file(id: usize, name: &str, body: &str) {
         "[wt 960ce36] fake-codex-commit\n 1 file changed, 1 insertion(+)\n", 0);
 }
 
-/// `FAKE_CODEX_LAUNCHER=<path>`: like the npm `codex` (`#!/usr/bin/env
-/// node`), whose pid first shows the image `codex` and then `node`, re-exec
-/// this binary through `<path>` (a symlink named `node`), keeping the pid.
 #[cfg(unix)]
 fn relaunch_like_the_npm_launcher(args: &[String]) {
     use std::os::unix::process::CommandExt;
@@ -567,9 +358,6 @@ fn relaunch_like_the_npm_launcher(args: &[String]) {
 #[cfg(not(unix))]
 fn relaunch_like_the_npm_launcher(_args: &[String]) {}
 
-/// What the API's strict structured output demands of every object in the
-/// schema: `additionalProperties: false`, and every property listed in
-/// `required`. Returns the first violation found.
 fn strict_schema_violation(v: &serde_json::Value, at: &str) -> Option<String> {
     if v["type"] == "object" {
         if v["additionalProperties"] != serde_json::Value::Bool(false) {
@@ -594,8 +382,6 @@ fn strict_schema_violation(v: &serde_json::Value, at: &str) -> Option<String> {
     None
 }
 
-/// The acceptance criterion ids from the packet's spec section: the text
-/// before the first `:` of each `- ` line under "Acceptance criteria:".
 fn criterion_ids(packet: &str) -> Vec<String> {
     packet
         .lines()
@@ -607,7 +393,6 @@ fn criterion_ids(packet: &str) -> Vec<String> {
         .collect()
 }
 
-/// RFIX-1: the edit reviewer and the confirmer, under a strict schema.
 fn fix_review(scenario: &str, args: &[String], thread_id: &str) -> ! {
     let (Some(schema_path), Some(out_path)) = (arg_value(args, "--output-schema"), arg_value(args, "-o")) else {
         emit(&turn_started());
@@ -655,8 +440,6 @@ fn fix_review(scenario: &str, args: &[String], thread_id: &str) -> ! {
     std::process::exit(0);
 }
 
-/// The reviewer half: `--output-schema` + `-o`, read the input files, answer
-/// with the review document as the final message.
 fn review(scenario: &str, args: &[String], prompt: &str, thread_id: &str) -> ! {
     let (Some(schema_path), Some(out_path)) = (arg_value(args, "--output-schema"), arg_value(args, "-o")) else {
         emit(&turn_started());
@@ -694,7 +477,6 @@ fn review(scenario: &str, args: &[String], prompt: &str, thread_id: &str) -> ! {
     }
 
     if scenario == delivery_review::SCENARIO {
-        // RVI-1: every input file read with a `cat` on the stream.
         let mut item = 0;
         let input = delivery_review::read_with(|path| {
             let text = std::fs::read_to_string(path).ok()?;
@@ -733,8 +515,6 @@ fn review(scenario: &str, args: &[String], prompt: &str, thread_id: &str) -> ! {
         })
         .collect();
     codes.sort();
-    // EVOPEN-1: `FAKE_REVIEW_READS` (set, even empty) replaces "the first
-    // code's file" for the three scenarios that take the switches.
     let switched = matches!(scenario, "review_pass" | "review_reject" | "review_bad");
     let reads: Vec<String> = match std::env::var("FAKE_REVIEW_READS") {
         Ok(list) if switched => code_list(&list),
@@ -764,8 +544,6 @@ fn review(scenario: &str, args: &[String], prompt: &str, thread_id: &str) -> ! {
             }
         }
     }
-    // EVOPEN-1: `FAKE_REVIEW_EXTRA_READS`, one completed item per string,
-    // nothing run.
     if switched {
         let extra: Vec<String> = std::env::var("FAKE_REVIEW_EXTRA_READS")
             .ok()
@@ -793,8 +571,6 @@ fn review(scenario: &str, args: &[String], prompt: &str, thread_id: &str) -> ! {
     };
     let rejecting = scenario == "review_reject";
     let category = first_category_in(prompt);
-    // The strict schema makes `note` required, so a met criterion carries an
-    // empty one - exactly what the real codex produces.
     let criteria: Vec<serde_json::Value> = ids
         .iter()
         .enumerate()
@@ -806,7 +582,6 @@ fn review(scenario: &str, args: &[String], prompt: &str, thread_id: &str) -> ! {
                 "evidence": cite,
                 "note": if unmet { "no captured evidence shows this criterion being exercised" } else { "" },
             });
-            // ...and so do `fix_size` and `category`, on a met one too.
             if rejecting {
                 if unmet {
                     label_finding(&mut c, category.as_deref());
@@ -839,31 +614,21 @@ fn review(scenario: &str, args: &[String], prompt: &str, thread_id: &str) -> ! {
     } else {
         doc.to_string()
     };
-    // A test stages "the task moved while the review was in flight" with
-    // this gate; without it the review can be recorded (and a PASS task's
-    // worktree swept) before the test gets to move anything.
     source_check::wait_gate();
     emit(&agent_message(item.max(8), &last));
-    // The codex CLI itself writes the final message to -o, outside the sandbox.
     if let Err(e) = std::fs::write(&out_path, &last) {
         eprintln!("fake-codex: writing {out_path} failed: {e}");
         std::process::exit(1);
     }
-    // Like the implementer path: a rollout file for `FAKE_CODEX_ROLLOUT`, so
-    // a reviewer run's `run_quota` has readings (DT-1).
     write_rollout(thread_id);
     emit(&turn_completed(326));
     std::process::exit(0);
 }
 
-/// EVOPEN-1: a comma-separated code list; empty is no code.
 fn code_list(list: &str) -> Vec<String> {
     list.split(',').map(str::trim).filter(|c| !c.is_empty()).map(str::to_string).collect()
 }
 
-/// EVOPEN-1: how `FAKE_REVIEW_READ_FORM` writes a code's file: `relative`
-/// (the default), `dot`, `absolute` (the current folder, `/`-joined) or
-/// `backslash` (relative with `\`).
 fn review_read_path(code: &str, form: Option<&str>) -> String {
     let relative = format!(".agent/review-input/evidence/{code}.txt");
     match form {
@@ -877,9 +642,6 @@ fn review_read_path(code: &str, form: Option<&str>) -> String {
     }
 }
 
-/// The acceptance-criterion ids the runner listed for the spec reviewer: only
-/// the line starting `Every id in "criteria" must be one of:` (copied from
-/// fake-claude).
 fn criterion_ids_in(prompt: &str) -> Vec<String> {
     prompt
         .lines()
@@ -888,8 +650,6 @@ fn criterion_ids_in(prompt: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The first name on the prompt's `Every "category" must be one of:` line
-/// (copied from fake-claude).
 fn first_category_in(prompt: &str) -> Option<String> {
     prompt
         .lines()
@@ -899,8 +659,6 @@ fn first_category_in(prompt: &str) -> Option<String> {
         .filter(|name| !name.is_empty())
 }
 
-/// `review_reject`'s labels on an unmet criterion or an extra finding
-/// (copied from fake-claude).
 fn label_finding(finding: &mut serde_json::Value, category: Option<&str>) {
     finding["fix_size"] = serde_json::json!("S");
     if let Some(category) = category {
@@ -908,8 +666,6 @@ fn label_finding(finding: &mut serde_json::Value, category: Option<&str>) {
     }
 }
 
-/// Every `<prefix><digits>` token in `text`, first-seen order (copied from
-/// fake-claude).
 fn tokens_in(text: &str, prefix: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let p: Vec<char> = prefix.chars().collect();
@@ -937,8 +693,6 @@ fn tokens_in(text: &str, prefix: &str) -> Vec<String> {
     out
 }
 
-/// SR-3: the string entries of a spec's list field, `[]` when absent (copied
-/// from fake-claude).
 fn spec_list(spec: &serde_json::Value, key: &str) -> Vec<String> {
     spec[key]
         .as_array()
@@ -946,10 +700,7 @@ fn spec_list(spec: &serde_json::Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// SR-3: the first 10 characters of the trimmed entry, or the whole entry.
 fn anchor_of(entry: &str) -> String {
-    // Counted after trimming, like Thoth does: when the tenth character is
-    // a space the anchor goes on to the next non-space one.
     let mut out = String::new();
     for c in entry.trim().chars() {
         out.push(c);
@@ -960,8 +711,6 @@ fn anchor_of(entry: &str) -> String {
     out
 }
 
-/// SR-3: the edit document of `spec_review_edit`: `criteria` as given, three
-/// edits built from the spec's own text (copied from fake-claude).
 fn spec_edit_doc(spec: &serde_json::Value, ids: &[String], criteria: Vec<serde_json::Value>) -> serde_json::Value {
     let criterion = ids.first().cloned().unwrap_or_else(|| "AC1".to_string());
     let acs = spec_list(spec, "acceptance_criteria");
@@ -992,9 +741,6 @@ fn spec_edit_doc(spec: &serde_json::Value, ids: &[String], criteria: Vec<serde_j
     serde_json::json!({"verdict": "REVISE", "criteria": criteria, "edits": edits})
 }
 
-/// SR-2, the spec reviewer half: `--output-schema` + `-o`, read the spec the
-/// runner wrote, answer with the spec review document as the final message.
-/// SR-3: `spec_review_edit` and `spec_confirm_approve` too.
 fn spec_review(scenario: &str, args: &[String], prompt: &str, thread_id: &str) -> ! {
     let (Some(schema_path), Some(out_path)) = (arg_value(args, "--output-schema"), arg_value(args, "-o")) else {
         emit(&turn_started());
@@ -1016,8 +762,6 @@ fn spec_review(scenario: &str, args: &[String], prompt: &str, thread_id: &str) -
             "message": format!("Invalid schema for response_format 'codex_output_schema': {bad}")}}));
     }
     let input_dir = std::path::Path::new(".agent").join("spec-review-input");
-    // SR-3: the author's check reads the edits and the proposed spec, and
-    // answers every index ok.
     if scenario == "spec_confirm_approve" {
         let edits_text = std::fs::read_to_string(input_dir.join("edits.json")).unwrap_or_default();
         let edits: Option<Vec<serde_json::Value>> = serde_json::from_str(&edits_text).ok();
@@ -1093,7 +837,6 @@ fn spec_review(scenario: &str, args: &[String], prompt: &str, thread_id: &str) -
         doc.to_string()
     };
     emit(&agent_message(8, &last));
-    // The codex CLI itself writes the final message to -o, outside the sandbox.
     if let Err(e) = std::fs::write(&out_path, &last) {
         eprintln!("fake-codex: writing {out_path} failed: {e}");
         std::process::exit(1);
@@ -1103,12 +846,8 @@ fn spec_review(scenario: &str, args: &[String], prompt: &str, thread_id: &str) -
     std::process::exit(0);
 }
 
-/// The app-server exchange recorded from codex-cli 0.154: the initialize
-/// reply, one notification, the rate-limits reply.
 const APP_SERVER_FIXTURE: &str = include_str!("../../tests/fixtures/codex/app-server-rate-limits.jsonl");
 
-/// `app-server`: answers JSON lines on stdin the way codex's app-server does
-/// over stdio, following `FAKE_CODEX_APP_SERVER` (see the file header).
 fn app_server() -> ! {
     use std::io::BufRead;
     let recorded: Vec<serde_json::Value> = APP_SERVER_FIXTURE
@@ -1142,10 +881,6 @@ fn app_server() -> ! {
                         if let Some(path) = std::env::var_os("FAKE_CODEX_HANG_STARTED") {
                             let _ = std::fs::write(path, "started\n");
                         }
-                        // `FAKE_CODEX_HANG_SECS`: how long the stand-in hangs.
-                        // The timeout test sets it well above the timeout so
-                        // its "ended at once" bound can stay under half of
-                        // this lifetime.
                         let hang_secs = std::env::var("FAKE_CODEX_HANG_SECS")
                             .ok()
                             .and_then(|v| v.trim().parse::<u64>().ok())
@@ -1166,8 +901,6 @@ fn app_server() -> ! {
                     }
                     _ => {}
                 }
-                // TIER-1 switch: `none` drops `planType`, any other value
-                // replaces it, on `rateLimits` and every bucket object.
                 if let Ok(plan) = std::env::var("FAKE_CODEX_PLAN_TYPE") {
                     let set = |v: &mut serde_json::Value| {
                         let Some(obj) = v.as_object_mut() else { return };
@@ -1201,8 +934,6 @@ fn main() {
     relaunch_like_the_npm_launcher(&args);
     log_args(&args);
 
-    // `codex login` (`thoth profile login`): the real one does not create
-    // CODEX_HOME, so this refuses a missing one. Prints nothing on stdout.
     if args == ["login"] {
         let home = std::env::var("CODEX_HOME").ok().map(std::path::PathBuf::from);
         let Some(home) = home.filter(|h| h.is_dir()) else {
@@ -1221,9 +952,6 @@ fn main() {
         std::process::exit(0);
     }
 
-    // `codex login status`: exit 0 and "Logged in using ChatGPT" on stderr
-    // when logged in; nothing about email or plan. CODEX_HOME must name a
-    // real directory, which is how a test proves thoth set it.
     if args.len() >= 2 && args[0] == "login" && args[1] == "status" {
         let home_ok = std::env::var("CODEX_HOME")
             .map(|h| std::path::Path::new(&h).is_dir())
@@ -1232,7 +960,6 @@ fn main() {
             || std::env::var("CODEX_HOME")
                 .map(|h| std::path::Path::new(&h).join(LOGIN_MARKER).is_file())
                 .unwrap_or(false);
-        // FC-1: `FAKE_LOGOUT_MARKER` names a file the `auth_expired` run writes.
         let logout_marker = std::env::var_os("FAKE_LOGOUT_MARKER")
             .is_some_and(|p| std::path::Path::new(&p).is_file());
         if home_ok
@@ -1247,12 +974,10 @@ fn main() {
         std::process::exit(1);
     }
 
-    // `codex app-server --listen stdio://` (thoth profile usage --refresh)
     if args.first().map(String::as_str) == Some("app-server") {
         app_server();
     }
 
-    // `codex --version` (thoth doctor)
     if args == ["--version"] {
         println!("codex-cli 0.0.0-fake");
         std::process::exit(0);
@@ -1265,7 +990,6 @@ fn main() {
     let resume_thread = match parse_exec(&args[1..]) {
         Ok(r) => r,
         Err(msg) => {
-            // clap's wording and exit code, as the real codex answers
             eprintln!("error: {msg}");
             std::process::exit(2);
         }
@@ -1281,11 +1005,7 @@ fn main() {
     let thread_id = resume_thread
         .clone()
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    // FC-2: which launch this is (`FAKE_ATTEMPTS_FILE`), and the scenario
-    // for it (`FAKE_FIRST_SCENARIO` for the first `FAKE_FIRST_TIMES`).
     let launch = record_attempt(resume_thread.is_some(), &thread_id);
-    // `FAKE_CODEX_SCENARIO` wins over `FAKE_SCENARIO`, so one test can run
-    // codex and claude in different scenarios.
     let scenario = sequence_scenario(launch).or_else(|| first_scenario(launch)).unwrap_or_else(|| {
         std::env::var("FAKE_CODEX_SCENARIO")
             .or_else(|_| std::env::var("FAKE_SCENARIO"))
@@ -1307,8 +1027,6 @@ fn main() {
             emit(&agent_message(0, "I'll run the checks, leave my change uncommitted, then stop.\n"));
             command(1, "echo hello-stdout", "hello-stdout\n", 0);
             command(2, "sh -c \"echo oops >&2; exit 3\"", "oops\n", 3);
-            // E5: codex keeps the head and tail of a long output and says how
-            // much it dropped in between.
             command(3, "seq 1 200000", "1\n2\n3\n... 240319 bytes omitted ...\n199999\n200000\n", 0);
             if std::env::var("FAKE_CODEX_EXTRA_ITEMS").as_deref() == Ok("1") {
                 for (id, ty) in [(4, "collab_tool_call"), (5, "mcp_tool_call")] {
@@ -1318,8 +1036,6 @@ fn main() {
                     }
                 }
             }
-            // NOT a recording: no web search was captured from codex. Only
-            // `id` and `type`, the two keys thoth reads from an item.
             if std::env::var("FAKE_CODEX_WEB_SEARCH").as_deref() == Ok("1") {
                 for ev in ["item.started", "item.completed"] {
                     emit(&serde_json::json!({"type": ev, "item": {"id": "item_7", "type": "web_search"}}));
@@ -1341,7 +1057,6 @@ fn main() {
             std::process::exit(0);
         }
         "error" => {
-            // exec-error-bad-model.jsonl, verbatim apart from the model name
             emit(&serde_json::json!({"type": "item.completed", "item": {"id": "item_0",
                 "type": "error", "message": "Model metadata for `no-such-model-xyz` not found. Defaulting to fallback metadata; this can degrade performance and cause issues."}}));
             emit(&turn_started());
@@ -1350,9 +1065,6 @@ fn main() {
                 "message": "The 'no-such-model-xyz' model is not supported when using Codex with a ChatGPT account."}}));
         }
         "quota" => {
-            // NOT a recording: codex's usage limit could not be triggered
-            // (scope §1 E6). The E6 error shape, carrying the strings found in
-            // the codex binary.
             emit(&turn_started());
             command(1, "echo before-the-limit", "before-the-limit\n", 0);
             fail_turn(&serde_json::json!({"type": "error", "status": 429, "error": {
@@ -1375,8 +1087,6 @@ fn main() {
             std::process::exit(0);
         }
         "no_changes" => {
-            // AC2's no-op case: the worker touches nothing, so thoth's
-            // post-run commit has nothing to add and the candidate is the base.
             emit(&turn_started());
             emit(&agent_message(0, "Nothing needs to change here.\n"));
             command(1, "echo nothing-to-do", "nothing-to-do\n", 0);
@@ -1402,8 +1112,6 @@ fn main() {
         }
         "spec_review_approve" | "spec_review_revise" | "spec_review_bad" | "spec_review_edit"
         | "spec_confirm_approve" => spec_review(&scenario, &args, &prompt, &thread_id),
-        // FC-1: the session was revoked, and from now on `login status` says
-        // logged out. Synthetic text, not a recording.
         "auth_expired" => {
             emit(&turn_started());
             if let Some(p) = std::env::var_os("FAKE_LOGOUT_MARKER") {
@@ -1411,8 +1119,6 @@ fn main() {
             }
             fail_turn_text("fake-codex: session revoked (synthetic text, not a recording)");
         }
-        // FC-1: the stream dropped mid-turn. The string H5 names; codex's real
-        // error could not be recorded.
         "disconnected" => {
             emit(&turn_started());
             command(1, "echo before-the-drop", "before-the-drop\n", 0);

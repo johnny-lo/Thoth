@@ -3,9 +3,6 @@ mod common;
 use predicates::prelude::*;
 use std::time::{Duration, Instant};
 
-// Normalize image name: trim whitespace, lowercase, then remove one trailing
-// .exe (case-insensitive). Used by pid_alive to verify process identity across
-// Windows' case-insensitive filesystems and variable .exe capitalization.
 fn normalize_image_stem(s: &str) -> String {
     let trimmed = s.trim().to_lowercase();
     if trimmed.ends_with(".exe") {
@@ -17,12 +14,10 @@ fn normalize_image_stem(s: &str) -> String {
 
 #[test]
 fn normalize_image_stem_handles_mixed_case_exe_extension() {
-    // AC1: lowercase, trim whitespace, and strip trailing .exe (case-insensitive)
     assert_eq!(normalize_image_stem("Thoth.Exe"), "thoth");
     assert_eq!(normalize_image_stem("THOTH.EXE"), "thoth");
     assert_eq!(normalize_image_stem("thoth"), "thoth");
 
-    // AC2: do not strip .exe from middle of name
     assert_ne!(normalize_image_stem("thoth-x.exe"), normalize_image_stem("thoth"));
     assert_eq!(normalize_image_stem("thoth-x.exe"), "thoth-x");
 }
@@ -50,46 +45,19 @@ fn wait_until_running(f: &common::Fixture, run_id: &str) -> i64 {
     }
 }
 
-/// Whether `pid` is listed **and** is still running `image`.
-///
-/// Whole-branch review Minor 2: this used to match the pid number alone, and
-/// the assertions that use it run tens of seconds after that pid was force
-/// killed, in a test that spawns dozens of processes. Windows recycles pids
-/// aggressively, so "the pid is listed" was not evidence the killed process
-/// was alive - it was evidence *something* holds that number now, and the
-/// test failed on an unrelated process getting it. Matching the image name
-/// too (stem, case-insensitive, `.exe` dropped) is what `cancel`'s own
-/// escalation already does with `process::image_name` for the same reason.
 fn pid_alive(pid: u32, image: &str) -> bool {
-    // Linux support: the tasklist parsing moved to `common::pid_alive`, which
-    // has a `/proc` branch as well; the image-match rule above is unchanged.
     common::pid_alive(pid, image)
 }
 
-/// The image every worker in these tests is, via `THOTH_CLAUDE_BIN` (except
-/// the escalation test, which runs copies under its own names; see
-/// `isolated_bins`).
 const WORKER_IMAGE: &str = "fake-claude";
 
-/// FLAKY-1: copies of the thoth and fake-claude binaries under names no other
-/// process of the suite runs, so a pid this test's runner or worker freed and
-/// another test's `thoth`, `fake-claude` or `sleep` then took never matches
-/// by image name: neither in this test's own liveness checks nor in
-/// `cancel`'s escalation, which would otherwise kill that other process.
 struct IsolatedBins {
     thoth: std::path::PathBuf,
     fake_claude: std::path::PathBuf,
-    /// The stems the copies run as (`/proc/PID/comm`, `tasklist`'s image).
     runner_image: String,
     worker_image: String,
 }
 
-/// Makes the copies in the fixture's home. Each name carries this test
-/// process's id as 8 hex digits (fixed width, so no copy's name is a prefix
-/// of another's), stays within the 15 bytes Linux keeps in `/proc/PID/comm`,
-/// keeps `.exe` on Windows, and is no prefix of any image the suite starts.
-/// The thoth copy's name starts with `thoth`, so the dead-runner rule still
-/// counts it as a thoth process.
 fn isolated_bins(f: &common::Fixture) -> IsolatedBins {
     let tag = format!("{:08x}", std::process::id());
     let runner_image = format!("thothc{tag}");
@@ -105,16 +73,12 @@ fn isolated_bins(f: &common::Fixture) -> IsolatedBins {
     IsolatedBins { thoth, fake_claude, runner_image, worker_image }
 }
 
-/// `Fixture::cmd`, but running the thoth copy with `THOTH_CLAUDE_BIN` set to
-/// the fake-claude copy; every other variable and the cwd as `cmd` sets them.
 fn isolated_cmd(f: &common::Fixture, bins: &IsolatedBins) -> assert_cmd::Command {
     let mut c = f.cmd_of(&bins.thoth);
     c.env("THOTH_CLAUDE_BIN", &bins.fake_claude);
     c
 }
 
-/// The state and start time (fields 3 and 22) of `/proc/PID/stat`, and
-/// whether its name field is `(name)`.
 #[cfg(not(windows))]
 fn proc_stat(pid: u32, name: &str) -> Option<(String, u64, bool)> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -122,15 +86,10 @@ fn proc_stat(pid: u32, name: &str) -> Option<(String, u64, bool)> {
     let named = stat[..=close].ends_with(&format!("({name})"));
     let mut rest = stat[close + 1..].split_whitespace();
     let state = rest.next()?.to_string();
-    // field 3 was just read; field 22 is 18 further on
     let start = rest.nth(18)?.parse().ok()?;
     Some((state, start, named))
 }
 
-/// FLAKY-1: the Linux grandchild counts as alive only while the same pid
-/// still has the start time it had when the test first saw it, still runs
-/// `sleep`, and is no zombie; so a process that later took the freed pid
-/// never reads as the grandchild.
 #[cfg(not(windows))]
 fn grandchild_alive(pid: u32, start: u64) -> bool {
     match proc_stat(pid, "sleep") {
@@ -139,9 +98,6 @@ fn grandchild_alive(pid: u32, start: u64) -> bool {
     }
 }
 
-/// Sets `runs.heartbeat_at` directly to `seconds_ago` in the past, so a test
-/// can put a run past `STALE_AFTER_SECONDS` (15s) without actually waiting
-/// that long for a wall clock to catch up.
 fn age_heartbeat(f: &common::Fixture, run_id: &str, seconds_ago: i64) {
     let then = (time::OffsetDateTime::now_utc() - time::Duration::seconds(seconds_ago))
         .format(&time::format_description::well_known::Rfc3339)
@@ -176,9 +132,6 @@ fn cancel_stops_a_slow_run_and_the_child_tree_dies() {
     let v: serde_json::Value =
         serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap();
     assert_eq!(v["status"].as_str(), Some("cancelled"), "{v}");
-    // Fix round 2 minor: this is the non-escalated (layer 1) path - the
-    // runner itself honoured `cancel_requested` - so `escalated` must be
-    // explicitly false, not just absent from a loose substring check.
     assert_eq!(v["escalated"].as_bool(), Some(false), "{v}");
 
     let (code, status) = f.wait_for(&task_id, "60s");
@@ -206,33 +159,13 @@ fn cancel_stops_a_slow_run_and_the_child_tree_dies() {
 
 #[test]
 fn cancel_escalates_when_the_runner_is_dead_and_still_settles_the_row() {
-    // `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` is intentional design (Task 6
-    // review), not a bug: a runner that dies takes its still-running worker
-    // down with it (the worker's job had only one handle - the runner's), so
-    // a crashed runner never leaves a worker burning quota unsupervised. This
-    // test pins that guarantee first, then exercises `cancel`'s escalation
-    // path against the aftermath: `worker_pid` is already gone by the time
-    // `cancel` looks, and the image-name check must recognise that rather
-    // than trying to kill an unrelated (possibly since-reused) pid. The row
-    // still has to settle `cancelled` - that's the guarantee that matters
-    // when nothing is left to kill, exactly as when a kill fails, `cancel`
-    // must not just return an error and leave the run stuck `running`.
     let f = common::fixture();
-    // FLAKY-1: the runner and worker run under names unique to this test
-    // process (see `isolated_bins`), so a pid either of them freed and another
-    // test's process took is neither "still alive" here nor killed by cancel.
     let bins = isolated_bins(&f);
     let runner_image = bins.runner_image.as_str();
     let worker_image = bins.worker_image.as_str();
     f.cmd().arg("init").assert().success();
     f.add_profile("claude-b");
     let (task_id, _) = f.create_task(common::Fixture::SPEC);
-    // Linux (review finding 4): the worker also starts a grandchild that
-    // `setsid`s out of its session and process group (fake-claude's
-    // FAKE_SPAWN_CHILD), so this pins that the runner's death takes the
-    // *whole* worker tree, not just its root. Windows keeps the root-only
-    // form: its job covers the grandchild as well, but that assertion has not
-    // been run on a Windows machine yet.
     let d = {
         let mut c = isolated_cmd(&f, &bins);
         c.env("FAKE_SCENARIO", "slow").env("FAKE_TASK_ID", &task_id);
@@ -245,8 +178,6 @@ fn cancel_escalates_when_the_runner_is_dead_and_still_settles_the_row() {
     };
     let run_id = d["run_id"].as_str().unwrap().to_string();
     let worker_pid = wait_until_running(&f, &run_id) as u32;
-    // FLAKY-1 (new): the isolation is in effect - the worker the runner
-    // started, as `events --json` reports it, is the fake-claude copy.
     let started = f
         .events_json(&task_id)
         .into_iter()
@@ -275,7 +206,6 @@ fn cancel_escalates_when_the_runner_is_dead_and_still_settles_the_row() {
             std::thread::sleep(Duration::from_millis(100));
         }
     };
-    // FLAKY-1: from here on the grandchild is this pid with this start time.
     #[cfg(not(windows))]
     let grandchild_start: u64 = proc_stat(grandchild, "sleep")
         .map(|(_, start, _)| start)
@@ -298,15 +228,8 @@ fn cancel_escalates_when_the_runner_is_dead_and_still_settles_the_row() {
         p as u32
     };
 
-    // Kill ONLY the runner: no `/T`, no cgroup. This is the scenario
-    // `cancel`'s escalation exists for - nobody is left alive to honour
-    // `cancel_requested`.
     common::kill_pid_only(runner_pid);
 
-    // Pin the guarantee under test: within 5 s the worker must also be gone,
-    // because its job's only handle was the runner's (Windows) / because the
-    // runner's systemd unit kills its whole cgroup once its main process is
-    // gone (Linux).
     let mut tries = 0;
     while pid_alive(worker_pid, worker_image) && tries < 20 {
         std::thread::sleep(Duration::from_millis(250));
@@ -330,13 +253,8 @@ fn cancel_escalates_when_the_runner_is_dead_and_still_settles_the_row() {
         );
     }
 
-    // Age the heartbeat directly via SQL rather than sleeping in real time
-    // for STALE_AFTER_SECONDS (15s): `cancel` still polls for
-    // CANCEL_GRACE_SECONDS (10s) before checking staleness, but the
-    // staleness check itself no longer has to race a wall clock.
     age_heartbeat(&f, &run_id, 30);
 
-    // the thoth copy, so `cancel` expects the runner pid to run its stem
     let out = isolated_cmd(&f, &bins)
         .args(["cancel", &run_id, "--json"])
         .assert()
@@ -348,18 +266,6 @@ fn cancel_escalates_when_the_runner_is_dead_and_still_settles_the_row() {
         serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap();
     assert_eq!(v["escalated"].as_bool(), Some(true), "{v}");
 
-    // I3: the worker pid can be recycled by the OS between the moment it
-    // died (above) and the moment `cancel`'s image-name check inspects it.
-    // `confirm_then_kill` now treats a pid whose image no longer matches the
-    // expected harness stem as a `kill_error` ("pid now runs ...  - not
-    // killing") rather than silently treating it as "already gone" - that is
-    // the whole point of the image-name check, and it makes this test's
-    // outcome timing-dependent. Accept either honest outcome: no reuse
-    // collision (`cancelled`, no kill errors), or a detected reuse (`failed`,
-    // every kill error explicitly about the image mismatch). Either way the
-    // escalation must have happened and the worker must be dead - a false
-    // "cancelled" over a still-live worker is what the check exists to
-    // prevent.
     let kill_errors: Vec<String> = v["kill_errors"]
         .as_array()
         .unwrap()
@@ -381,7 +287,6 @@ fn cancel_escalates_when_the_runner_is_dead_and_still_settles_the_row() {
     }
     assert!(!pid_alive(worker_pid, worker_image), "the worker must be gone either way: {v}");
 
-    // the row is settled, not left half-written
     let conn = f.state_conn();
     let (rstatus, err): (String, Option<String>) = conn
         .query_row(
@@ -411,13 +316,6 @@ fn cancel_escalates_when_the_runner_is_dead_and_still_settles_the_row() {
             |r| r.get(0),
         )
         .unwrap();
-    // Fix round 2 (I1): `confirm_then_kill`'s benign "pid is simply gone"
-    // outcome is worded "pid gone" (as opposed to the image-mismatch "not
-    // killing" outcome). "pid gone" is the expected wording *unless* the OS
-    // recycled the pid before `cancel` got to look (I3), in which case the
-    // "not killing" image-mismatch wording is the honest - and equally
-    // acceptable - outcome. See the `status` match above for why both are
-    // allowed.
     if status == "cancelled" {
         assert!(
             escalation_detail.contains("pid gone"),
@@ -431,10 +329,6 @@ fn cancel_escalates_when_the_runner_is_dead_and_still_settles_the_row() {
         );
     }
 
-    // Whole-branch review Minor 2: the duplicate `!pid_alive(worker_pid)`
-    // that used to sit here is gone - the identical assertion above, right
-    // after the escalation, already proves it and nothing between the two
-    // could resurrect the worker.
     assert!(
         !pid_alive(runner_pid, runner_image),
         "runner must still be gone"
@@ -468,13 +362,11 @@ fn quota_interruption_then_resume_reaches_in_review() {
     let run_id = d["run_id"].as_str().unwrap().to_string();
     assert_eq!(f.wait_for(&task_id, "120s").1, "interrupted");
 
-    // the operator decides the window has reset
     f.cmd()
         .args(["profile", "check", "claude-b"])
         .assert()
         .success();
 
-    // resume: the fake only succeeds when it is given --resume
     f.cmd()
         .env("FAKE_SCENARIO", "resume")
         .env("FAKE_TASK_ID", &task_id)
@@ -488,7 +380,6 @@ fn quota_interruption_then_resume_reaches_in_review() {
     assert_eq!(status, "in_review");
 
     let conn = f.state_conn();
-    // resume keeps the same run_id and the same attempt
     let (rstatus, attempt): (String, i64) = conn
         .query_row(
             "SELECT status, attempt FROM runs WHERE run_id = ?1",
@@ -503,7 +394,6 @@ fn quota_interruption_then_resume_reaches_in_review() {
         .unwrap();
     assert_eq!(total_runs, 1, "resume must not create a second run");
 
-    // the claim says "resumed", proving the fake saw --resume
     let text: String = conn
         .query_row("SELECT text FROM claims WHERE run_id = ?1", [&run_id], |r| r.get(0))
         .unwrap();
@@ -517,7 +407,6 @@ fn quota_interruption_then_resume_reaches_in_review() {
         .unwrap();
     assert!(ev.contains("resumed"), "summary should say resumed: {ev}");
 
-    // the prompt sent on resume is the resume prompt, not the original spec
     let prompt = std::fs::read_to_string(
         f.home_path()
             .join("repos")
@@ -567,9 +456,6 @@ fn reroute_after_a_crash_opens_a_second_run_and_reuses_the_worktree() {
     assert_eq!(second["worktree"].as_str().unwrap(), first_wt);
     assert_eq!(second["worktree_reused"].as_bool(), Some(true));
 
-    // dispatch has already moved the task off `interrupted`, so the wait below is
-    // not a race between this process and the runner starting up. Reading
-    // "interrupted" here would mean the transition was left to the runner.
     let after_dispatch: String = {
         let conn = f.state_conn();
         conn.query_row(
@@ -714,6 +600,5 @@ fn submit_refuses_a_run_that_is_still_live() {
         .unwrap();
     assert_eq!(claims_after, claims_before, "a refused submit must not write any claims");
 
-    // Clean up the still-running slow job so this test does not leak a process.
     f.cmd().args(["cancel", &run_id]).assert().success();
 }

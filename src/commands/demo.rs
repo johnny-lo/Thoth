@@ -1,40 +1,3 @@
-//! `thoth demo` (DEMO-1): someone without any AI account watches one whole
-//! round on their own computer. The command makes one new folder
-//! `thoth-demo-XXXXXX` in the system temporary folder, holding a throwaway
-//! git repository (`repo`), the demo's own state directory (`state`, with
-//! `demo.json` written first), the two scripted accounts (`accounts/ID`) and
-//! the task's spec (`task.json`), then runs the round with the ordinary
-//! commands (`thoth init`, `profile add`, `task create`, `dispatch`, `wait`,
-//! `review start`, `report`) as child processes against that state
-//! directory, so the round takes the real path and the same commands show it
-//! afterwards. The worker and the reviewer are `thoth demo-agent` (the
-//! `demo` harness, `adapter::demo`).
-//!
-//! The user's own state directory, settings, secrets, profiles and
-//! repositories are never read or written: every command of the round (its
-//! git commands, the thoth commands, the runners and the scripted worker and
-//! reviewer they start) gets the user's environment without the variables in
-//! `DROPPED` and `DROPPED_PREFIXES` and every `THOTH_` variable but
-//! `THOTH_LANG`, with THOTH_HOME at the demo's `state` and (DEMO-2) git's
-//! settings of `git_settings`: GIT_CONFIG_GLOBAL at the folder's `gitconfig`
-//! (core.excludesFile and core.attributesFile at the empty `git-empty`),
-//! GIT_CONFIG_NOSYSTEM and GIT_ATTR_NOSYSTEM at 1, GIT_CONFIG_COUNT at 0 and
-//! GIT_CONFIG_PARAMETERS empty, so no git setting, ignore file or attributes
-//! file of the user's changes the round. (REVFIX-2) On Linux each runner is a
-//! systemd user unit, which starts from the user manager's environment: every
-//! unit of the round is started with `UnsetEnvironment=` for the dropped names
-//! a login may copy there (`unit_unset_names`), and the demo refuses, before
-//! it makes anything, when the manager holds any other dropped name
-//! (`manager_names_kept`). The command ignores the directory it was started
-//! in. The program that opens the report page (xdg-open, or
-//! explorer on Windows) is not part of the round: it gets the user's own
-//! environment, as with `thoth report --open`, because the browser or other
-//! program it starts may keep running after the demo and must not keep the
-//! demo's state folder or git settings. Everything it prints is
-//! masked with its own state directory (the environment only, before that
-//! exists), so it prints its errors itself instead of returning them to
-//! `main`, whose masker reads the user's.
-
 use crate::adapter::demo as harness;
 use crate::lang::{fill, text, Lang};
 use crate::output::eprintln_with;
@@ -46,7 +9,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// Every message-table entry the demo prints (the table's own test checks them).
 #[cfg(test)]
 pub const MESSAGE_KEYS: &[&str] = &[
     "demo.intro",
@@ -87,16 +49,9 @@ const REVIEWER: &str = "demo-reviewer";
 const PROVIDER: &str = "thoth-demo";
 const TIMEOUT: &str = "5m";
 const REASON: &str = "thoth demo";
-/// DEMO-2: git's settings for the round (GIT_CONFIG_GLOBAL), in the folder.
 const GITCONFIG: &str = "gitconfig";
-/// DEMO-2: the round's empty ignore and attributes file, beside `GITCONFIG`.
 const GIT_EMPTY: &str = "git-empty";
 
-/// The variables what the demo starts never gets (besides every `THOTH_`
-/// one but `THOTH_LANG`, the two score keys of `secret_env_vars`, and every
-/// `GIT_CONFIG_KEY_n` and `GIT_CONFIG_VALUE_n`): the old state directory, the
-/// harnesses' own account folders, git's pointers to some other repository
-/// and (DEMO-2) to some other configuration.
 const DROPPED: [&str; 13] = [
     "AGENTCTL_HOME",
     "CLAUDE_CONFIG_DIR",
@@ -113,13 +68,8 @@ const DROPPED: [&str; 13] = [
     "GIT_TEMPLATE_DIR",
 ];
 
-/// DEMO-2: the prefixes of the dropped `GIT_CONFIG_KEY_n` and
-/// `GIT_CONFIG_VALUE_n`.
 const DROPPED_PREFIXES: [&str; 2] = ["GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"];
 
-/// Whether the demo drops the variable `name` from what it starts: one of
-/// `DROPPED`, `DROPPED_PREFIXES` or the score keys, or a `THOTH_` variable
-/// but `THOTH_LANG`, the name compared in upper case, as Windows does.
 fn dropped(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
     let thoth = name.starts_with("THOTH_") && name != "THOTH_LANG";
@@ -127,22 +77,10 @@ fn dropped(name: &str) -> bool {
     thoth || git_group || DROPPED.contains(&name.as_str()) || crate::commands::settings::secret_env_vars().contains(&name.as_str())
 }
 
-/// The environment of everything the demo starts: `vars` without the names
-/// `dropped` drops. THOTH_HOME is set by the caller; `round_env` adds git's
-/// settings.
 pub(crate) fn child_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(OsString, OsString)> {
     vars.filter(|(k, _)| !dropped(&k.to_string_lossy())).collect()
 }
 
-/// REVFIX-2: the names every systemd user unit thoth starts for a state
-/// directory `thoth demo` made gets in its `UnsetEnvironment=` (Linux): the
-/// unit starts from the user manager's environment, which may hold them, and
-/// systemd applies that property last, after the manager's environment and
-/// every `--setenv`. `DROPPED`, then the environment variable of every
-/// setting but THOTH_LANG (the demo keeps it) and THOTH_HOME (thoth sets it
-/// for the unit), the score keys included. The other names the demo drops
-/// (any other `THOTH_` variable, `GIT_CONFIG_KEY_n`, `GIT_CONFIG_VALUE_n`, a
-/// differently spelled form) are refused instead (`manager_names_kept`).
 #[cfg(target_os = "linux")]
 pub(crate) fn unit_unset_names() -> Vec<&'static str> {
     let settings = crate::commands::settings::REGISTRY
@@ -152,11 +90,6 @@ pub(crate) fn unit_unset_names() -> Vec<&'static str> {
     DROPPED.iter().copied().chain(settings).collect()
 }
 
-/// REVFIX-2: the names of `systemctl --user show-environment`'s output (one
-/// `NAME=VALUE` a line) that the demo drops and no unit of the round would
-/// drop or set: not, spelled exactly, THOTH_HOME or one of
-/// `unit_unset_names` (UnsetEnvironment= and --setenv match a name exactly).
-/// Sorted by byte value, each once, as the output spells them; no value.
 #[cfg(target_os = "linux")]
 fn manager_names_kept(output: &str) -> Vec<String> {
     let unset = unit_unset_names();
@@ -171,14 +104,6 @@ fn manager_names_kept(output: &str) -> Vec<String> {
     names
 }
 
-/// DEMO-2: the git variables the round sets, so no git setting of the user's
-/// decides anything: the demo's own global file `gitconfig`, no system file
-/// or system attributes, an empty `-c` and `GIT_CONFIG_COUNT` group. They
-/// are set rather than only dropped because on Linux a runner is a systemd
-/// user unit, which starts from the user manager's environment with the
-/// dispatching thoth's variables copied on top: a name set wins over the
-/// manager's. (REVFIX-2: a dropped name the manager holds is unset for the
-/// unit, `unit_unset_names`, or refused, `manager_names_kept`.)
 fn git_settings(gitconfig: &Path) -> [(OsString, OsString); 5] {
     [
         ("GIT_CONFIG_GLOBAL".into(), gitconfig.as_os_str().to_owned()),
@@ -189,8 +114,6 @@ fn git_settings(gitconfig: &Path) -> [(OsString, OsString); 5] {
     ]
 }
 
-/// The environment of the round: `child_env` of `vars`, the user's own
-/// copies of the names `git_settings` sets left out, then those settings.
 pub(crate) fn round_env(vars: impl Iterator<Item = (OsString, OsString)>, gitconfig: &Path) -> Vec<(OsString, OsString)> {
     let settings = git_settings(gitconfig);
     let mut env: Vec<(OsString, OsString)> = child_env(vars)
@@ -204,22 +127,15 @@ pub(crate) fn round_env(vars: impl Iterator<Item = (OsString, OsString)>, gitcon
     env
 }
 
-/// `value` as a double-quoted git configuration value, every `\` and `"`
-/// escaped, so git reads it back exactly (unquoted, `#` or `;` would start a
-/// comment).
 fn git_quoted(value: &str) -> String {
     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// The text of the round's `gitconfig`: core.excludesFile and
-/// core.attributesFile at `empty`, so no ignore or attributes file of the
-/// user's git config folder is read.
 fn gitconfig_text(empty: &str) -> String {
     let value = git_quoted(empty);
     format!("[core]\n\texcludesFile = {value}\n\tattributesFile = {value}\n")
 }
 
-/// A path as git settings get it: forward slashes on Windows.
 fn git_path(path: &Path) -> String {
     let text = path.display().to_string();
     if cfg!(windows) {
@@ -229,7 +145,6 @@ fn git_path(path: &Path) -> String {
     }
 }
 
-/// The task's spec.
 fn spec() -> Value {
     json!({
         "goal": "Add greeting.txt with the line Hello, Thoth!",
@@ -245,13 +160,11 @@ fn spec() -> Value {
     })
 }
 
-/// Six random lowercase letters and digits.
 fn random_suffix() -> String {
     const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
     uuid::Uuid::new_v4().as_bytes()[..6].iter().map(|b| ALPHABET[*b as usize % ALPHABET.len()] as char).collect()
 }
 
-/// A new `thoth-demo-XXXXXX` under `tmp`, as its plain absolute path.
 fn make_folder(tmp: &Path) -> std::io::Result<PathBuf> {
     let mut last = None;
     for _ in 0..20 {
@@ -267,8 +180,6 @@ fn make_folder(tmp: &Path) -> std::io::Result<PathBuf> {
     Err(last.unwrap_or_else(|| std::io::Error::other("no free folder name")))
 }
 
-/// The commands that look at the round afterwards, for `shell`, the folder's
-/// removal last.
 pub(crate) fn commands_for(shell: UserShell, repo: &str, state: &str, task: &str, folder: &str) -> Vec<String> {
     let looks = [format!("status {task}"), format!("evidence list {task}"), format!("review show {task}"), "events --since 0".to_string()];
     let mut out = Vec::new();
@@ -294,7 +205,6 @@ pub(crate) fn commands_for(shell: UserShell, repo: &str, state: &str, task: &str
     out
 }
 
-/// `E001 exit 0, E002 exit 1`: each command row's code with its exit code.
 pub(crate) fn codes_line(rows: &[CommandRow]) -> String {
     rows.iter()
         .map(|r| format!("{} exit {}", r.code, r.exit_code.map(|c| c.to_string()).unwrap_or_else(|| "-".into())))
@@ -302,7 +212,6 @@ pub(crate) fn codes_line(rows: &[CommandRow]) -> String {
         .join(", ")
 }
 
-/// Why the round stopped, and at which step.
 struct Stop {
     step: u32,
     what: String,
@@ -315,7 +224,6 @@ fn stop(step: u32, what: &str, why: impl Into<String>) -> Stop {
     Stop { step, what: what.to_string(), why: why.into() }
 }
 
-/// One command row of a run, as `evidence list` gives it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CommandRow {
     pub(crate) code: String,
@@ -323,15 +231,12 @@ pub(crate) struct CommandRow {
     pub(crate) exit_code: Option<i64>,
 }
 
-/// An attempt of the round: its implementer run and command rows, and the
-/// review of it (`review show`).
 struct Attempt {
     run_id: String,
     rows: Vec<CommandRow>,
     review: Value,
 }
 
-/// An error document, or `error: MESSAGE`, on stderr.
 fn fail(json_mode: bool, masker: &Masker, message: &str) {
     let message = masker.mask_text(message).0;
     if json_mode {
@@ -341,8 +246,6 @@ fn fail(json_mode: bool, masker: &Masker, message: &str) {
     }
 }
 
-/// Whether `program ARGS` starts and exits 0 with `env`: its stdout then;
-/// why not, otherwise.
 fn starts(env: &[(OsString, OsString)], program: &str, args: &[&str]) -> std::result::Result<String, String> {
     let mut cmd = Command::new(program);
     cmd.args(args).env_clear().envs(env.iter().cloned()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -362,7 +265,6 @@ fn starts(env: &[(OsString, OsString)], program: &str, args: &[&str]) -> std::re
     }
 }
 
-/// AC5's refusals, in order, before anything is created.
 fn refusal(lang: Lang, env: &[(OsString, OsString)]) -> Option<String> {
     if std::env::var_os("THOTH_RUN_ID").is_some() {
         return Some(text(lang, "demo.refuse_run").to_string());
@@ -373,7 +275,6 @@ fn refusal(lang: Lang, env: &[(OsString, OsString)]) -> Option<String> {
     #[cfg(target_os = "linux")]
     match starts(env, "systemctl", &["--user", "show-environment"]) {
         Err(why) => return Some(fill(text(lang, "demo.refuse_systemd"), &[&why])),
-        // REVFIX-2: what the manager holds reaches every unit of the round.
         Ok(output) => {
             let kept = manager_names_kept(&output);
             if !kept.is_empty() {
@@ -450,7 +351,6 @@ struct Round {
 }
 
 impl Round {
-    /// One step line on stdout (not with --json).
     fn say(&self, line: &str) {
         if !self.json {
             use std::io::Write;
@@ -464,7 +364,6 @@ impl Round {
         fill(text(self.lang, key), args)
     }
 
-    /// A warning: on stderr now, and in the --json document.
     fn warn(&mut self, w: String) {
         if !self.json {
             eprintln_with(&self.masker, &format!("warning: {w}"));
@@ -483,7 +382,6 @@ impl Round {
         cmd
     }
 
-    /// `git ARGS` in `cwd`.
     fn git(&self, step: u32, cwd: &Path, args: &[&str]) -> Step<()> {
         let what = format!("git {}", args.first().copied().unwrap_or(""));
         let out = self.command(Path::new("git"), cwd).args(args).output().map_err(|e| stop(step, &what, e.to_string()))?;
@@ -493,8 +391,6 @@ impl Round {
         Err(stop(step, &what, String::from_utf8_lossy(&out.stderr).trim().to_string()))
     }
 
-    /// `thoth ARGS --json` in the repository: the exit code and the document.
-    /// Warnings the command reported are passed on.
     fn thoth_code(&mut self, step: u32, args: &[&str]) -> Step<(i32, Value)> {
         let what = format!(
             "thoth {}",
@@ -536,7 +432,6 @@ impl Round {
         }
     }
 
-    /// `thoth wait --run RUN`; a run still going after 5 minutes is cancelled.
     fn wait(&mut self, step: u32, run: &str) -> Step<Value> {
         let (code, doc) = self.thoth_code(step, &["wait", "--run", run, "--timeout", TIMEOUT])?;
         if code == crate::commands::wait::TIMEOUT_EXIT_CODE {
@@ -558,7 +453,6 @@ impl Round {
         Ok(doc)
     }
 
-    /// The command rows of `run`, in code order.
     fn commands_of(&mut self, step: u32, run: &str) -> Step<Vec<CommandRow>> {
         let task = self.task.clone();
         let doc = self.thoth(step, &["evidence", "list", &task])?;
@@ -575,8 +469,6 @@ impl Round {
             .collect())
     }
 
-    /// One attempt's worker: dispatch, wait, then the delivery check (the
-    /// task is in_review only when its result.json was accepted).
     fn implement(&mut self, step: u32, check_step: u32) -> Step<String> {
         let task = self.task.clone();
         let doc = self.thoth(
@@ -604,8 +496,6 @@ impl Round {
         Ok(run)
     }
 
-    /// One review: review start, wait, then the verdict `review show` holds
-    /// for that run, which must be `expected`.
     fn review(&mut self, step: u32, expected: &str) -> Step<Value> {
         let task = self.task.clone();
         let doc = self.thoth(
@@ -638,9 +528,6 @@ impl Round {
         Ok(shown)
     }
 
-    /// Step 1: the repository, the demo's state directory and the two accounts.
-    /// The round's `gitconfig` and `git-empty` come first, before any git
-    /// command reads them.
     fn set_up(&mut self) -> Step<()> {
         let empty = self.folder.join(GIT_EMPTY);
         std::fs::write(&empty, "").map_err(|e| stop(1, GIT_EMPTY, e.to_string()))?;
@@ -792,8 +679,6 @@ impl Round {
         Ok(())
     }
 
-    /// `--remove`: once every runner of the round has exited, the folder
-    /// goes; a failure is a warning that says how to delete it.
     fn remove_folder(&mut self) -> bool {
         let task = self.task.clone();
         let pids: Vec<u32> = match self.thoth_code(9, &["status", &task]) {
@@ -821,8 +706,6 @@ impl Round {
     }
 }
 
-/// Whether `pid` is still a running thoth process (a pid now held by another
-/// program is gone).
 fn runner_alive(pid: u32) -> bool {
     match crate::process::image_name(pid) {
         Ok(Some(image)) => {
@@ -834,8 +717,6 @@ fn runner_alive(pid: u32) -> bool {
     }
 }
 
-/// `remove_dir_all`, again after making every file writable (git keeps its
-/// objects read-only, which Windows refuses to delete), a few times over.
 fn remove_tree(dir: &Path) -> std::io::Result<()> {
     let mut last = None;
     for attempt in 0..5u64 {
@@ -871,12 +752,9 @@ fn make_writable(dir: &Path) {
     }
 }
 
-/// Elsewhere a read-only file in a writable folder can be deleted as it is.
 #[cfg(not(windows))]
 fn make_writable(_dir: &Path) {}
 
-/// A review's findings as (id, category, note, cited codes): every unmet
-/// criterion, then every extra finding (`extra_findings[N]`).
 fn findings_of(review: &Value) -> Vec<(String, Option<String>, String, Vec<String>)> {
     let codes = |v: &Value| -> Vec<String> {
         v["evidence"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
@@ -941,7 +819,6 @@ mod tests {
             kept,
             ["PATH", "HOME", "THOTH_LANG", "GIT_AUTHOR_NAME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"]
         );
-        // DEMO-2: the round's environment replaces the user's git settings.
         let round = round_env(vars.into_iter(), Path::new("/t/f/gitconfig"));
         let value = |name: &str| -> Vec<String> {
             round.iter().filter(|(k, _)| k == name).map(|(_, v)| v.to_string_lossy().into_owned()).collect()
@@ -953,8 +830,6 @@ mod tests {
         assert_eq!(value("GIT_ATTR_NOSYSTEM"), ["1"]);
     }
 
-    /// REVFIX-2 (AC1): the names a demo unit is started without, and the
-    /// names of the manager's environment that are refused instead.
     #[cfg(target_os = "linux")]
     #[test]
     fn demo_units_unset_the_dropped_names_and_every_setting_variable_and_the_rest_is_refused() {

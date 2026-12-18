@@ -8,32 +8,20 @@ use super::settle::log_runner_error;
 use rusqlite::Connection;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The harness a run's stream comes from, and what the runner collects from
-/// it besides the `StreamTally`: codex's commands become evidence as they
-/// arrive, and its item kinds are counted; anything else the harness adds
-/// goes through its launch hooks.
 pub(super) struct StreamState<'a> {
     pub(super) adapter: Box<dyn HarnessAdapter>,
-    /// The adapter's per-launch additions (`HarnessAdapter::launch_hooks`).
     pub(super) launch: Box<dyn LaunchHooks>,
     pub(super) codex: bool,
-    /// A reviewer run: its commands are never recorded as evidence.
     pub(super) reviewer: bool,
-    /// A worker or source-check reviewer of a research task: codex has the
-    /// web search on, so a `web_search` item is expected.
     pub(super) research: bool,
     pub(super) worker_pid: u32,
     pub(super) place: RunPlace<'a>,
-    /// Evidence rows recorded straight from the stream (codex) or by the
-    /// launch hooks.
     pub(super) evidence_recorded: u64,
-    /// Item kinds outside `codex::EXPECTED_ITEM_TYPES`, each with the ids
-    /// seen, so a started-then-completed item counts once.
     pub(super) unexpected_items: BTreeMap<String, BTreeSet<String>>,
+    pub(super) first_call_settled: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 impl StreamState<'_> {
-    /// Collab/subagent items: codex's own form of a spawned subagent.
     pub(super) fn subagents(&self) -> i64 {
         self.unexpected_items
             .iter()
@@ -42,21 +30,14 @@ impl StreamState<'_> {
             .sum()
     }
 
-    /// The launch hooks' commands whose outcome is now known (all of them
-    /// with `last`), counted into `evidence_recorded`.
     pub(super) fn settle_commands(&mut self, conn: &Connection, run: &state::Run, session_id: Option<&str>, last: bool) {
         self.evidence_recorded += self.launch.settle_commands(conn, run, &self.place, session_id, last);
     }
 
-    /// The stream has ended: the launch hooks write what they held back.
     pub(super) fn after_stream(&mut self, conn: &Connection, run: &state::Run) {
         self.launch.after_stream(conn, run, &self.place);
     }
 
-    /// Records one codex command as `command` evidence and republishes the
-    /// index, so `.agent/evidence-index.json` is current before the worker
-    /// writes result.json. Best-effort like the inbox drain: a failure is
-    /// logged, never fatal.
     pub(super) fn record_command(
         &mut self,
         conn: &Connection,
@@ -102,12 +83,6 @@ impl StreamState<'_> {
     }
 }
 
-/// Codex's top-level `error`: the failure, unless a result line (`turn.failed`,
-/// or a `turn.completed` after a recovered error) follows and replaces it. A
-/// newer `error` replaces an older one - a transient error followed by a
-/// usage-limit error is a quota stop - but never a `turn.*` result, which is
-/// told apart by the subtype `error_result` gives it (the event type).
-/// The `run_usage` event, plus the `subagents_spawned` warning when any were.
 pub(crate) fn append_usage(conn: &Connection, run: &state::Run, usage: serde_json::Value, subagents: Option<i64>) {
     let _ = state::append_event(
         conn,
@@ -134,6 +109,78 @@ pub(crate) fn append_usage(conn: &Connection, run: &state::Run, usage: serde_jso
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum FirstCall {
+    NotModelCall,
+    NoUsage,
+    Usage(serde_json::Value),
+}
+
+pub fn first_call(event: &StreamEvent, prompt_bytes: Option<u64>) -> FirstCall {
+    let (harness, input, cache_read, cache_write) = match event {
+        StreamEvent::Assistant {
+            main_model_call: true,
+            input_tokens,
+            cache_creation_input_tokens,
+            cache_read_input_tokens,
+            ..
+        } => (
+            crate::adapter::HARNESS_CLAUDE_CODE,
+            *input_tokens,
+            *cache_read_input_tokens,
+            *cache_creation_input_tokens,
+        ),
+        StreamEvent::StepUsage { input_tokens, cache_read_tokens, .. } => {
+            (crate::adapter::antigravity::HARNESS_NAME, *input_tokens, *cache_read_tokens, None)
+        }
+        _ => return FirstCall::NotModelCall,
+    };
+    let Some(input) = input else {
+        return FirstCall::NoUsage;
+    };
+    let context = if harness == crate::adapter::HARNESS_CLAUDE_CODE {
+        input + cache_read.unwrap_or(0) + cache_write.unwrap_or(0)
+    } else {
+        input
+    };
+    if context <= 0 {
+        return FirstCall::NoUsage;
+    }
+    FirstCall::Usage(serde_json::json!({
+        "harness": harness,
+        "context_tokens": context,
+        "input_tokens": input,
+        "cache_read_tokens": cache_read,
+        "cache_write_tokens": cache_write,
+        "prompt_bytes": prompt_bytes,
+    }))
+}
+
+fn note_first_call(conn: &Connection, run: &state::Run, stream: &StreamState<'_>, event: &StreamEvent) {
+    if stream.first_call_settled.get() {
+        return;
+    }
+    let prompt_bytes = std::fs::metadata(stream.place.run_dir.join("prompt.txt")).ok().map(|m| m.len());
+    match first_call(event, prompt_bytes) {
+        FirstCall::NotModelCall => {}
+        FirstCall::NoUsage => stream.first_call_settled.set(true),
+        FirstCall::Usage(detail) => {
+            stream.first_call_settled.set(true);
+            if let Err(e) = state::append_event(
+                conn,
+                &NewEvent {
+                    task_id: Some(run.task_id.clone()),
+                    run_id: Some(run.run_id.clone()),
+                    event_type: event_type::FIRST_TURN.to_string(),
+                    detail,
+                },
+            ) {
+                log_runner_error(&stream.place.run_dir, &format!("recording first_turn failed: {e:#}"));
+            }
+        }
+    }
+}
+
 pub(super) fn note_harness_error(tally: &mut StreamTally, r: ResultEvent) {
     let replaceable = match &tally.result {
         None => true,
@@ -152,20 +199,15 @@ pub(super) fn handle_line(
     tally: &mut StreamTally,
 ) {
     tally.lines += 1;
-    match stream.adapter.parse_stream_line(line) {
+    let event = stream.adapter.parse_stream_line(line);
+    note_first_call(conn, run, stream, &event);
+    match event {
         StreamEvent::Init {
             session_id,
             model,
             cwd,
             tools,
         } => {
-            // `cwd` only ever appears on this one event (02-evidence-capture.md:121)
-            // and `model` is the model the harness actually resolved, which may not
-            // be the alias we asked for - both worth having in the audit trail.
-            // AGY-1 (AC3): `tools` is the list agy reported on `init`, as
-            // written, and `tool_count` its length; both null when the
-            // harness reported none (Claude, codex, or an unusable list). A
-            // record for comparing agy versions later, not a permission list.
             let mut detail = serde_json::json!({
                 "session_id": session_id,
                 "model": model,
@@ -173,9 +215,6 @@ pub(super) fn handle_line(
                 "tools": tools,
                 "tool_count": tools.as_ref().map(Vec::len),
             });
-            // The npm `codex` launcher's pid reads `codex` right after spawn
-            // and `node` about 0.5 s later; by `thread.started` it has settled,
-            // so this is the image `cancel` should expect.
             if stream.codex {
                 detail["worker_image"] =
                     serde_json::json!(process::image_name(stream.worker_pid).ok().flatten());
@@ -193,9 +232,6 @@ pub(super) fn handle_line(
                 stream.launch.on_session(id);
             }
             if session_id.is_some() {
-                // Codex names its thread only here, and a run interrupted
-                // before `turn.completed` needs it to resume; so does any
-                // harness that names its session late.
                 if stream.adapter.names_session_late() {
                     let _ = state::set_run_session_and_usage(
                         conn,
@@ -208,7 +244,7 @@ pub(super) fn handle_line(
                 tally.session_id = session_id;
             }
         }
-        StreamEvent::Assistant { session_id } => {
+        StreamEvent::Assistant { session_id, .. } => {
             if tally.session_id.is_none() {
                 tally.session_id = session_id;
             }
@@ -220,8 +256,6 @@ pub(super) fn handle_line(
             windows,
         } => {
             tally.saw_rate_limit_warning = true;
-            // S3-12: every window, not only the five-hour one; `run_quota`
-            // reads this run's five-hour readings back from these events.
             let windows: Vec<serde_json::Value> = windows
                 .iter()
                 .map(|w| {
@@ -270,9 +304,6 @@ pub(super) fn handle_line(
             );
         }
         StreamEvent::Result(mut r) => {
-            // Codex's stream names no model and has no subagent count, so the
-            // requested model takes turn.completed's output tokens and the
-            // subagent count is the collab items seen.
             if stream.codex {
                 r.model_usage = r.output_tokens.map(|t| vec![(run.model.clone(), t)]);
                 r.subagents_spawned = Some(stream.subagents());
@@ -288,8 +319,6 @@ pub(super) fn handle_line(
                 None,
                 None,
             );
-            // The token kinds go in beside it: added up for a per-turn usage
-            // (Claude), replaced for a cumulative one (codex, antigravity).
             let _ = state::record_run_tokens(
                 conn,
                 &run.run_id,
@@ -303,10 +332,6 @@ pub(super) fn handle_line(
                 },
                 r.usage_cumulative,
             );
-            // Which models ran and how many subagents were spawned. Names are
-            // informational (Claude Code's own background work adds a little
-            // haiku to a normal run); a spawned subagent is the signal. Neither
-            // event changes a status.
             let models: serde_json::Map<String, serde_json::Value> = r
                 .model_usage
                 .iter()
@@ -326,11 +351,6 @@ pub(super) fn handle_line(
                     serde_json::json!(stream.unexpected_items.keys().collect::<Vec<_>>());
             }
             stream.launch.extend_usage(&mut usage);
-            // Hooks that hold it back write it from `after_stream`, which
-            // every path out of `run_worker_inner` after the spawn calls: the
-            // DB poll give-up, the kill-wait deadline, a `try_wait` or `wait`
-            // error (both return through `?`), and the common exit after the
-            // loop that clean exits, crashes, timeouts and cancels all break to.
             if let Some((usage, subagents)) = stream.launch.hold_usage(usage, r.subagents_spawned) {
                 append_usage(conn, run, usage, subagents);
             }
@@ -340,13 +360,7 @@ pub(super) fn handle_line(
             tally.unparsable_lines += 1;
             tally.unparsable_bytes += raw_len as u64;
         }
-        // Codex's top-level `error`: the failure, unless a result line
-        // (`turn.failed`, or a `turn.completed` after a recovered error)
-        // follows and replaces it.
         StreamEvent::HarnessError(r) => note_harness_error(tally, r),
-        // A reviewer's own commands are not evidence about the
-        // implementation (brief §1, Open question 4): a codex reviewer's
-        // `cat`s are left in stream.jsonl only, as a Claude reviewer's are.
         StreamEvent::CommandCompleted { .. } if stream.reviewer => {}
         StreamEvent::CommandCompleted {
             item_id,
@@ -372,7 +386,6 @@ pub(super) fn handle_line(
                 ids.insert(id);
             }
         }
-        // Anything else is the launch hooks' to act on (or ignore).
         event => stream.launch.on_event(&event),
     }
 }

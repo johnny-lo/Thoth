@@ -1,7 +1,3 @@
-//! CFG-1: the settings registry. Every run uses a temporary THOTH_HOME, the
-//! fake CLIs and a temporary repo; nothing here reaches a real CLI or the
-//! network.
-
 mod common;
 
 use serde_json::{json, Value};
@@ -12,7 +8,6 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 const FAKE_CLAUDE: &str = env!("CARGO_BIN_EXE_fake-claude");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The shell-detection variables, cleared so each test decides them.
 const SHELL_VARS: [&str; 7] = [
     "MSYSTEM",
     "SHLVL",
@@ -63,8 +58,6 @@ fn plugin_list() -> String {
         .to_string()
 }
 
-/// A `doctor` command with the fakes, a plugin of this version and a clean
-/// shell environment.
 fn doctor_cmd(f: &common::Fixture) -> assert_cmd::Command {
     let mut c = f.cmd();
     c.env("FAKE_CLAUDE_PLUGINS", plugin_list());
@@ -74,7 +67,6 @@ fn doctor_cmd(f: &common::Fixture) -> assert_cmd::Command {
     c
 }
 
-/// `init`, profile `claude-a` and the approved check `t1`.
 fn healthy_repo(f: &common::Fixture) {
     f.cmd().arg("init").assert().success();
     f.add_profile("claude-a");
@@ -94,8 +86,6 @@ fn list_shows_every_setting_with_its_source_and_what_lives_elsewhere_without_wri
     assert_eq!(out.status.code(), Some(0));
     let v = json_of(&out);
     let settings = v["settings"].as_array().unwrap();
-    // AUTO-1a: no hard-coded total (verify-slots was added last); every key
-    // is listed once.
     let keys: std::collections::BTreeSet<&str> = settings.iter().map(|s| s["key"].as_str().unwrap()).collect();
     assert_eq!(keys.len(), settings.len());
     assert!(keys.contains("verify-slots"));
@@ -198,7 +188,11 @@ fn set_and_unset_store_text_integer_and_language_keys_and_refuse_bad_values() {
         .args(["config", "get", "live-quota-timeout-ms", "--json"])
         .output()
         .unwrap();
-    assert_eq!(json_of(&out), json!({"key":"live-quota-timeout-ms","value":"5000"}));
+    let got = json_of(&out);
+    assert_eq!(
+        got,
+        json!({"key":"live-quota-timeout-ms","value":"5000","headline":got["headline"],"next_commands":[]})
+    );
     let list = |env: Option<&str>| {
         let mut c = f.cmd();
         c.env_remove("THOTH_LIVE_QUOTA_TIMEOUT_MS");
@@ -254,7 +248,6 @@ fn set_and_unset_store_text_integer_and_language_keys_and_refuse_bad_values() {
     assert_eq!(json_of(&out)["value"], "zh-TW");
 
     let before = fs::read_to_string(config_json(&f)).unwrap();
-    // (arguments, text stderr must contain, extra environment variable)
     type Bad<'a> = (Vec<&'a str>, Option<&'a str>, Option<(&'a str, &'a str)>);
     let bad: Vec<Bad> = vec![
         (vec!["config", "set", "live-quota-timeout-ms", "0"], None, None),
@@ -344,7 +337,8 @@ fn a_broken_or_odd_config_file_is_named_by_list_and_doctor_and_warned_once_elsew
         stdout_of(&out)
     );
     let out = f.cmd().args(["config", "get", "live-quota", "--json"]).output().unwrap();
-    assert_eq!(json_of(&out), json!({"key":"live-quota","value":"off"}));
+    let got = json_of(&out);
+    assert_eq!(got, json!({"key":"live-quota","value":"off","headline":got["headline"],"next_commands":[]}));
     let out = f.cmd().args(["config", "unset", "live-quota"]).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(fs::read_to_string(&path).unwrap(), "broken");
@@ -390,7 +384,6 @@ fn a_broken_config_file_is_warned_once_by_a_command_that_reads_only_the_language
     let path = config_json(&f);
     let needle = format!("warning: {} cannot be used (", path.display());
 
-    // `profile list`, the command that shows the operator's setup.
     let g = common::fixture();
     g.cmd().arg("init").assert().success();
     let list_path = config_json(&g);
@@ -412,7 +405,6 @@ fn a_broken_config_file_is_warned_once_by_a_command_that_reads_only_the_language
         assert!(!stderr_of(&out).contains("warning:"), "{args:?}: {}", stderr_of(&out));
     }
 
-    // `profile check` reads the claude-bin setting and nothing else from the file.
     fs::write(&path, "broken").unwrap();
     let out = f.cmd().args(["profile", "check", "claude-b", "--json"]).output().unwrap();
     assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
@@ -425,7 +417,6 @@ fn a_broken_config_file_is_warned_once_by_a_command_that_reads_only_the_language
     let e = stderr_of(&out);
     assert_eq!(e.matches(&needle).count(), 1, "{e}");
 
-    // a usable file: neither form warns
     fs::write(&path, r#"{"live_quota":true}"#).unwrap();
     for args in [&["profile", "check", "claude-b", "--json"][..], &["profile", "check", "claude-b"][..]] {
         let out = f.cmd().args(args).output().unwrap();
@@ -449,7 +440,6 @@ fn doctor_knows_every_stored_key_and_flags_only_unknown_ones() {
     let c = item(&v, "config");
     assert_eq!(c["status"], "ok", "{v:#}");
     assert_eq!(c["data"]["unknown_keys"], json!([]));
-    // RJ-1: same_provider_rotation is retired: neither unknown nor stored
     let mut want = vec![
         "require_reason", "scores_auto_refresh", "language", "claude_bin", "codex_bin", "agy_bin",
         "live_quota_timeout_ms", "scores_url", "aa_url", "live_quota",
@@ -537,8 +527,6 @@ fn mcp_lists_settings_read_only_without_secret_values_and_has_no_set_tool() {
     s.send(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}));
     let list = s.send(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}));
     let tools = list["result"]["tools"].as_array().unwrap();
-    // AUTO-1a: no hard-coded total (the pipeline tools were added); every
-    // tool is listed once and thoth_guide stays last.
     let unique: std::collections::BTreeSet<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(unique.len(), tools.len());
     assert_eq!(tools.last().unwrap()["name"], "thoth_guide");
@@ -555,8 +543,6 @@ fn mcp_lists_settings_read_only_without_secret_values_and_has_no_set_tool() {
     let res = s.call(3, "thoth_config_list", json!({}));
     assert_eq!(res["result"]["isError"], false, "{res}");
     let sc = &res["result"]["structuredContent"];
-    // AUTO-1a: the same list the CLI gives, compared before and after
-    // rather than counted.
     let cli = json_of(&f.cmd().env_remove("THOTH_LANG").args(["config", "list", "--json"]).output().unwrap());
     assert_eq!(sc["settings"].as_array().unwrap().len(), cli["settings"].as_array().unwrap().len());
     assert!(sc["elsewhere"].is_object());

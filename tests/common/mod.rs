@@ -3,7 +3,6 @@
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
-/// Run git in `dir` and return trimmed stdout. Panics with git's stderr on failure.
 pub fn git(dir: &Path, args: &[&str]) -> String {
     let out = std::process::Command::new("git")
         .args(args)
@@ -20,9 +19,6 @@ pub fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-/// RJ-1: the launch commands no longer pick a model or effort, so the
-/// `dispatch` and `review start` helpers add `--model MODEL` and
-/// `--effort medium` when `extra` does not give them.
 fn launch_defaults(extra: &[&str], model: &'static str) -> Vec<&'static str> {
     let has = |flag: &str| {
         extra.iter().any(|a| *a == flag || a.starts_with(&format!("{flag}=")))
@@ -37,14 +33,6 @@ fn launch_defaults(extra: &[&str], model: &'static str) -> Vec<&'static str> {
     out
 }
 
-/// SMALL-13: the variables of the operator's own environment that must never
-/// reach a thoth child started by a test. Some are what a thoth run exports to
-/// its worker (so a suite run inside a worker neither trips `review record`'s
-/// run guard nor writes into that worker's inbox), some pick the operator's
-/// accounts, benchmark keys or shared records, and `CLAUDE_PLUGIN_ROOT` makes
-/// `thoth mcp` compare the operator's installed plugin and refuse calls. A test
-/// that needs one on purpose sets it again after calling `scrubbed` or
-/// `scrubbed_assert`.
 pub const OPERATOR_ENV: [&str; 10] = [
     "THOTH_RUN_ID",
     "THOTH_INBOX_DIR",
@@ -58,8 +46,6 @@ pub const OPERATOR_ENV: [&str; 10] = [
     "CLAUDE_PLUGIN_ROOT",
 ];
 
-/// A `std::process::Command` for a thoth binary without the `OPERATOR_ENV`
-/// variables. Wrap the command right where it is created, before any `.env`.
 pub fn scrubbed(mut c: std::process::Command) -> std::process::Command {
     for var in OPERATOR_ENV {
         c.env_remove(var);
@@ -67,7 +53,6 @@ pub fn scrubbed(mut c: std::process::Command) -> std::process::Command {
     c
 }
 
-/// The same for an `assert_cmd::Command`.
 pub fn scrubbed_assert(mut c: assert_cmd::Command) -> assert_cmd::Command {
     for var in OPERATOR_ENV {
         c.env_remove(var);
@@ -78,12 +63,9 @@ pub fn scrubbed_assert(mut c: assert_cmd::Command) -> assert_cmd::Command {
 pub struct Fixture {
     pub home: TempDir,
     pub repo: TempDir,
-    /// `config_dir` as `profile add --json` reported it, per profile id, for
-    /// `seed_run`: thoth stores the long spelling of an 8.3 short temp path.
     profile_config_dirs: std::cell::RefCell<std::collections::HashMap<String, String>>,
 }
 
-/// A fresh THOTH_HOME plus a throwaway git repo with two commits.
 pub fn fixture() -> Fixture {
     let home = tempfile::tempdir().expect("tempdir");
     let repo = tempfile::tempdir().expect("tempdir");
@@ -109,50 +91,32 @@ impl Fixture {
         self.home.path().to_path_buf()
     }
 
-    /// A `thoth` invocation with HOME and cwd pre-wired.
-    ///
-    /// The variables a thoth run exports to its worker are removed, so a
-    /// suite run *inside* a worker (Thoth working on itself) neither trips
-    /// `review record`'s run guard nor appends test garbage to that worker's
-    /// real inbox. A test that needs one sets it again after this call.
     pub fn cmd(&self) -> assert_cmd::Command {
         self.cmd_of(env!("CARGO_BIN_EXE_thoth"))
     }
 
-    /// `cmd`'s environment and cwd for any program path (a copy of the thoth
-    /// binary, say), as an `assert_cmd::Command`.
     pub fn cmd_of(&self, program: impl AsRef<std::ffi::OsStr>) -> assert_cmd::Command {
         assert_cmd::Command::from_std(self.std_cmd_of(program))
     }
 
-    /// `cmd`'s environment and cwd for any program path, as a
-    /// `std::process::Command`, for a test that spawns it and waits.
     pub fn std_cmd_of(&self, program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
         let mut c = scrubbed(std::process::Command::new(program));
-        // RJ-2: Agent Arena needs no key, so point it at a file:// path that
-        // does not exist; no test reaches huggingface.co.
         c.env("THOTH_ARENA_URL", offline_arena_url(self.home.path()));
         c.env("THOTH_HOME", self.home.path());
         c.env("THOTH_CLAUDE_BIN", env!("CARGO_BIN_EXE_fake-claude"));
-        // Never the real codex: every test that launches one gets the fake.
         c.env("THOTH_CODEX_BIN", env!("CARGO_BIN_EXE_fake-codex"));
         c.env("THOTH_AGY_BIN", env!("CARGO_BIN_EXE_fake-agy"));
-        // TEST-2: test-only switch (debug builds) that shortens the 1 s poll of the runner and `thoth wait`.
         c.env("THOTH_TEST_POLL_MS", "100");
         c.current_dir(self.repo.path());
         c
     }
 
-    /// Like `cmd`, but run from `dir` instead of the repo root — used to prove
-    /// a worker inside its own worktree resolves the same repo (Open question 5).
     pub fn cmd_in(&self, dir: &std::path::Path) -> assert_cmd::Command {
         let mut c = self.cmd();
         c.current_dir(dir);
         c
     }
 
-    /// Same repo_id rule as `ids::repo_id_for`, duplicated because integration
-    /// tests are a separate crate and cannot reach into the binary's modules.
     pub fn repo_id(&self) -> String {
         use sha2::{Digest, Sha256};
         let canon = std::fs::canonicalize(self.repo.path()).unwrap();
@@ -181,18 +145,11 @@ impl Fixture {
     pub fn state_conn(&self) -> rusqlite::Connection {
         let conn = rusqlite::Connection::open(self.state_db())
             .expect("state.db must exist; run init first");
-        // Same as src/db/mod.rs::tune: the runner may be writing at the same
-        // moment, and an UPDATE from a test should wait it out, not fail.
         conn.busy_timeout(std::time::Duration::from_millis(5000))
             .unwrap();
         conn
     }
 
-    /// TESTS-1: a `thoth ... --json` run for a diagnostic helper. Never
-    /// panics and never goes through `run_ok` (whose failure path calls
-    /// `explain_recent`, which calls this). `Ok((exit_code, document))` when
-    /// the process ran and its stdout parsed as JSON, whatever the exit code;
-    /// `Err(text)` names the command and carries stderr otherwise.
     fn cli_json(&self, args: &[&str]) -> Result<(i32, serde_json::Value), String> {
         let mut c = self.cmd();
         c.args(args);
@@ -212,9 +169,6 @@ impl Fixture {
             })
     }
 
-    /// TESTS-1: a `thoth ... --json` run for a reading helper: panics through
-    /// `run_ok` (exit code, stderr, newest events) when it fails, and when
-    /// stdout is not JSON.
     fn json_ok(&self, args: &[&str], what: &str) -> serde_json::Value {
         let mut c = self.cmd();
         c.args(args);
@@ -224,13 +178,6 @@ impl Fixture {
             .unwrap_or_else(|e| panic!("thoth {what} printed no JSON document ({e}): {text}"))
     }
 
-    /// Why a review-flow task ended the way it did, as text for a panic
-    /// message: the latest `review_invalid` and `result_invalid` event details,
-    /// then the newest reviewer run (see `explain_run`). TESTS-1: read from
-    /// `events --task` and `status TASK --json`; the newest reviewer is the
-    /// one whose first event (its launch) has the highest seq. A document
-    /// without its `events` or `runs` array (or a row without a key) is
-    /// reported with the command and the response, not read as empty.
     pub fn explain_task(&self, task_id: &str) -> String {
         let events_cmd = format!("events --since 0 --task {task_id} --json");
         let events = match self.cli_json(&["events", "--since", "0", "--task", task_id, "--json"]) {
@@ -285,13 +232,6 @@ impl Fixture {
         out
     }
 
-    /// One run for a panic message: status, interrupted_reason, error_text and
-    /// the last 20 lines of its `runner-error.log` and `stderr.log`. TESTS-1:
-    /// `wait --run RUN --timeout 0s --json` names the run's task (exit 0 for
-    /// a finished run, 3 for a live one; both carry `task_id`), then
-    /// `status TASK --json` has the row; a terminal task is found the same way.
-    /// A row without a string `run_dir` is an error in the text, not a read
-    /// of the current directory.
     pub fn explain_run(&self, run_id: &str) -> String {
         let task_id = match self.cli_json(&["wait", "--run", run_id, "--timeout", "0s", "--json"]) {
             Ok((0 | 3, v)) => match v["task_id"].as_str() {
@@ -321,13 +261,10 @@ impl Fixture {
             .expect("global.db must exist")
     }
 
-    /// Register a profile whose config dir is a real (empty) directory.
     pub fn add_profile(&self, id: &str) -> PathBuf {
         self.add_profile_with(id, "anthropic", "claude-code")
     }
 
-    /// `profile add ID --provider P --harness H --config-dir DIR --json` for a
-    /// fresh directory, remembering the reported `config_dir` for `seed_run`.
     pub fn add_profile_with(&self, id: &str, provider: &str, harness: &str) -> PathBuf {
         let cfg = self.home.path().join("profiles").join(id);
         std::fs::create_dir_all(&cfg).unwrap();
@@ -350,14 +287,10 @@ impl Fixture {
         cfg
     }
 
-    /// Register a codex profile the way docs/phase1/usage.md tells a human to:
-    /// the directory exists first, provider openai, harness codex.
     pub fn add_codex_profile(&self, id: &str) -> PathBuf {
         self.add_profile_with(id, "openai", "codex")
     }
 
-    /// Insert a queued run row directly, the way `dispatch` will in Task 9.
-    /// Returns (task_id, run_id, worktree_path).
     pub fn seed_run(&self, profile_id: &str, spec_json: &str) -> (String, String, PathBuf) {
         use rusqlite::params;
 
@@ -410,8 +343,6 @@ impl Fixture {
             .join("runs")
             .join(&run_id);
         std::fs::create_dir_all(&run_dir).unwrap();
-        // The run's config dir as thoth stored the profile's; a profile added
-        // some other way falls back to the fixture's own spelling.
         let cfg = self
             .profile_config_dirs
             .borrow()
@@ -444,13 +375,8 @@ impl Fixture {
 
     pub const SPEC: &'static str = r#"{"goal":"say hello","acceptance_criteria":["AC1: prints hello"],"constraints":[],"non_goals":[],"excluded_alternatives":[],"risk":"low"}"#;
 
-    /// Two acceptance criteria, for the reviewer tests: a review must name
-    /// every criterion, which a one-AC spec cannot exercise.
     pub const SPEC_TWO_AC: &'static str = r#"{"goal":"say hello twice","acceptance_criteria":["AC1: prints hello","AC2: exits zero"],"constraints":[],"non_goals":[],"excluded_alternatives":[],"risk":"normal"}"#;
 
-    /// TESTS-1: every event of a task as `events --since 0 --task TASK --json`
-    /// gives it (`seq`, `ts`, `task_id`, `run_id`, `type`, parsed `detail`),
-    /// in seq order. For a test that filters by `run_id` or `type` itself.
     pub fn events_json(&self, task_id: &str) -> Vec<serde_json::Value> {
         let v = self.json_ok(&["events", "--since", "0", "--task", task_id, "--json"], "events");
         v["events"]
@@ -459,7 +385,6 @@ impl Fixture {
             .unwrap_or_else(|| panic!("events --task {task_id} --json has no events array: {v}"))
     }
 
-    /// Every event type recorded for a task, in seq order.
     pub fn events_of(&self, task_id: &str) -> Vec<String> {
         self.events_json(task_id)
             .iter()
@@ -474,8 +399,6 @@ impl Fixture {
             .collect()
     }
 
-    /// The task's status, from `status TASK --json` (which, unlike the list
-    /// without TASK, also shows a `pass`, `cancelled` or `accepted` task).
     pub fn task_status(&self, task_id: &str) -> String {
         let v = self.json_ok(&["status", task_id, "--json"], "status");
         v["status"]
@@ -484,10 +407,6 @@ impl Fixture {
             .to_string()
     }
 
-    /// TESTS-1: one run of a task as `status TASK --json` lists it in `runs[]`
-    /// (status, interrupted_reason, error_text, run_dir, exit_code,
-    /// worker_pid, harness_session_id, ...). Panics with the whole status
-    /// document when the task has no such run.
     pub fn run_of(&self, task_id: &str, run_id: &str) -> serde_json::Value {
         let v = self.json_ok(&["status", task_id, "--json"], "status");
         let runs = v["runs"]
@@ -499,11 +418,6 @@ impl Fixture {
             .unwrap_or_else(|| panic!("task {task_id} has no run {run_id} in status --json:\n{v:#}"))
     }
 
-    /// The task's evidence rows as JSON, in code order, with `detail` already
-    /// parsed so a test can index into it. TESTS-1: read from
-    /// `evidence list TASK --json` (which writes no event, unlike `show`) and
-    /// projected to the nine keys the table used to give: code, kind,
-    /// collected_by, label, sha256, bytes, blob_path, detail, run_id.
     pub fn evidence_rows(&self, task_id: &str) -> Vec<serde_json::Value> {
         let v = self.json_ok(&["evidence", "list", task_id, "--json"], "evidence list");
         v["evidence"]
@@ -516,8 +430,6 @@ impl Fixture {
                     "code", "kind", "collected_by", "label", "sha256", "bytes", "blob_path",
                     "detail", "run_id",
                 ] {
-                    // a null stays null; a key the CLI left out is an error,
-                    // not a null
                     let value = e.get(key).cloned().unwrap_or_else(|| {
                         panic!("evidence list {task_id} --json: a row has no `{key}` key: {e}")
                     });
@@ -528,7 +440,6 @@ impl Fixture {
             .collect()
     }
 
-    /// `task create` and return (task_id, base_commit).
     pub fn create_task(&self, spec_json: &str) -> (String, String) {
         let spec_file = self.home_path().join("spec.json");
         std::fs::write(&spec_file, spec_json).unwrap();
@@ -550,7 +461,6 @@ impl Fixture {
         )
     }
 
-    /// `dispatch` with a scenario, returning the parsed JSON result.
     pub fn dispatch(
         &self,
         task_id: &str,
@@ -568,9 +478,6 @@ impl Fixture {
         serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap()
     }
 
-    /// Runs a command; when it does not exit 0, panics with its exit code,
-    /// stdout, stderr, the newest events and the newest run, so a failure
-    /// that leaves no output still says where it happened.
     pub fn run_ok(&self, mut c: assert_cmd::Command, what: &str) -> Vec<u8> {
         let out = c.output().expect("spawn thoth");
         if !out.status.success() {
@@ -588,14 +495,6 @@ stderr: {}
         out.stdout
     }
 
-    /// The last 10 events of the whole repo (seq descending: ts, type,
-    /// run_id, detail) and the newest run, for panic messages. TESTS-1: read
-    /// from `events --since 0 --json`; the newest run is the one whose first
-    /// event (its launch) has the highest seq, found through `explain_run`,
-    /// so a run of a finished task is diagnosed too. A run seeded straight
-    /// into the table has no event and is not picked. A document without
-    /// its `events` array, or an event without a key, is reported with the
-    /// command and the response, not read as "no events".
     pub fn explain_recent(&self) -> String {
         let mut out = String::from("--- latest events ---\n");
         let events = match self.cli_json(&["events", "--since", "0", "--json"]) {
@@ -632,7 +531,6 @@ stderr: {}
         out
     }
 
-    /// `review start` with a scenario, returning the parsed JSON result.
     pub fn review_start(
         &self,
         task_id: &str,
@@ -650,15 +548,6 @@ stderr: {}
         serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap()
     }
 
-    /// Poll until the task's status is one of `wanted`, and return it.
-    ///
-    /// Deliberately a *set* to wait for, not "anything other than `in_review`":
-    /// waiting for a status to change would return whatever intermediate value
-    /// happened to be written first, which is exactly how a bug like a reviewer
-    /// run writing `running` hides instead of failing. `thoth wait <task>`
-    /// cannot be used here either, because `in_review` is itself wait-terminal
-    /// (Open question 6) — `wait --run` is the command-level equivalent, and the
-    /// tests use it where a run id is at hand.
     pub fn wait_for_task_status(&self, task_id: &str, wanted: &[&str], secs: u64) -> String {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
         loop {
@@ -677,12 +566,6 @@ stderr: {}
         }
     }
 
-    /// `wait` and return (exit_code, final status string). Every current
-    /// caller expects `wait` to reach a wait-terminal status (exit 0), never a
-    /// timeout (exit 3) or a real error (exit 1); asserting `.success()` here
-    /// (M7, fix round 1) means a genuine failure panics with `wait`'s own
-    /// stderr attached, instead of this helper panicking on a JSON parse of
-    /// whatever partial/absent stdout a failing invocation left behind.
     pub fn wait_for(&self, task_id: &str, timeout: &str) -> (i32, String) {
         let mut c = self.cmd();
         c.args(["wait", task_id, "--timeout", timeout, "--json"]);
@@ -693,21 +576,15 @@ stderr: {}
     }
 }
 
-/// One event of an `events --json` document, every key the diagnostics use
-/// checked by `events_view` (TESTS-1, review round 1).
 #[derive(Clone, Debug, PartialEq)]
 pub struct EventView {
     pub seq: i64,
     pub ts: String,
     pub run_id: Option<String>,
     pub ty: String,
-    /// The parsed `detail`, any JSON value (null when the CLI could not parse
-    /// the stored text).
     pub detail: serde_json::Value,
 }
 
-/// One row of `status TASK --json`'s `runs[]`, the keys the diagnostics use
-/// checked by `runs_view` (TESTS-1, review round 1).
 #[derive(Clone, Debug, PartialEq)]
 pub struct RunView {
     pub run_id: String,
@@ -718,14 +595,10 @@ pub struct RunView {
     pub run_dir: String,
 }
 
-/// The message for a key that is missing or has the wrong type: the command
-/// whose response it is, where in the document, the key, what was wanted,
-/// and the whole response.
 fn key_error(command: &str, at: &str, key: &str, want: &str, doc: &serde_json::Value) -> String {
     format!("{command}: {at} has no {want} `{key}`; response: {doc}")
 }
 
-/// `obj[key]` as a string, or the error.
 fn str_key(
     obj: &serde_json::Value,
     key: &str,
@@ -739,8 +612,6 @@ fn str_key(
         .ok_or_else(|| key_error(command, at, key, "string", doc))
 }
 
-/// `obj[key]` as a string or null (`None`), or the error: a key that is not
-/// there at all is an error too.
 fn opt_str_key(
     obj: &serde_json::Value,
     key: &str,
@@ -755,11 +626,6 @@ fn opt_str_key(
     }
 }
 
-/// The `events[]` of an `events --json` document, checked: the array must be
-/// there, and every event must carry an integer `seq`, string `ts` and
-/// `type`, a `run_id` that is a string or null, and a `detail`. `Err` names
-/// `command`, the key and the response; it never reads a missing array as
-/// empty. For the explain helpers, which must not panic.
 pub fn events_view(doc: &serde_json::Value, command: &str) -> Result<Vec<EventView>, String> {
     let events = doc
         .get("events")
@@ -787,11 +653,6 @@ pub fn events_view(doc: &serde_json::Value, command: &str) -> Result<Vec<EventVi
         .collect()
 }
 
-/// The `runs[]` of a `status TASK --json` document, checked: the array must
-/// be there, and every row must carry string `run_id`, `role`, `status` and
-/// `run_dir`, and `interrupted_reason` and `error_text` as string or null.
-/// `Err` names `command`, the key and the response; a row without `run_dir`
-/// is an error, never the current directory. For the explain helpers.
 pub fn runs_view(doc: &serde_json::Value, command: &str) -> Result<Vec<RunView>, String> {
     let runs = doc
         .get("runs")
@@ -813,10 +674,6 @@ pub fn runs_view(doc: &serde_json::Value, command: &str) -> Result<Vec<RunView>,
         .collect()
 }
 
-/// One `status TASK --json` run row as diagnostic text: status,
-/// interrupted_reason, error_text, then the last 20 lines of the run dir's
-/// `runner-error.log` and `stderr.log` (`(absent)` for a missing file; an
-/// empty `run_dir` is said so, not read as the current directory).
 fn describe_run(row: &RunView) -> String {
     let shown = |v: &Option<String>| v.clone().unwrap_or_else(|| "(null)".to_string());
     let mut out = format!(
@@ -848,9 +705,6 @@ fn describe_run(row: &RunView) -> String {
     out
 }
 
-/// The seq of the first event that names `run_id`: the event its launch
-/// wrote. `None` for a run no event names (one seeded straight into the
-/// table). `events` are in seq order.
 fn launch_seq(events: &[EventView], run_id: &str) -> Option<i64> {
     events
         .iter()
@@ -858,9 +712,6 @@ fn launch_seq(events: &[EventView], run_id: &str) -> Option<i64> {
         .map(|e| e.seq)
 }
 
-/// Of `rows` (status run rows), the one launched last: the highest launch
-/// seq. A later status event of an older run does not make it newer. When no
-/// row has a launch event the highest run_id is taken, and the note says so.
 fn newest_by_launch<'a>(
     rows: &[&'a RunView],
     events: &[EventView],
@@ -880,9 +731,6 @@ fn newest_by_launch<'a>(
     })
 }
 
-/// The run launched last in the whole repo: the run_id of the event with
-/// the highest seq among each run's first event. `None` when no event names
-/// a run.
 fn newest_run_by_launch(events: &[EventView]) -> Option<String> {
     let mut seen: Vec<(i64, &str)> = Vec::new();
     for e in events {
@@ -895,24 +743,15 @@ fn newest_run_by_launch(events: &[EventView]) -> Option<String> {
     seen.into_iter().max_by_key(|(seq, _)| *seq).map(|(_, r)| r.to_string())
 }
 
-/// A `file://` URL under `home` that no test creates, for `THOTH_ARENA_URL`:
-/// an Agent Arena fetch against it fails at once instead of reaching the
-/// network. Tests that start `thoth mcp` themselves set it too.
 pub fn offline_arena_url(home: &Path) -> String {
     let shown = home.join("no-arena-here").to_string_lossy().replace('\\', "/");
     format!("file:///{}", shown.trim_start_matches('/'))
 }
 
-/// Length of the `show_time` text at the start of `shown`:
-/// `YYYY-MM-DD HH:MM` plus ` UTC` or ` +HH:MM`.
 pub fn shown_time_len(shown: &str) -> usize {
     if shown.get(17..20) == Some("UTC") { 20 } else { 23 }
 }
 
-/// How the report shows the UTC instant `y-m-d h:min`, in the zone whose
-/// label `shown` carries. The report uses the machine's local zone, which a
-/// test cannot pin on Windows (`TZ` is Unix-only), so it reads the label back
-/// and checks the digits against it. Only rolls over days, not months.
 pub fn local_label_time(y: i32, m: u32, d: u32, h: i32, min: i32, shown: &str) -> String {
     let label = &shown[17..shown_time_len(shown)];
     let offset = if label == "UTC" {
@@ -927,9 +766,6 @@ pub fn local_label_time(y: i32, m: u32, d: u32, h: i32, min: i32, shown: &str) -
     format!("{y:04}-{m:02}-{day:02} {:02}:{:02} {label}", minutes / 60, minutes % 60)
 }
 
-/// Normalises an image name for comparison: file name only, lowercased, one
-/// trailing `.exe` dropped - the same stem rule `cancel` applies to
-/// `process::image_name`.
 pub fn image_stem(s: &str) -> String {
     let name = Path::new(s.trim())
         .file_name()
@@ -938,15 +774,6 @@ pub fn image_stem(s: &str) -> String {
     name.strip_suffix(".exe").map(str::to_string).unwrap_or(name)
 }
 
-/// Whether `pid` is listed **and** is still running `image` (compared by
-/// `image_stem`), so a pid the OS has since handed to an unrelated process
-/// does not count as alive. The portable form of the `tasklist` checks these
-/// tests used before Linux support.
-///
-/// Windows: `tasklist`'s image column. Linux: `/proc/<pid>/comm` (the name
-/// `exec` was given, cut to 15 bytes - so the expected name is cut the same
-/// way), with a zombie counted as gone, as `tasklist` does not list an
-/// exited process either.
 pub fn pid_alive(pid: u32, image: &str) -> bool {
     #[cfg(windows)]
     {
@@ -955,8 +782,6 @@ pub fn pid_alive(pid: u32, image: &str) -> bool {
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
-        // `"thoth.exe","1234","Console","1","5,000 K"` - or a "no tasks"
-        // notice when the pid is gone.
         let Some(line) = stdout.lines().find(|l| l.contains(&format!("\"{pid}\""))) else {
             return false;
         };
@@ -985,8 +810,6 @@ pub fn pid_alive(pid: u32, image: &str) -> bool {
     }
 }
 
-/// Kills `pid` alone - no tree, no job/cgroup - the way a crash would.
-/// Windows: `taskkill /PID <pid> /F`; Linux: `kill -9 <pid>`.
 pub fn kill_pid_only(pid: u32) {
     #[cfg(windows)]
     let out = std::process::Command::new("taskkill")

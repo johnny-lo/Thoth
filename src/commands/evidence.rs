@@ -1,11 +1,3 @@
-//! `thoth evidence list|show` (v6 §10.7).
-//!
-//! §2.3 "Evidence On Demand": a reviewer reads the index, not the logs, and
-//! pulls the raw bytes only for the codes it actually needs. §10.3 makes this
-//! the *only* way a worker or reviewer touches the database, which is also what
-//! makes `evidence_opened` a complete record of what the reviewer looked at
-//! (§2.3, and the honesty metric in §13).
-
 use crate::config::Paths;
 use crate::db::state::{self, NewEvent};
 use crate::ids;
@@ -16,32 +8,20 @@ use anyhow::{bail, Result};
 use rusqlite::Connection;
 use std::path::Path;
 
-/// How many bytes of a blob `evidence show` prints by default: enough for a
-/// test summary or a small diff, small enough that a reviewer opening the wrong
-/// code has not burned its context. `--bytes N` raises it.
 pub const DEFAULT_SHOW_BYTES: u64 = 4000;
 
-/// The `exit_code` an index row shows, pulled back out of the stored detail so
-/// there is one source of truth for it.
 pub fn detail_exit_code(detail: &str) -> Option<i64> {
     serde_json::from_str::<serde_json::Value>(detail)
         .ok()
         .and_then(|d| d["exit_code"].as_i64())
 }
 
-/// The run on whose behalf this invocation is reading, if any.
-///
-/// The runner puts `THOTH_RUN_ID` in the worker's environment, and a
-/// `claude` child inherits it, so a reviewer's `thoth evidence show` is
-/// attributable without the reviewer having to know its own run id.
 pub fn env_run_id() -> Option<String> {
     std::env::var("THOTH_RUN_ID")
         .ok()
         .filter(|v| !v.trim().is_empty())
 }
 
-/// Which task a bare code belongs to (Open question 14): `--task`, then the
-/// environment's run, then a scan that must find exactly one match.
 pub fn resolve_task_for_code(
     conn: &Connection,
     code: &str,
@@ -69,13 +49,6 @@ pub fn resolve_task_for_code(
     }
 }
 
-/// Reads at most `limit` bytes of a row's blob, and re-verifies the whole blob
-/// while it is there.
-///
-/// Returns `(shown_text, total_bytes, verified)`. The verification is separate
-/// from v6 §2.5 rule 4's check at ingest time and serves a different purpose: a
-/// reviewer deserves to know, at the moment it reads, whether what it is
-/// reading still hashes to what the control plane recorded.
 pub(crate) fn read_blob(row: &state::Evidence, limit: u64) -> (String, u64, bool) {
     use std::io::Read;
     let Some(path) = row.blob_path.as_deref() else {
@@ -94,12 +67,9 @@ pub(crate) fn read_blob(row: &state::Evidence, limit: u64) -> (String, u64, bool
     if f.take(limit).read_to_end(&mut buf).is_err() {
         return (String::new(), total, verified);
     }
-    // Lossy: a blob is raw command output and need not be valid UTF-8.
     (String::from_utf8_lossy(&buf).into_owned(), total, verified)
 }
 
-/// `read_blob` with secrets masked (RD-1). `total` and `verified` describe
-/// the stored blob; `masked_len` is the length of the whole masked text.
 pub(crate) struct MaskedBlob {
     pub(crate) shown: String,
     pub(crate) total: u64,
@@ -108,11 +78,6 @@ pub(crate) struct MaskedBlob {
     pub(crate) counts: Counts,
 }
 
-/// Masks the whole blob first and cuts it afterwards, so a cut never falls
-/// inside a secret that would then go unrecognised. With nothing to mask,
-/// `shown`, `total` and `verified` are exactly what `read_blob(row, limit)`
-/// returns; otherwise `shown` is at most `limit` bytes of the masked text,
-/// cut back to a character boundary.
 pub(crate) fn read_blob_masked(row: &state::Evidence, limit: u64, masker: &Masker) -> MaskedBlob {
     let (full, total, verified) = read_blob(row, u64::MAX);
     let (masked, counts) = masker.mask_text(&full);
@@ -137,11 +102,6 @@ pub(crate) fn read_blob_masked(row: &state::Evidence, limit: u64, masker: &Maske
     }
 }
 
-/// One `evidence list --json` row. TESTS-1 (AC2): `detail` (the stored
-/// detail parsed the way `show` parses it, null when it is not JSON) and
-/// `blob_path` are additive, so a test can read what it used to read from
-/// the table without `show`'s `evidence_opened` event; the earlier keys keep
-/// their values, `exit_code` included.
 pub fn list_row(e: &state::Evidence) -> serde_json::Value {
     serde_json::json!({
         "code": e.code,
@@ -184,11 +144,16 @@ pub fn list(paths: &Paths, cwd: &Path, needle: &str, json: bool) -> Result<i32> 
             .collect::<Vec<_>>()
             .join("\n")
     };
-    output::emit(
-        json,
-        &serde_json::json!({ "task_id": task_id, "evidence": arr }),
-        &human,
+    let mut doc = serde_json::json!({ "task_id": task_id, "evidence": arr });
+    crate::commands::hints::attach(
+        &mut doc,
+        &format!(
+            "Task {task_id} has {} evidence rows; the commander reads the ones it needs with thoth evidence show.",
+            rows.len()
+        ),
+        Vec::new(),
     );
+    output::emit(json, &doc, &human);
     Ok(0)
 }
 
@@ -201,19 +166,15 @@ pub fn show(
     json: bool,
 ) -> Result<i32> {
     let (_repo_id, _root, conn) = crate::commands::task::open_repo(paths, cwd)?;
-    // Codes are always `E` plus digits, so accepting `e001` costs nothing.
     let code = code.trim().to_uppercase();
     let task_id = resolve_task_for_code(&conn, &code, task)?;
     let row = state::get_evidence_by_code(&conn, &task_id, &code)?
         .ok_or_else(|| anyhow::anyhow!("task {task_id} has no evidence {code}"))?;
 
-    // RD-1: content, label and detail leave masked; the stored row and blob
-    // stay as they are, and sha256, bytes and blob_verified describe them.
     let masker = Masker::load(Some(&paths.home));
     let limit = bytes.unwrap_or(DEFAULT_SHOW_BYTES);
     let blob = read_blob_masked(&row, limit, &masker);
     let (body, total, verified) = (blob.shown, blob.total, blob.verified);
-    // With something masked, "more to see" is measured on the masked text.
     let full_len = if blob.counts.is_empty() { total } else { blob.masked_len };
     let truncated = full_len > body.len() as u64;
     let mut counts = blob.counts;
@@ -223,14 +184,10 @@ pub fn show(
         Ok(mut detail) => {
             let detail_counts = masker.mask_value(&mut detail);
             counts.merge(&detail_counts);
-            // Reprinting sorts the keys and drops the spacing, so the stored
-            // text is shown whenever there was nothing to mask in it.
             let human = if detail_counts.is_empty() { row.detail.clone() } else { detail.to_string() };
             (detail, human)
         }
         Err(_) => {
-            // Only the human output shows a detail that is not JSON, so only
-            // it counts what was masked there.
             let (human, detail_counts) = masker.mask_text(&row.detail);
             if !json {
                 counts.merge(&detail_counts);
@@ -239,9 +196,6 @@ pub fn show(
         }
     };
 
-    // v6 §2.3/§10.3: every open is recorded. A run id that no longer exists is
-    // dropped rather than written, so the event's `run_id` is always either null
-    // or a real run - `review show` reads it back to cross-check citations.
     let opened_by =
         env_run_id().filter(|id| state::get_run(&conn, id).ok().flatten().is_some());
     state::append_event(
@@ -259,8 +213,6 @@ pub fn show(
             }),
         },
     )?;
-    // A failure to record is reported, not fatal: the content is already
-    // masked, and refusing to show it would only hide the evidence.
     if let Err(e) = redact::record(
         &conn,
         &task_id,
@@ -272,7 +224,19 @@ pub fn show(
         masked_eprintln!("warning: could not record secret_redacted: {e:#}");
     }
 
-    let v = serde_json::json!({
+    let (headline, next) = if truncated {
+        (
+            format!(
+                "Evidence {} of task {task_id} is cut at {} of {full_len} bytes; the commander reads the rest with the next command.",
+                row.code,
+                body.len()
+            ),
+            vec![format!("thoth evidence show {} --task {task_id} --bytes {full_len} --json", row.code)],
+        )
+    } else {
+        (format!("Evidence {} of task {task_id} is shown whole; nothing is to be done.", row.code), Vec::new())
+    };
+    let mut v = serde_json::json!({
         "task_id": task_id,
         "code": row.code,
         "kind": row.kind,
@@ -289,6 +253,7 @@ pub fn show(
         "content_truncated": truncated,
         "opened_by_run": opened_by,
     });
+    crate::commands::hints::attach(&mut v, &headline, next);
     let human = format!(
         "{}  {}  collected_by={}\n  label:  {}\n  sha256: {}  ({} bytes, verified={})\n  detail: {}\n--- content ---\n{}{}",
         row.code,
@@ -363,9 +328,6 @@ mod tests {
         .unwrap();
     }
 
-    /// TESTS-1 (AC2): a list row carries the parsed detail and the blob path
-    /// next to the keys it always had; a detail that is not JSON is null, and
-    /// `exit_code` is still read from the stored text.
     #[test]
     fn list_row_adds_detail_and_blob_path_without_touching_the_other_keys() {
         let mut row = crate::db::state::Evidence {
@@ -410,10 +372,6 @@ mod tests {
         assert_eq!(detail_exit_code("not json"), None);
     }
 
-    /// Open question 14, resolution order (a) and (c). Order (b) - the
-    /// THOTH_RUN_ID path - is covered end to end by the integration test,
-    /// because setting a process-wide env var inside a unit test would race
-    /// every other test in the binary.
     #[test]
     fn resolve_task_for_code_uses_the_flag_then_falls_back_to_a_scan() {
         let conn = db();
@@ -423,24 +381,20 @@ mod tests {
         put(&conn, "01TASKAAAAAAAAAAAAAAAAAAAA", "E002");
         put(&conn, "01TASKBBBBBBBBBBBBBBBBBBBB", "E001");
 
-        // (a) --task wins, and accepts a prefix
         assert_eq!(
             resolve_task_for_code(&conn, "E001", Some("01TASKB")).unwrap(),
             "01TASKBBBBBBBBBBBBBBBBBBBB"
         );
-        // (c) a code on exactly one task needs no flag
         assert_eq!(
             resolve_task_for_code(&conn, "E002", None).unwrap(),
             "01TASKAAAAAAAAAAAAAAAAAAAA"
         );
-        // (c) a code on two tasks is an error that names both
         let err = resolve_task_for_code(&conn, "E001", None)
             .unwrap_err()
             .to_string();
         assert!(err.contains("01TASKAAAAAAAAAAAAAAAAAAAA"), "got {err}");
         assert!(err.contains("01TASKBBBBBBBBBBBBBBBBBBBB"), "got {err}");
         assert!(err.contains("--task"), "got {err}");
-        // and an unknown code says so
         let err = resolve_task_for_code(&conn, "E999", None)
             .unwrap_err()
             .to_string();
@@ -478,13 +432,11 @@ mod tests {
         assert_eq!(total, 10);
         assert!(verified);
 
-        // tampered bytes are still shown, but flagged
         std::fs::write(&path, b"xxxxxxxxxx").unwrap();
         let (body, _, verified) = read_blob(&row, 100);
         assert_eq!(body, "xxxxxxxxxx");
         assert!(!verified, "a reviewer must be told the digest no longer matches");
 
-        // a row with no blob at all
         row.blob_path = None;
         assert_eq!(read_blob(&row, 100), (String::new(), 0, false));
     }
@@ -507,8 +459,6 @@ mod tests {
         }
     }
 
-    /// RD-1 (AC2): the blob is masked whole and cut afterwards; with nothing
-    /// to mask the result is `read_blob`'s, field for field.
     #[test]
     fn read_blob_masked_masks_before_cutting_and_matches_read_blob_when_clean() {
         let dir = tempfile::tempdir().unwrap();

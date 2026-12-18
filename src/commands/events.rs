@@ -44,10 +44,33 @@ pub fn run(paths: &Paths, cwd: &Path, since: i64, task: Option<&str>, json: bool
             .collect::<Vec<_>>()
             .join("\n")
     };
-    output::emit(
-        json,
-        &serde_json::json!({ "events": arr, "last_seq": last_seq }),
-        &human,
-    );
+    let running = if crate::db::pipelines::table_exists(&conn).unwrap_or(false) {
+        match &task_id {
+            Some(t) => !crate::db::pipelines::running_for_task(&conn, t)?.is_empty(),
+            None => !crate::db::pipelines::all_running(&conn)?.is_empty(),
+        }
+    } else {
+        false
+    };
+    let scope = match &task_id {
+        Some(t) => format!("task {t}"),
+        None => "this repository".to_string(),
+    };
+    let count = rows.len();
+    let listed = if count == 1 { "1 event".to_string() } else { format!("{count} events") };
+    let (headline, commands) = if running {
+        (
+            format!("{listed} of {scope} after seq {since}, up to seq {last_seq}; a pipeline is running, so the commander watches from seq {last_seq}."),
+            vec![crate::commands::hints::watch(task_id.as_deref(), last_seq)],
+        )
+    } else {
+        (
+            format!("{listed} of {scope} after seq {since}, up to seq {last_seq}; no pipeline is running, so nothing waits on these events."),
+            Vec::new(),
+        )
+    };
+    let mut doc = serde_json::json!({ "events": arr, "last_seq": last_seq });
+    crate::commands::hints::attach(&mut doc, &headline, commands);
+    output::emit(json, &doc, &human);
     Ok(0)
 }

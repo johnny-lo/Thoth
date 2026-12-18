@@ -1,20 +1,3 @@
-//! LIGHT-1: the commander's stored default implementer and reviewer lists
-//! (docs/post-phase2/consolidation-scope-2026-11-13.md, section 3).
-//!
-//! `thoth pipeline defaults set | show | clear` keeps one implementer list and
-//! one reviewer list per machine in the user-visible file
-//! `THOTH_HOME/pipeline-defaults.json`, shared by every repository of that
-//! THOTH_HOME. `thoth pipeline start` on a low or normal risk code task uses a
-//! stored list for a list flag that is left out. A stored list is the
-//! commander's choice: it is used as stored, in its stored order with
-//! duplicates; Thoth never picks, ranks, reorders or shortens it. It is not a
-//! `thoth config` setting (those are the human's).
-//!
-//! The file is written whole through a temporary file in the same folder and
-//! a rename, so a reader never sees half of it. Entries are checked by the
-//! same rules as `pipeline start`'s flag entries, when stored and again at
-//! every start (a profile may be gone or a model no longer accepted).
-
 use crate::commands::pipeline::{check_entry, parse_entry, Entry};
 use crate::config::Paths;
 use crate::db;
@@ -28,8 +11,6 @@ use std::path::{Path, PathBuf};
 
 pub const FILE_NAME: &str = "pipeline-defaults.json";
 
-/// One stored list: its entries in the commander's order, the reason given
-/// when it was stored (masked) and when that was (RFC 3339).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StoredList {
     pub entries: Vec<Entry>,
@@ -37,7 +18,6 @@ pub struct StoredList {
     pub set_at: String,
 }
 
-/// The whole file. A list that is not stored is null (or left out).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Defaults {
     #[serde(default)]
@@ -46,16 +26,11 @@ pub struct Defaults {
     pub reviewers: Option<StoredList>,
 }
 
-/// THOTH_HOME/pipeline-defaults.json, absolute.
 pub fn path(paths: &Paths) -> PathBuf {
     let p = paths.home.join(FILE_NAME);
     std::path::absolute(&p).unwrap_or(p)
 }
 
-/// The stored file: `None` when there is none, an error naming the path when
-/// it cannot be read or parsed. A stored list with no entry is a file that
-/// cannot be parsed, so a hand-edited file never starts a pipeline with an
-/// empty list.
 pub fn read(paths: &Paths) -> Result<Option<Defaults>> {
     let p = path(paths);
     let text = match std::fs::read_to_string(&p) {
@@ -101,8 +76,6 @@ fn write(p: &Path, d: &Defaults) -> Result<()> {
     Ok(())
 }
 
-/// A stored list in the shape every `--json` output uses: null, or
-/// `{"entries", "reason", "set_at"}`.
 pub fn list_json(list: &Option<StoredList>) -> Value {
     match list {
         None => Value::Null,
@@ -163,13 +136,22 @@ pub fn set(paths: &Paths, implementers: &[String], reviewers: &[String], reason:
         replaced.push(name);
     }
     write(&p, &d)?;
-    let v = json!({
+    let mut v = json!({
         "ok": true,
         "path": p.display().to_string(),
         "implementers": list_json(&d.implementers),
         "reviewers": list_json(&d.reviewers),
         "replaced": replaced,
     });
+    crate::commands::hints::attach(
+        &mut v,
+        &crate::commands::hints::fit(
+            &format!("Default {} stored in ", replaced.join(" and ")),
+            &p.display().to_string(),
+            "; nothing is to be done.",
+        ),
+        Vec::new(),
+    );
     output::emit(
         json,
         &v,
@@ -184,9 +166,6 @@ pub fn set(paths: &Paths, implementers: &[String], reviewers: &[String], reason:
     Ok(0)
 }
 
-/// The profile database for `show`, opened read-only: `Ok(None)` when there
-/// is none (every entry then has no such profile), an error text when it
-/// cannot be opened.
 fn read_only_global(paths: &Paths) -> std::result::Result<Option<Connection>, String> {
     let p = paths.global_db();
     if !p.is_file() {
@@ -195,8 +174,6 @@ fn read_only_global(paths: &Paths) -> std::result::Result<Option<Connection>, St
     crate::commands::usage::global_read_only(paths).map(Some).map_err(|e| format!("{e:#}"))
 }
 
-/// Every stored entry of `list` that fails `pipeline start`'s entry check
-/// on this machine now.
 fn invalid(gconn: &std::result::Result<Option<Connection>, String>, home: &Path, list: &StoredList) -> Vec<Value> {
     let mut out = Vec::new();
     for (i, e) in list.entries.iter().enumerate() {
@@ -242,7 +219,19 @@ fn human_lists(d: &Defaults, invalid: Option<(&[Value], &[Value])>) -> String {
 pub fn show(paths: &Paths, json: bool) -> Result<i32> {
     let p = path(paths);
     let Some(d) = read(paths)? else {
-        let v = json!({"ok": true, "path": p.display().to_string(), "exists": false, "implementers": null, "reviewers": null});
+        let mut v = json!({"ok": true, "path": p.display().to_string(), "exists": false, "implementers": null, "reviewers": null});
+        crate::commands::hints::attach(
+            &mut v,
+            &crate::commands::hints::fit(
+                "No default lists are stored (",
+                &p.display().to_string(),
+                " does not exist); the commander may store them.",
+            ),
+            vec![format!(
+                "thoth pipeline defaults set --implementer P:M:E --reviewer P:M:E {} --json",
+                crate::commands::hints::REASON
+            )],
+        );
         output::emit(
             json,
             &v,
@@ -268,7 +257,26 @@ pub fn show(paths: &Paths, json: bool) -> Result<i32> {
     };
     let (iv, ibad) = with_invalid(&d.implementers);
     let (rv, rbad) = with_invalid(&d.reviewers);
-    let v = json!({"ok": true, "path": p.display().to_string(), "exists": true, "implementers": iv, "reviewers": rv});
+    let mut v = json!({"ok": true, "path": p.display().to_string(), "exists": true, "implementers": iv, "reviewers": rv});
+    let stored: Vec<&str> = [("implementers", &d.implementers), ("reviewers", &d.reviewers)]
+        .into_iter()
+        .filter(|(_, l)| l.is_some())
+        .map(|(n, _)| n)
+        .collect();
+    let invalid_count = ibad.len() + rbad.len();
+    crate::commands::hints::attach(
+        &mut v,
+        &crate::commands::hints::fit(
+            "Pipeline defaults in ",
+            &p.display().to_string(),
+            &format!(
+                " hold {}{}; nothing is to be done.",
+                if stored.is_empty() { "no list".to_string() } else { stored.join(" and ") },
+                if invalid_count > 0 { format!(", {invalid_count} entries of them invalid here") } else { String::new() }
+            ),
+        ),
+        Vec::new(),
+    );
     output::emit(
         json,
         &v,
@@ -310,7 +318,7 @@ pub fn clear(paths: &Paths, only: Option<&str>, json: bool) -> Result<i32> {
         }
         Err(e) => return Err(e),
     };
-    let v = json!({
+    let mut v = json!({
         "ok": true,
         "path": p.display().to_string(),
         "cleared": cleared,
@@ -319,6 +327,19 @@ pub fn clear(paths: &Paths, only: Option<&str>, json: bool) -> Result<i32> {
         "reviewers": list_json(&after.reviewers),
         "warning": warning,
     });
+    crate::commands::hints::attach(
+        &mut v,
+        &crate::commands::hints::fit(
+            &if cleared.is_empty() {
+                "Nothing to clear in ".to_string()
+            } else {
+                format!("Default {} cleared in ", cleared.join(" and "))
+            },
+            &p.display().to_string(),
+            "; nothing is to be done.",
+        ),
+        Vec::new(),
+    );
     let mut human = Vec::new();
     if let Some(w) = &warning {
         human.push(format!("warning: {w}"));

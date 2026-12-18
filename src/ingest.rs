@@ -8,24 +8,13 @@ use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IngestOutcome {
-    /// `brief` is the delivery's short conclusion (BRIEF-1), masked and cut;
-    /// for a review it is the summary itself.
     Ok { summary: String, claim_count: usize, brief: String },
     Invalid { reason: String },
-    /// The run did not reach a state where ingest is even attempted.
     Skipped,
 }
 
-/// v6 §2.5 rule 2: these two claim kinds are worthless without a citation.
-/// `completion` and `behavior` are exempt - they are summaries of the worker's
-/// own judgement, which is what a `claim` is for (v6 §2.2 rule 2).
 pub const CITATION_REQUIRED_KINDS: [&str; 2] = ["test_result", "doc_reference"];
 
-/// Records the `result_invalid` event and returns the outcome.
-///
-/// `detail` carries the rule number and whatever identified the offending claim,
-/// which is what brief §7 asks for ("events.result_invalid 記 reason 與
-/// claim_id"); `reason` is merged in so the two never drift.
 fn reject(
     conn: &Connection,
     run: &Run,
@@ -50,106 +39,83 @@ fn reject(
     IngestOutcome::Invalid { reason }
 }
 
-/// The one implementation of the worker transport contract (v6 §10.3): validate,
-/// resolve citations, merge claims, then rebuild their evidence links. Used by
-/// the runner and by `thoth submit`. Renamed from `ingest_text` when the
-/// citation rules arrived; the `(kind, text)` merge inside it is unchanged from
-/// commit 6153a9b and is what keeps `claim_id` stable across a retried submit.
-///
-/// Implements v6 §2.5's automatic UNVERIFIED conditions, in brief §7's order,
-/// and all of them **before** any write: an invalid document must leave the
-/// previous claim set and its links exactly as they were.
-///
-/// 1. the document fails schema validation
-/// 2. a `test_result` / `doc_reference` claim cites nothing
-/// 3. a cited code is not evidence of this task
-/// 4. a cited evidence's blob is missing or no longer hashes to its digest
-/// 5. the task is High Risk and a claim cites no `control_plane` evidence
-///    (`research` claims excepted)
-/// 6. (retired by LEAN-1: the diff evidence lists the protected changes and the commander approves them; the number is not reused)
-/// 7. the task is a research task, the status is `completed`, and no claim is
-///    of kind `research`
-///
-/// `task_risk` is `tasks.risk`, not `spec.risk`: the task row is what
-/// `task update-spec` maintains and what the Supervisor can see.
+type Refused = (String, serde_json::Value);
+
+struct Checked {
+    parsed: result_json::WorkerResult,
+    resolved: Vec<Vec<state::Evidence>>,
+    raw: serde_json::Value,
+    batch: Option<crate::batch_review::Delivered>,
+}
+
 pub fn ingest_with_evidence(
     conn: &Connection,
     run: &Run,
     task_risk: &str,
     json_text: &str,
 ) -> IngestOutcome {
-    // Rule 1.
-    let parsed = match result_json::parse_result(json_text, &run.task_id) {
-        Ok(p) => p,
-        Err(e) => {
-            return reject(
-                conn,
-                run,
-                e.to_string(),
-                serde_json::json!({ "rule": 1, "bytes": json_text.len() }),
-            )
-        }
+    let checked = match check(conn, run, task_risk, json_text) {
+        Ok(checked) => checked,
+        Err((reason, detail)) => return reject(conn, run, reason, detail),
     };
+    let written = (|| {
+        let tx = crate::db::write_tx(conn)
+            .map_err(|e| failed(format!("starting ingest transaction failed: {e}")))?;
+        let outcome = store(&tx, run, &checked)?;
+        tx.commit().map_err(|e| failed(format!("committing ingest transaction failed: {e}")))?;
+        Ok(outcome)
+    })();
+    written.unwrap_or_else(|(reason, detail)| reject(conn, run, reason, detail))
+}
 
-    // Rules 2-5. Every citation is resolved to a real row here, so the write
-    // phase below has nothing left to decide.
+fn failed(reason: String) -> Refused {
+    (reason, serde_json::json!({ "rule": 0 }))
+}
+
+fn check(conn: &Connection, run: &Run, task_risk: &str, json_text: &str) -> Result<Checked, Refused> {
+    let parsed = result_json::parse_result(json_text, &run.task_id)
+        .map_err(|e| (e.to_string(), serde_json::json!({ "rule": 1, "bytes": json_text.len() })))?;
+
     let high_risk = task_risk == crate::model::Risk::High.as_str();
     let mut resolved: Vec<Vec<state::Evidence>> = Vec::new();
     for (i, c) in parsed.claims.iter().enumerate() {
         let n = i + 1;
         if CITATION_REQUIRED_KINDS.contains(&c.kind.as_str()) && c.evidence.is_empty() {
-            return reject(
-                conn,
-                run,
+            return Err((
                 format!("claim {n} of kind '{}' cites no evidence", c.kind),
                 serde_json::json!({
                     "rule": 2, "claim_index": i, "claim_kind": c.kind, "claim_text": c.text,
                 }),
-            );
+            ));
         }
 
         let mut rows: Vec<state::Evidence> = Vec::new();
         for raw_code in &c.evidence {
-            // A code is always `E` plus digits, so a worker that wrote ` e001 `
-            // meant `E001`. Normalising here keeps the three citation readers
-            // symmetric: `evidence show` upper-cases its argument and
-            // `review_json::cited_codes` upper-cases the reviewer's.
             let code = raw_code.trim().to_uppercase();
-            // L5: a claim that cites the same code twice gets one link, not two -
-            // `cited_codes` de-duplicates on the reviewer's side, so the worker's
-            // side does too. Otherwise `evidence_refs` and `review show`'s claim
-            // table would report `["E001","E001"]` for a document that said
-            // nothing twice.
             if rows.iter().any(|r| r.code == code) {
                 continue;
             }
             let row = match state::get_evidence_by_code(conn, &run.task_id, &code) {
                 Ok(Some(r)) => r,
                 Ok(None) => {
-                    return reject(
-                        conn,
-                        run,
+                    return Err((
                         format!(
                             "claim {n} cites {code}, which is not evidence of task {}",
                             run.task_id
                         ),
                         serde_json::json!({ "rule": 3, "claim_index": i, "code": code }),
-                    )
+                    ))
                 }
                 Err(e) => {
-                    return reject(
-                        conn,
-                        run,
+                    return Err((
                         format!("reading evidence {code} failed: {e}"),
                         serde_json::json!({ "rule": 3, "claim_index": i, "code": code }),
-                    )
+                    ))
                 }
             };
             if let (Some(path), Some(sha)) = (row.blob_path.as_deref(), row.sha256.as_deref()) {
                 if !crate::blobs::verify(Path::new(path), sha) {
-                    return reject(
-                        conn,
-                        run,
+                    return Err((
                         format!(
                             "claim {n} cites {code}, whose blob is missing or no longer matches \
                              its sha256"
@@ -158,24 +124,19 @@ pub fn ingest_with_evidence(
                             "rule": 4, "claim_index": i, "code": code,
                             "blob_path": path, "sha256": sha,
                         }),
-                    );
+                    ));
                 }
             }
             rows.push(row);
         }
 
-        // A `research` claim stands on its `sources`, which no command ever
-        // fetched, so control_plane evidence cannot back it; its check is the
-        // source audit (RES-1b), not rule 5.
         if high_risk
             && c.kind != result_json::RESEARCH_CLAIM_KIND
             && !rows
                 .iter()
                 .any(|r| r.collected_by == crate::evidence::COLLECTED_BY_CONTROL_PLANE)
         {
-            return reject(
-                conn,
-                run,
+            return Err((
                 format!(
                     "task risk is high, so claim {n} must cite at least one control_plane \
                      evidence"
@@ -184,21 +145,11 @@ pub fn ingest_with_evidence(
                     "rule": 5, "claim_index": i, "claim_kind": c.kind,
                     "cited": c.evidence, "risk": task_risk,
                 }),
-            );
+            ));
         }
         resolved.push(rows);
     }
 
-    // Rule 6 (P7-2) is retired (LEAN-1): it refused a delivery that did not
-    // declare, claim by claim, each protected file the diff evidence lists.
-    // The list is the diff evidence's own (`protected_changes`), the review
-    // packet and the reviewer's prompt show it, and the commander approves it
-    // with `checks approve --run`; a `protected_change` claim is optional and
-    // stored as written. The number is not reused.
-
-    // Rule 7 (RES-1a). A research task's completed delivery is its sourced
-    // claims; without one the source audit would have nothing to check. The
-    // run's spec copy keeps `task_type`, and a blocked delivery is not judged.
     if crate::spec::is_research_task(&run.spec)
         && parsed.status == "completed"
         && !parsed
@@ -206,67 +157,37 @@ pub fn ingest_with_evidence(
             .iter()
             .any(|c| c.kind == result_json::RESEARCH_CLAIM_KIND)
     {
-        return reject(
-            conn,
-            run,
+        return Err((
             "a completed delivery of a research task needs at least one claim of kind research \
              with its sources"
                 .to_string(),
             serde_json::json!({ "rule": 7 }),
-        );
+        ));
     }
 
-    // Commit 6153a9b's re-ingest merge, kept exactly as it is: an incoming
-    // claim that matches an existing (kind, text) keeps that row's `claim_id`
-    // and is not rewritten; only a genuinely new one is inserted; and an id
-    // nothing matched is deleted with `delete_claim`. Phase 2 adds one thing to
-    // it - the run's `claim_evidence` rows are cleared first, before any claim
-    // is inserted or deleted, and rebuilt at the end - so a link can never
-    // outlive the claim it belonged to (Open question 2). The read, the writes
-    // and the event commit atomically, so a crash mid-ingest leaves either the
-    // whole batch or none of it.
-    // `write_tx` (BEGIN IMMEDIATE): the claims read below decides the writes
-    // that follow, so a deferred transaction could fail at its first write with
-    // SQLITE_BUSY after another connection's commit instead of waiting; see
-    // `evidence::insert_row` for the race that surfaced it.
-    let tx = match crate::db::write_tx(conn) {
-        Ok(tx) => tx,
-        Err(e) => {
-            return reject(
-                conn,
-                run,
-                format!("starting ingest transaction failed: {e}"),
-                serde_json::json!({ "rule": 0 }),
-            )
-        }
-    };
+    let raw: serde_json::Value = serde_json::from_str(json_text).unwrap_or(serde_json::Value::Null);
+    let batch = crate::batch_review::read_delivery(conn, run, parsed.status == "completed", &raw)
+        .map_err(|why| (why, serde_json::json!({ "rule": 8 })))?;
+    Ok(Checked { parsed, resolved, raw, batch })
+}
 
-    let existing = match state::list_claims_for_run(&tx, &run.run_id) {
-        Ok(c) => c,
-        Err(e) => {
-            let reason = format!("reading existing claims failed: {e}");
-            // N1 (Task 8 carry-over): `tx` is still open here, and an event
-            // appended through `conn` would execute inside that same open
-            // transaction and be rolled back with everything else. Drop (roll
-            // back) `tx` first, then append the event as its own write.
-            drop(tx);
-            return reject(conn, run, reason, serde_json::json!({ "rule": 0 }));
-        }
-    };
-
-    // Clearing the links here, first, is what makes the stale-claim deletes
-    // below safe: `delete_claim_evidence_for_run` finds a link by joining
-    // through `claims.run_id`, so a claim deleted before its links would leave
-    // them unreachable and orphaned.
-    if let Err(e) = state::delete_claim_evidence_for_run(&tx, &run.run_id) {
-        let reason = format!("clearing existing claim links failed: {e}");
-        drop(tx);
-        return reject(conn, run, reason, serde_json::json!({ "rule": 0 }));
+fn store(tx: &Connection, run: &Run, checked: &Checked) -> Result<IngestOutcome, Refused> {
+    let Checked { parsed, resolved, raw, batch } = checked;
+    let closed = state::get_task(tx, &run.task_id)
+        .and_then(|task| match task {
+            Some(t) => crate::batch_review::refusal(tx, &t),
+            None => Ok(None),
+        })
+        .map_err(|e| failed(format!("reading the task failed: {e}")))?;
+    if let Some(why) = closed {
+        return Err(failed(format!("a late delivery is not taken: {why}")));
     }
 
-    // Group existing claims by (kind, text). More than one existing row can
-    // share the same (kind, text); each is matched in insertion order so an
-    // incoming claim never reuses the same stable id twice.
+    let existing = state::list_claims_for_run(tx, &run.run_id)
+        .map_err(|e| failed(format!("reading existing claims failed: {e}")))?;
+    state::delete_claim_evidence_for_run(tx, &run.run_id)
+        .map_err(|e| failed(format!("clearing existing claim links failed: {e}")))?;
+
     let mut by_key: HashMap<(String, String), VecDeque<String>> = HashMap::new();
     for claim in existing {
         by_key
@@ -275,8 +196,6 @@ pub fn ingest_with_evidence(
             .push_back(claim.claim_id);
     }
 
-    // The id each incoming claim ended up under, in document order, so the
-    // linking pass below knows what to attach its resolved evidence to.
     let mut claim_ids: Vec<String> = Vec::with_capacity(parsed.claims.len());
     for c in &parsed.claims {
         let key = (c.kind.clone(), c.text.clone());
@@ -285,34 +204,22 @@ pub fn ingest_with_evidence(
             continue;
         }
         let claim_id = ids::new_claim_id();
-        if let Err(e) = state::insert_claim(&tx, &claim_id, &run.run_id, &c.kind, &c.text) {
-            let reason = format!("writing claim failed: {e}");
-            drop(tx);
-            return reject(
-                conn,
-                run,
-                reason,
+        state::insert_claim(tx, &claim_id, &run.run_id, &c.kind, &c.text).map_err(|e| {
+            (
+                format!("writing claim failed: {e}"),
                 serde_json::json!({ "rule": 0, "claim_kind": c.kind }),
-            );
-        }
+            )
+        })?;
         claim_ids.push(claim_id);
     }
 
-    // Whatever id is still sitting in `by_key` was never claimed by an incoming
-    // claim, so it no longer belongs to this run's current claim set. Its links
-    // are already gone.
     for (_, remaining) in by_key {
         for stale_id in remaining {
-            if let Err(e) = state::delete_claim(&tx, &stale_id) {
-                let reason = format!("clearing a superseded claim failed: {e}");
-                drop(tx);
-                return reject(conn, run, reason, serde_json::json!({ "rule": 0 }));
-            }
+            state::delete_claim(tx, &stale_id)
+                .map_err(|e| failed(format!("clearing a superseded claim failed: {e}")))?;
         }
     }
 
-    // Rebuild the links. Every code was resolved to a real row above, so the
-    // only way an insert fails here is a database-level problem.
     let mut evidence_refs = serde_json::Map::new();
     for ((claim_id, rows), c) in claim_ids
         .iter()
@@ -320,21 +227,17 @@ pub fn ingest_with_evidence(
         .zip(parsed.claims.iter())
     {
         for row in rows {
-            if let Err(e) = state::insert_claim_evidence(&tx, claim_id, &row.evidence_id) {
-                let reason = format!("writing claim evidence link failed: {e}");
-                drop(tx);
-                return reject(
-                    conn,
-                    run,
-                    reason,
+            state::insert_claim_evidence(tx, claim_id, &row.evidence_id).map_err(|e| {
+                (
+                    format!("writing claim evidence link failed: {e}"),
                     serde_json::json!({
                         "rule": 0,
                         "claim_id": claim_id,
                         "claim_kind": c.kind,
                         "code": row.code,
                     }),
-                );
-            }
+                )
+            })?;
         }
         evidence_refs.insert(
             claim_id.clone(),
@@ -346,15 +249,7 @@ pub fn ingest_with_evidence(
         );
     }
 
-    // The raw document is kept so nothing the worker sent is lost - in
-    // particular `verification_requests`, which `thoth verify` reads back out
-    // of here when the worktree's own copy is gone (Open question 15).
-    let raw: serde_json::Value =
-        serde_json::from_str(json_text).unwrap_or(serde_json::Value::Null);
-    // BRIEF-1: the short conclusion, masked before it is cut; `summary` and
-    // `result_json` keep the whole delivery.
-    let brief = crate::brief::for_delivery(&crate::redact::Masker::current(), &raw, &parsed.summary);
-    #[allow(unused_mut)]
+    let brief = crate::brief::for_delivery(&crate::redact::Masker::current(), raw, &parsed.summary);
     let mut detail = serde_json::json!({
         "summary": parsed.summary,
         "claim_count": parsed.claims.len(),
@@ -364,43 +259,31 @@ pub fn ingest_with_evidence(
         "brief_source": brief.source,
         "brief_truncated": brief.truncated,
     });
+    if let Some(delivered) = batch {
+        let settled = crate::batch_review::settle(tx, run, delivered)
+            .map_err(|e| failed(format!("settling the batch verdicts failed: {e:#}")))?;
+        detail[crate::batch_review::VERDICTS_KEY] = serde_json::Value::Array(settled);
+    }
     #[cfg(debug_assertions)]
     test_pre_brief(&mut detail);
-    if let Err(e) = state::append_event(
-        &tx,
+    state::append_event(
+        tx,
         &NewEvent {
             task_id: Some(run.task_id.clone()),
             run_id: Some(run.run_id.clone()),
             event_type: event_type::RESULT_INGESTED.to_string(),
             detail,
         },
-    ) {
-        let reason = format!("recording result_ingested event failed: {e}");
-        drop(tx);
-        return reject(conn, run, reason, serde_json::json!({ "rule": 0 }));
-    }
+    )
+    .map_err(|e| failed(format!("recording result_ingested event failed: {e}")))?;
 
-    if let Err(e) = tx.commit() {
-        return reject(
-            conn,
-            run,
-            format!("committing ingest transaction failed: {e}"),
-            serde_json::json!({ "rule": 0 }),
-        );
-    }
-
-    IngestOutcome::Ok {
-        summary: parsed.summary,
+    Ok(IngestOutcome::Ok {
+        summary: parsed.summary.clone(),
         claim_count: parsed.claims.len(),
         brief: brief.text,
-    }
+    })
 }
 
-/// Test seam, for tests/brief.rs only; debug builds only, so a release build
-/// has no such switch. When `THOTH_TEST_RESULT_PRE_BRIEF` is set, a
-/// `result_ingested` event leaves out the keys BRIEF-1 added, as a thoth from
-/// before BRIEF-1 wrote it, so a test can make one through the CLI and check
-/// how it is read.
 #[cfg(debug_assertions)]
 fn test_pre_brief(d: &mut serde_json::Value) {
     if std::env::var_os("THOTH_TEST_RESULT_PRE_BRIEF").is_none() {
@@ -413,22 +296,30 @@ fn test_pre_brief(d: &mut serde_json::Value) {
     }
 }
 
+fn unreadable(path: &Path, e: std::io::Error) -> Refused {
+    (
+        format!("could not read result.json at {}: {e}", path.display()),
+        serde_json::json!({ "rule": 1 }),
+    )
+}
+
 pub fn ingest_path(conn: &Connection, run: &Run, task_risk: &str, path: &Path) -> IngestOutcome {
     match std::fs::read_to_string(path) {
         Ok(text) => ingest_with_evidence(conn, run, task_risk, &text),
         Err(e) => {
-            let reason = format!("could not read result.json at {}: {e}", path.display());
-            let _ = state::append_event(
-                conn,
-                &NewEvent {
-                    task_id: Some(run.task_id.clone()),
-                    run_id: Some(run.run_id.clone()),
-                    event_type: event_type::RESULT_INVALID.to_string(),
-                    detail: serde_json::json!({ "reason": reason, "rule": 1 }),
-                },
-            );
-            IngestOutcome::Invalid { reason }
+            let (reason, detail) = unreadable(path, e);
+            reject(conn, run, reason, detail)
         }
+    }
+}
+
+pub fn ingest_path_in(tx: &Connection, run: &Run, task_risk: &str, path: &Path) -> anyhow::Result<IngestOutcome> {
+    let checked = std::fs::read_to_string(path)
+        .map_err(|e| unreadable(path, e))
+        .and_then(|text| check(tx, run, task_risk, &text));
+    match checked {
+        Ok(checked) => store(tx, run, &checked).map_err(|(reason, _)| anyhow::anyhow!("{reason}")),
+        Err((reason, detail)) => Ok(reject(tx, run, reason, detail)),
     }
 }
 
@@ -500,10 +391,6 @@ mod tests {
         (conn, run)
     }
 
-    /// Seeds the two evidence rows the rule tests cite: `E001`, collected by
-    /// the control plane, with a real blob in a tempdir; and `E002`, collected
-    /// by the worker, with no blob at all. The returned `TempDir` must stay
-    /// alive for as long as the test needs `E001`'s blob to exist.
     fn seed_evidence(conn: &Connection) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let (sha, bytes, path) =
@@ -564,9 +451,6 @@ mod tests {
         serde_json::from_str(&row.detail).unwrap()
     }
 
-    /// A trigger makes only the `result_ingested` insert fail, so the failure
-    /// path is forced: the run must still leave a `result_invalid` event, and
-    /// the claims written inside the transaction must be rolled back.
     #[test]
     fn a_failed_result_ingested_write_still_leaves_a_result_invalid_event() {
         let (conn, run) = setup();
@@ -590,10 +474,6 @@ mod tests {
             .is_empty());
     }
 
-    /// Phase 1 test, edited (Open question 1): it cites `E001`, which rule 3
-    /// now requires to exist, so the fixture seeds it. The new assertions are
-    /// the `claim_evidence` link and the `evidence_refs` map. Name unchanged
-    /// from HEAD.
     #[test]
     fn a_valid_result_writes_claims_and_a_result_ingested_event() {
         let (conn, run) = setup();
@@ -637,11 +517,8 @@ mod tests {
             .filter(|e| e.event_type == "result_ingested")
             .collect();
         assert_eq!(ingested.len(), 1);
-        // the whole document is still kept, so `verify` can read
-        // verification_requests back out of the event (Open question 15)
         assert!(ingested[0].detail.contains("verification_requests"));
         assert!(ingested[0].detail.contains("cargo test"));
-        // brief §7: the event names which codes each claim ended up citing
         let detail: serde_json::Value = serde_json::from_str(&ingested[0].detail).unwrap();
         let refs = detail["evidence_refs"].as_object().unwrap();
         assert_eq!(refs.len(), 2);
@@ -649,8 +526,6 @@ mod tests {
         assert_eq!(refs[&uncited.claim_id], serde_json::json!([]));
     }
 
-    /// Phase 1 test, unchanged: rule 1 is the schema check that was already
-    /// there.
     #[test]
     fn an_invalid_result_writes_no_claims_and_a_result_invalid_event() {
         let (conn, run) = setup();
@@ -658,7 +533,6 @@ mod tests {
         let reason = invalid_reason(ingest_with_evidence(&conn, &run, "normal", json));
         assert!(reason.contains("task_id"), "reason was: {reason}");
         assert!(state::list_claims_for_run(&conn, &run.run_id).unwrap().is_empty());
-        // kept from HEAD: exactly one event, not zero and not a duplicate
         let evs = state::events_since(&conn, 0, Some(TASK)).unwrap();
         assert_eq!(
             evs.iter().filter(|e| e.event_type == "result_invalid").count(),
@@ -682,7 +556,6 @@ mod tests {
         assert_eq!(detail["rule"], 2);
         assert_eq!(detail["claim_kind"], "test_result");
 
-        // a doc_reference is the other citation-required kind
         let json = format!(
             r#"{{"task_id":"{TASK}","status":"completed","summary":"s",
                  "claims":[{{"kind":"doc_reference","text":"per the docs"}}]}}"#
@@ -706,9 +579,6 @@ mod tests {
         ));
     }
 
-    /// L5: citing the same code twice is not an error, but it must not double the
-    /// link. `review_json::cited_codes` de-duplicates on the reviewer's side; this
-    /// keeps the two sides symmetric.
     #[test]
     fn a_claim_that_cites_one_code_twice_gets_one_link() {
         let (conn, run) = setup();
@@ -756,10 +626,6 @@ mod tests {
         assert_eq!(detail["rule"], 3);
         assert_eq!(detail["code"], "E999");
 
-        // "not evidence of *this task*" also covers a code that does exist,
-        // but on someone else's task: codes are allocated per task
-        // (`idx_evidence_task_code` is on `(task_id, code)`), so one run may
-        // not borrow another task's citation.
         const OTHER: &str = "01HZOTHERTASKOTHERTASKOTHE";
         state::insert_task(&conn, &task_row(OTHER, "normal")).unwrap();
         state::insert_evidence(
@@ -800,7 +666,6 @@ mod tests {
             r#"{{"task_id":"{TASK}","status":"completed","summary":"s",
                  "claims":[{{"kind":"test_result","text":"green","evidence":["E001"]}}]}}"#
         );
-        // clean first, so the failure below is clearly about the tampering
         assert!(matches!(
             ingest_with_evidence(&conn, &run, "normal", &json),
             IngestOutcome::Ok { .. }
@@ -813,9 +678,6 @@ mod tests {
         assert!(reason.contains("sha256"), "reason was: {reason}");
         assert_eq!(last_invalid_detail(&conn)["rule"], 4);
 
-        // Fix round 1: the invariant the doc comment promises - a rejected
-        // document leaves the previous claim set *and its links* exactly as
-        // they were, because every rule runs before the transaction opens.
         let survivors = state::list_claims_for_run(&conn, &run.run_id).unwrap();
         assert_eq!(survivors.len(), 1, "the first ingest's claim must survive");
         assert_eq!(
@@ -824,7 +686,6 @@ mod tests {
             "and so must its link"
         );
 
-        // and a blob that is simply gone is the same failure
         std::fs::remove_file(&path).unwrap();
         let reason = invalid_reason(ingest_with_evidence(&conn, &run, "normal", &json));
         assert!(reason.contains("missing"), "reason was: {reason}");
@@ -846,8 +707,6 @@ mod tests {
         state::insert_run(&conn, &run).unwrap();
         let _blobs = seed_evidence(&conn);
 
-        // E002 is collected_by=worker: v6 §2.4 says a High Risk claim needs at
-        // least one control_plane citation.
         let worker_only = format!(
             r#"{{"task_id":"{TASK}","status":"completed","summary":"s",
                  "claims":[{{"kind":"doc_reference","text":"per the docs","evidence":["E002"]}}]}}"#
@@ -858,8 +717,6 @@ mod tests {
         assert_eq!(detail["rule"], 5);
         assert_eq!(detail["risk"], "high");
 
-        // Open question 3: a claim citing nothing at all fails the same rule,
-        // because the positive form of §2.4 is "at least one".
         let nothing_cited = format!(
             r#"{{"task_id":"{TASK}","status":"completed","summary":"s",
                  "claims":[{{"kind":"completion","text":"all AC met"}}]}}"#
@@ -867,7 +724,6 @@ mod tests {
         let reason = invalid_reason(ingest_with_evidence(&conn, &run, "high", &nothing_cited));
         assert!(reason.contains("control_plane"), "reason was: {reason}");
 
-        // one control_plane citation is enough, even alongside a worker one
         let ok = format!(
             r#"{{"task_id":"{TASK}","status":"completed","summary":"s",
                  "claims":[{{"kind":"doc_reference","text":"per the docs","evidence":["E002","E001"]}}]}}"#
@@ -877,7 +733,6 @@ mod tests {
             IngestOutcome::Ok { claim_count: 1, .. }
         ));
 
-        // and the same worker-only document is fine at normal risk
         let (conn2, run2) = setup();
         let _blobs2 = seed_evidence(&conn2);
         assert!(matches!(
@@ -886,8 +741,6 @@ mod tests {
         ));
     }
 
-    /// A `diff` evidence row of `run_id` under `code`, whose detail lists
-    /// `changes` as `(path, status, kind)`.
     fn seed_diff(conn: &Connection, run_id: &str, code: &str, changes: &[(&str, &str, &str)]) {
         let listed: Vec<serde_json::Value> = changes
             .iter()
@@ -917,9 +770,6 @@ mod tests {
         format!(r#"{{"task_id":"{TASK}","status":"completed","summary":"s","claims":{claims}}}"#)
     }
 
-    /// AC4, the positive case: the diff modified `tests/x.rs` and a
-    /// `protected_change` claim starts with that path. The claim cites
-    /// nothing, so this is also rule 2's exemption.
     #[test]
     fn rule6_a_declared_protected_change_is_accepted_without_a_citation() {
         let (conn, run) = setup();
@@ -935,7 +785,6 @@ mod tests {
         assert_eq!(claims[0].kind, "protected_change");
     }
 
-    /// Ingests and returns the rule of the rejection, or `None` when accepted.
     fn last_rule(conn: &Connection, run: &Run, json: &str) -> Option<i64> {
         match ingest_with_evidence(conn, run, "normal", json) {
             IngestOutcome::Invalid { .. } => last_invalid_detail(conn)["rule"].as_i64(),
@@ -943,7 +792,6 @@ mod tests {
         }
     }
 
-    /// AC4: rule 5 still applies to a `protected_change` claim (rule 6, which came after it, is retired).
     #[test]
     fn rule5_still_applies_to_a_protected_change_claim() {
         let conn = Connection::open_in_memory().unwrap();
@@ -972,7 +820,6 @@ mod tests {
     const RESEARCH_CLAIM: &str = r#"{"kind":"research","text":"X is Y","evidence":[],
         "sources":[{"url":"https://example.org/a","quote":"X is Y."}]}"#;
 
-    /// A run of a research task (its spec copy says `task_type` research).
     fn research_run(conn: &Connection, run_id: &str) -> Run {
         let mut run = demo_run_row(run_id);
         run.spec = RESEARCH_SPEC.into();
@@ -980,9 +827,6 @@ mod tests {
         run
     }
 
-    /// RES-1a AC6: a high task's `research` claim cites no control_plane
-    /// evidence and is still accepted; the completion claim beside it is not
-    /// exempt.
     #[test]
     fn rule5_does_not_apply_to_a_research_claim_on_a_high_task() {
         let conn = Connection::open_in_memory().unwrap();
@@ -1005,8 +849,6 @@ mod tests {
         assert_eq!(last_invalid_detail(&conn)["rule"], 5);
     }
 
-    /// RES-1a AC7: a research task's completed delivery with no research
-    /// claim is rule 7, with the reason in the event detail.
     #[test]
     fn rule7_a_completed_research_delivery_without_a_research_claim_is_unverified() {
         let (conn, _) = setup();
@@ -1028,8 +870,6 @@ mod tests {
         ));
     }
 
-    /// RES-1a AC7: rule 7 skips a blocked delivery and every task that is not
-    /// research, including the other document types.
     #[test]
     fn rule7_skips_blocked_deliveries_and_other_task_types() {
         let (conn, _) = setup();
@@ -1050,21 +890,12 @@ mod tests {
         }
     }
 
-    /// Phase 1 test, edited (Open question 1): its claim was `test_result` with
-    /// no citation, which rule 2 now rejects *before* the claim insert this
-    /// test exists to fail. `completion` is exempt from rule 2, so the FK
-    /// failure is reached again.
     #[test]
     fn n1_a_claim_insert_failure_still_persists_its_result_invalid_event() {
-        // No `runs` row for this run_id, so `claims.run_id`'s foreign key
-        // rejects `insert_claim` and the ingest transaction rolls back - the
-        // result_invalid event must survive that rollback because it is
-        // appended after `tx` is dropped (N1).
         let conn = Connection::open_in_memory().unwrap();
         crate::db::migrations::migrate_state(&conn).unwrap();
         insert_task_row(&conn, "normal");
         let run = demo_run_row("01HZRUNIDNOROWNOROWNOROW01");
-        // Deliberately not inserted into `runs`.
 
         let json = format!(
             r#"{{"task_id":"{TASK}","status":"completed","summary":"s",
@@ -1081,7 +912,6 @@ mod tests {
         );
     }
 
-    /// Phase 1 test, edited for the new `task_risk` parameter only.
     #[test]
     fn a_missing_file_is_invalid_not_a_panic() {
         let (conn, run) = setup();
@@ -1095,7 +925,6 @@ mod tests {
         assert!(reason.to_lowercase().contains("result.json"), "{reason}");
     }
 
-    /// Phase 1 test, edited for the new `task_risk` parameter only.
     #[test]
     fn ingesting_a_real_file_works() {
         let (conn, run) = setup();
@@ -1112,12 +941,6 @@ mod tests {
         ));
     }
 
-    /// Commit `6153a9b`'s test, kept name and kept assertions, extended
-    /// (Open questions 1 and 2): `E001` is seeded so the citations resolve,
-    /// the changed-text claim in the third ingest now carries a citation
-    /// (rule 2 would otherwise reject it before the id churn this test is
-    /// about), and the `claim_evidence` side of the merge is asserted
-    /// alongside the ids.
     #[test]
     fn m4_ingesting_the_same_result_twice_does_not_double_the_claims() {
         let (conn, run) = setup();
@@ -1150,7 +973,6 @@ mod tests {
         assert_eq!(first_claims.len(), 2);
         assert_eq!(total_links(&conn), 1, "only the test_result claim cites anything");
 
-        // re-ingest (e.g. a retried `submit`) must replace, not double, the claims
         match ingest_with_evidence(&conn, &run, "normal", &json) {
             IngestOutcome::Ok { claim_count, .. } => assert_eq!(claim_count, 2),
             other => panic!("expected Ok, got {other:?}"),
@@ -1159,38 +981,25 @@ mod tests {
         assert_eq!(second_claims.len(), 2);
         assert_eq!(total_links(&conn), 1, "nor double the links");
 
-        // #32 (final review deferred item 32): re-ingesting the exact same
-        // claims must keep their claim_ids stable - Phase 2's claim_evidence
-        // keys on claim_id, and it must not change just because a claim
-        // was re-sent unchanged.
         let first_ids: std::collections::HashSet<&str> =
             first_claims.iter().map(|c| c.claim_id.as_str()).collect();
         let second_ids: std::collections::HashSet<&str> =
             second_claims.iter().map(|c| c.claim_id.as_str()).collect();
         assert_eq!(first_ids, second_ids, "unchanged claims must keep their claim_id");
 
-        // Open question 2, the Phase 2 consequence of that stability: the link
-        // set is rebuilt, but under the *same* claim_id.
         let stable_test_result = second_claims
             .iter()
             .find(|c| c.kind == "test_result")
             .expect("the test_result claim");
         assert_eq!(links_of(&conn, &stable_test_result.claim_id), vec!["EV1".to_string()]);
-        // and nothing is orphaned
         assert_eq!(orphans_now(&conn), 0);
 
-        // both ingests are still recorded in the event log
         let evs = state::events_since(&conn, 0, Some(TASK)).unwrap();
         assert_eq!(
             evs.iter().filter(|e| e.event_type == "result_ingested").count(),
             2
         );
 
-        // a third ingest changes one claim's text: its old id must disappear
-        // and a new one take its place, while the untouched claim keeps its id.
-        // The changed claim keeps a citation, because it is still a
-        // `test_result` and rule 2 would otherwise reject the document before
-        // any of this happened.
         let old_test_result_id = stable_test_result.claim_id.clone();
         let unchanged_completion_id = second_claims
             .iter()
@@ -1218,14 +1027,11 @@ mod tests {
             third_ids.contains(&unchanged_completion_id.as_str()),
             "the unchanged claim must keep its id: {third_ids:?}"
         );
-        // the vanished claim took its links with it, and the new one has its own
         assert!(links_of(&conn, &old_test_result_id).is_empty());
         assert_eq!(total_links(&conn), 1);
         assert_eq!(orphans_now(&conn), 0);
     }
 
-    /// Link rows whose claim no longer exists. A helper rather than an inline
-    /// query because three tests need it.
     fn orphans_now(conn: &Connection) -> i64 {
         conn.query_row(
             "SELECT COUNT(*) FROM claim_evidence

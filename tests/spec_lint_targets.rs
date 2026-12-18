@@ -1,9 +1,3 @@
-//! SMALL-10 (A): the lint rule `unknown_test_target` of `thoth spec lint`: a
-//! spec whose `cargo test` command names a `--test` target that is not an
-//! integration test target of the repository is refused before a task is
-//! made, instead of failing verify before any test ran. Driven only through
-//! the CLI and its `--json` output.
-
 mod common;
 
 use common::Fixture;
@@ -16,8 +10,6 @@ fn json_of(out: &[u8]) -> Value {
     serde_json::from_str(String::from_utf8_lossy(out).trim()).unwrap()
 }
 
-/// An initialised repository with a Cargo.toml, a flat target `flat` and a
-/// folder target `folder` (its `main.rs`), all in the main work tree.
 fn target_fixture() -> Fixture {
     let f = common::fixture();
     f.cmd().arg("init").assert().success();
@@ -35,12 +27,10 @@ fn write_spec(f: &Fixture, name: &str, contents: &str) -> PathBuf {
     p
 }
 
-/// A spec with the given goal and acceptance criteria.
 fn spec(goal: &str, acs: &[&str]) -> String {
     json!({"goal": goal, "acceptance_criteria": acs}).to_string()
 }
 
-/// `spec lint --json` of `raw`: the exit code and the report.
 fn lint(f: &Fixture, raw: &str) -> (i32, Value) {
     let file = write_spec(f, "spec.json", raw);
     let out = f.cmd().args(["spec", "lint"]).arg(&file).arg("--json").output().unwrap();
@@ -123,7 +113,6 @@ fn one_name_in_two_fields_is_reported_once_at_the_first() {
     assert_eq!(errors.len(), 1, "{v}");
     assert_eq!(errors[0]["location"], "goal");
 
-    // in the order of first mention, each at its own first field
     let raw = json!({
         "goal": "g",
         "acceptance_criteria": ["AC1: cargo test --test second"],
@@ -155,7 +144,6 @@ fn a_name_whose_new_test_file_the_spec_names_is_not_reported() {
     assert_eq!(code, 0, "{v}");
     assert!(found(&v, "errors").is_empty(), "{v}");
 
-    // the path in another field, and a name that no path names stays reported
     let raw = json!({
         "goal": "g",
         "acceptance_criteria": ["AC1: cargo test --test fresh --test other"],
@@ -188,21 +176,18 @@ fn a_missing_name_outside_goal_acceptance_criteria_and_constraints_is_not_report
 fn the_check_is_silent_when_targets_may_live_elsewhere() {
     let missing = spec("g", &["AC1: cargo test --test ghost"]);
 
-    // no Cargo.toml at the top
     let f = target_fixture();
     std::fs::remove_file(f.repo_path().join("Cargo.toml")).unwrap();
     let (code, v) = lint(&f, &missing);
     assert_eq!(code, 0, "no Cargo.toml: {v}");
     assert!(found(&v, "errors").is_empty());
 
-    // a workspace
     let f = target_fixture();
     std::fs::write(f.repo_path().join("Cargo.toml"), "[workspace]\nmembers = [\"a\"]\n").unwrap();
     let (code, v) = lint(&f, &missing);
     assert_eq!(code, 0, "[workspace]: {v}");
     assert!(found(&v, "errors").is_empty());
 
-    // an explicit [[test]] table
     let f = target_fixture();
     std::fs::write(
         f.repo_path().join("Cargo.toml"),
@@ -250,7 +235,6 @@ fn task_create_and_update_spec_refuse_a_missing_target() {
     assert_eq!(task_count(&f), before + 1);
 }
 
-/// A temporary folder git does not see as a repository.
 fn outside() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let out = std::process::Command::new("git")

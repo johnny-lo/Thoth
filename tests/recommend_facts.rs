@@ -1,12 +1,3 @@
-//! RJ-2: what `thoth recommend` sends besides the account facts: the three
-//! external tables filtered to the organizations with an account here (AC4;
-//! CROSS-1: only with `--tables`), Thoth's own usage with runs left (AC5;
-//! CROSS-1: under each account's model in `candidates[].models[].usage`),
-//! the task's reject history (AC6), each account's models (AC7; CROSS-1: the
-//! cross table's `models`), the human output (AC10) and the MCP tool (AC11).
-//! Always the fakes and a temporary THOTH_HOME; the caches are written by the
-//! tests; nothing reaches a network or a real harness.
-
 mod common;
 
 use common::Fixture;
@@ -46,8 +37,6 @@ fn recommend(f: &Fixture, role: &str, task: Option<&str>) -> Value {
     json_out(&mut c)
 }
 
-/// CROSS-1: `recommend --tables --json`, which also sends the three full
-/// filtered tables.
 fn recommend_tables(f: &Fixture, role: &str, task: Option<&str>) -> Value {
     let mut c = f.cmd();
     c.args(["recommend", "--role", role, "--tables", "--json"]);
@@ -68,9 +57,6 @@ fn recommend_plain(f: &Fixture, role: &str, task: Option<&str>) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
-/// CROSS-1: the human output's table line of `profile`'s `model`, split into
-/// its cells (columns are at least two spaces apart, cells have single
-/// spaces).
 fn table_cells(plain: &str, profile: &str, model: &str) -> Vec<String> {
     let block = plain
         .split("\n\n")
@@ -92,7 +78,6 @@ fn candidate<'a>(v: &'a Value, profile: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no candidate {profile}: {v}"))
 }
 
-/// CROSS-1: the usage rows of `profile`'s `model` row in the cross table.
 fn model_usage(v: &Value, profile: &str, model: &str) -> Vec<Value> {
     candidate(v, profile)["models"]
         .as_array()
@@ -105,8 +90,6 @@ fn model_usage(v: &Value, profile: &str, model: &str) -> Vec<Value> {
         .clone()
 }
 
-/// Every usage row in the output: under the models and under
-/// `usage_other_models`.
 fn all_usage(v: &Value) -> Vec<Value> {
     let mut out = Vec::new();
     for c in v["candidates"].as_array().unwrap() {
@@ -117,7 +100,6 @@ fn all_usage(v: &Value) -> Vec<Value> {
     out
 }
 
-/// Whether `key` is a key anywhere in `v`.
 fn has_key(v: &Value, key: &str) -> bool {
     match v {
         Value::Object(m) => m.contains_key(key) || m.values().any(|x| has_key(x, key)),
@@ -159,8 +141,6 @@ fn add_agy(f: &Fixture, id: &str) {
         .success();
 }
 
-/// The three caches, each with rows of organizations with and without an
-/// account here and with columns Thoth must not send on.
 fn write_caches(f: &Fixture) {
     let now = time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).unwrap();
     fs::write(
@@ -215,11 +195,6 @@ fn names(rows: &Value, key: &str) -> Vec<String> {
         .collect()
 }
 
-// --- CROSS-1 AC1 -------------------------------------------------------------------------
-
-/// The top level: `usage` is gone (its rows sit under the models), `unmatched`
-/// is new, and `tables` is null without --tables. The human output is the
-/// same text either way.
 #[test]
 fn the_top_level_keys_and_tables_only_with_the_flag() {
     let f = init();
@@ -228,8 +203,8 @@ fn the_top_level_keys_and_tables_only_with_the_flag() {
     write_caches(&f);
     let (task, _) = f.create_task(Fixture::SPEC);
     let keys = [
-        "candidates", "live_quota_refresh", "model", "model_list_refresh", "quota_reserve_percent", "role", "score_refresh", "tables", "task_history", "task_id",
-        "unmatched",
+        "candidates", "headline", "live_quota_refresh", "model", "model_list_refresh", "next_commands", "quota_reserve_percent", "role", "score_refresh", "tables",
+        "task_history", "task_id", "unmatched",
     ];
     for task in [None, Some(task.as_str())] {
         let without = recommend(&f, "implementer", task);
@@ -255,15 +230,12 @@ fn the_top_level_keys_and_tables_only_with_the_flag() {
     }
 }
 
-// --- AC4 ---------------------------------------------------------------------------------
-
 #[test]
 fn tables_keep_only_the_organizations_with_an_account_and_the_listed_columns() {
     let f = init();
     f.add_profile("claude-a");
     add_codex(&f, "codex-a", true);
     write_caches(&f);
-    // CROSS-1: the full tables only with --tables
     assert!(recommend(&f, "implementer", None)["tables"].is_null());
     let v = recommend_tables(&f, "implementer", None);
     let tables = &v["tables"];
@@ -342,10 +314,6 @@ fn tables_without_caches_are_absent_and_empty() {
     }
 }
 
-/// The organizations an agy account brings come from its stored model list
-/// (MODELS-1: what its last login check read from `agy models`; the fake's
-/// built-in list names claude-, gpt- and gemini- models). Before any login
-/// check there is no list: only the account's own provider counts.
 #[test]
 fn an_agy_account_alone_brings_anthropic_and_openai_rows() {
     let f = init();
@@ -365,8 +333,6 @@ fn an_agy_account_alone_brings_anthropic_and_openai_rows() {
     );
     assert_eq!(names(&v["tables"]["artificial_analysis"]["rows"], "name"), ["Claude Fable 5.1 (max)", "GPT 6.1 Sol (xhigh)", "Gemini 3.8 Pro"]);
     assert_eq!(names(&v["tables"]["ai_stupid_level"]["rows"], "name"), ["claude-sonnet-5", "gpt-6", "gemini-3-8-pro"]);
-    // AC7: the stored agy list is its models; CROSS-1: each model's names are
-    // the slug and the display name `agy models` printed
     let agy = &v["candidates"][0];
     assert_eq!(agy["profile_id"], "agy-a");
     let models = agy["models"].as_array().unwrap();
@@ -379,8 +345,6 @@ fn an_agy_account_alone_brings_anthropic_and_openai_rows() {
     assert_eq!(agy["models_source"], "agy_models", "{agy}");
 }
 
-/// CROSS-1 AC2 (b): an agy account's `models` is the list its last login
-/// check stored, one row each; none stored is `[]` with the note saying so.
 #[test]
 fn an_agy_account_has_a_model_row_per_stored_model() {
     let f = init();
@@ -404,9 +368,6 @@ fn an_agy_account_has_a_model_row_per_stored_model() {
     assert_eq!(agy["models_note"], profile["note"], "{agy}");
 }
 
-/// CROSS-1 AC2 (c): a claude-code model a run proved unavailable leaves
-/// `models` for `models_excluded`, with the run that proved it, until
-/// `profile forget-model`.
 #[test]
 fn a_model_a_run_proved_unavailable_is_excluded_until_forgotten() {
     let f = init();
@@ -430,7 +391,6 @@ fn a_model_a_run_proved_unavailable_is_excluded_until_forgotten() {
     assert_eq!(excluded[0]["model"], "fable", "{b}");
     assert_eq!(excluded[0]["run_id"], run.as_str(), "{b}");
     assert!(excluded[0]["seen_at"].is_string() && excluded[0]["reason"].is_string(), "{b}");
-    // the failed fable run's usage row is still sent, once, under the other models
     let other = b["usage_other_models"].as_array().unwrap();
     assert!(other.iter().all(|o| o["model"] == "fable"), "{b}");
     let plain = recommend_plain(&f, "implementer", None);
@@ -445,8 +405,6 @@ fn a_model_a_run_proved_unavailable_is_excluded_until_forgotten() {
     assert_eq!(b["usage_other_models"], json!([]), "{b}");
 }
 
-// --- AC7 ---------------------------------------------------------------------------------
-
 #[test]
 fn candidates_list_the_models_they_can_run() {
     let f = init();
@@ -457,7 +415,6 @@ fn candidates_list_the_models_they_can_run() {
     let model_names = |id: &str| -> Vec<String> {
         candidate(&v, id)["models"].as_array().unwrap().iter().map(|m| m["model"].as_str().unwrap().to_string()).collect()
     };
-    // CROSS-1 AC2 (a): `thoth models`' slugs in its order; the hidden one left out
     assert_eq!(model_names("codex-a"), [CODEX_MODEL, "gpt-5.6-sol"]);
     let listed = json_out(f.cmd().args(["models", "--json"]));
     let listed_slugs = |id: &str| -> Vec<String> {
@@ -477,7 +434,6 @@ fn candidates_list_the_models_they_can_run() {
     assert_eq!(model_names("claude-a"), ["haiku", "sonnet", "opus", "fable"]);
     assert_eq!(model_names("claude-a"), listed_slugs("claude-a"));
     for c in v["candidates"].as_array().unwrap() {
-        // AC2 (d), and RJ-1's no-`held` still holds
         assert!(c.get("available_models").is_none(), "{c}");
         assert!(c.get("held").is_none(), "{c}");
         assert_eq!(c["shared"], false, "{c}");
@@ -488,7 +444,6 @@ fn candidates_list_the_models_they_can_run() {
             assert_eq!(sorted_keys(m), MODEL_KEYS, "{m}");
             assert_eq!(m["usage"], json!([]), "no runs: {m}");
         }
-        // claude aliases that never ran have no name yet: three null cells
         if c["harness"] == "claude-code" {
             for m in c["models"].as_array().unwrap() {
                 assert_eq!(m["names"], json!([]), "{m}");
@@ -498,18 +453,11 @@ fn candidates_list_the_models_they_can_run() {
             }
         }
     }
-    // no cache at all: nothing is listed as unmatched
     assert_eq!(v["unmatched"], json!([]), "{v}");
 }
 
-// --- AC5 ---------------------------------------------------------------------------------
-
-/// CROSS-1: the keys of a model row.
-// AGY-1 AC5: `no_effort` (null unless agy refused --effort for the model)
 const MODEL_KEYS: [&str; 7] = ["agent_arena", "ai_stupid_level", "artificial_analysis", "model", "names", "no_effort", "usage"];
 
-/// CROSS-1 AC4: a usage row under a model, without the account and model it
-/// sits under and the account's plan and shared mark.
 const USAGE_KEYS: [&str; 14] = [
     "completed", "effort", "estimate_reliable", "machines", "quota_points_avg", "quota_points_weekly_avg",
     "quota_runs", "quota_runs_unreliable", "role", "runs", "runs_left", "runs_left_window", "task_type",
@@ -529,7 +477,6 @@ fn review_doc(f: &Fixture, name: &str, verdict: &str) -> String {
 
 fn dispatch_codex(f: &Fixture, task: &str) -> String {
     let mut c = f.cmd();
-    // codex's `ok` runs three commands, so E001 exists for `review record`
     c.env("FAKE_SCENARIO", "ok")
         .env("FAKE_TASK_ID", task)
         .env("FAKE_CODEX_ROLLOUT", "1")
@@ -553,7 +500,6 @@ fn usage_counts_this_computers_runs_with_runs_left_and_never_a_verdict() {
     let run2 = dispatch_codex(&f, &task2);
 
     let v = recommend(&f, "implementer", None);
-    // CROSS-1 AC4: the one row sits under codex-a's model, and only there
     assert_eq!(all_usage(&v).len(), 1, "{v}");
     let rows = model_usage(&v, "codex-a", CODEX_MODEL);
     assert_eq!(rows.len(), 1, "{v}");
@@ -567,14 +513,11 @@ fn usage_counts_this_computers_runs_with_runs_left_and_never_a_verdict() {
     assert_eq!(row["runs"], 2);
     assert_eq!(row["completed"], 2);
     assert!(row["tokens_avg"].as_f64().unwrap() > 0.0, "{row}");
-    // a shared account: every run is unreliable, the estimate still has a
-    // number and says it is not the account's own
     assert_eq!(row["quota_runs_unreliable"], 2, "{row}");
     assert_eq!(row["quota_runs"], 2, "{row}");
     assert_eq!(row["quota_points_avg"], 3.0, "{row}");
     assert_eq!(row["quota_points_weekly_avg"], 0.0, "{row}");
     assert_eq!(row["estimate_reliable"], false);
-    // the fake rollout's windows have reset (count as 0%): (95 - 0) / 3
     assert_eq!(row["runs_left"], 31, "{row}");
     assert_eq!(row["runs_left_window"], "five_hour", "{row}");
     let plain = recommend_plain(&f, "implementer", None);
@@ -582,11 +525,8 @@ fn usage_counts_this_computers_runs_with_runs_left_and_never_a_verdict() {
     assert_eq!(cells[6], "31 five_hour", "{cells:?}");
     assert!(cells[5].ends_with(" unreliable"), "{cells:?}");
     assert!(plain.lines().last().unwrap().contains("--tables"), "{plain}");
-    // the implementer runs are not the reviewer role's (that role's rows are
-    // checked in `usage_keeps_reviewer_and_spec_reviewer_runs_in_rows_of_their_own`)
     assert_eq!(all_usage(&recommend(&f, "reviewer", None)), Vec::<Value>::new());
 
-    // verdicts change nothing in usage
     let pass = review_doc(&f, "pass.json", "PASS");
     f.cmd().args(["review", "record", &task1, "-f", &pass, "--json"]).assert().success();
     let reject = review_doc(&f, "reject.json", "REJECT");
@@ -605,10 +545,6 @@ fn usage_counts_this_computers_runs_with_runs_left_and_never_a_verdict() {
     assert!(!usage.contains("PASS") && !usage.contains("REJECT"), "{v}");
     let _ = (run1, run2);
 
-    // a shared-folder line of another computer, same account and group:
-    // counted in runs and machines, not in the quota averages. The same
-    // remote run written twice in one file and again in another file is
-    // still one run (review of attempt 1: each run once).
     let dir = f.home_path().join("records");
     fs::create_dir_all(&dir).unwrap();
     let line = json!({
@@ -638,8 +574,6 @@ fn usage_counts_this_computers_runs_with_runs_left_and_never_a_verdict() {
     assert_eq!(rows[0]["runs_left"], 31, "{v}");
     assert_eq!(rows[0]["estimate_reliable"], false, "{v}");
 
-    // CROSS-1 AC4 (3): a model gone from the cache keeps its usage, once,
-    // under `usage_other_models`
     fs::write(
         cfg.join("models_cache.json"),
         json!({"models":[{"slug":"gpt-5.6-sol","display_name":"Sol","visibility":"list","priority":3}]}).to_string(),
@@ -659,11 +593,6 @@ fn usage_counts_this_computers_runs_with_runs_left_and_never_a_verdict() {
     assert!(plain.lines().any(|l| l == format!("  other: {CODEX_MODEL} 3 run(s) (not in the list now)")), "{plain}");
 }
 
-/// Review of attempt 3 (AC5 (1)): a usage row's `role` is the run's own
-/// role, so `--role reviewer` keeps a spec review and a code review of the
-/// same account, model, effort and task type in two rows, not one row of the
-/// command's role. All three runs are made through the CLI with fake-claude:
-/// `spec review start`, `dispatch`, `review start`.
 #[test]
 fn usage_keeps_reviewer_and_spec_reviewer_runs_in_rows_of_their_own() {
     let f = init();
@@ -683,7 +612,6 @@ fn usage_keeps_reviewer_and_spec_reviewer_runs_in_rows_of_their_own() {
     assert_eq!(w["verdict"], "APPROVE", "{}", f.explain_run(&spec_run));
     assert_eq!(w["role"], "spec_reviewer", "{w}");
 
-    // `hooks` captures commands, so the reviewer has evidence to cite
     let d = f.dispatch(&task, "claude-b", "hooks", &["--model", "sonnet", "--effort", "medium"]);
     let run = d["run_id"].as_str().unwrap().to_string();
     assert_eq!(f.wait_for(&task, "180s").1, "in_review", "{}", f.explain_run(&run));
@@ -707,12 +635,10 @@ fn usage_keeps_reviewer_and_spec_reviewer_runs_in_rows_of_their_own() {
         assert_eq!(row["runs"], 1, "{row}");
         assert_eq!(row["completed"], 1, "{row}");
     }
-    // CROSS-1: the table shows one of the two rows and says there is another
     let plain = recommend_plain(&f, "reviewer", None);
     let cells = table_cells(&plain, "claude-a", "opus");
     assert!(cells[6].ends_with(" (+1 rows)"), "{cells:?}");
 
-    // the implementer role has the implementer run alone
     let v = recommend(&f, "implementer", None);
     assert_eq!(all_usage(&v).len(), 1, "{v}");
     let rows = model_usage(&v, "claude-b", "sonnet");
@@ -731,8 +657,6 @@ fn epoch_hours_from_now(hours: i64) -> i64 {
     (time::OffsetDateTime::now_utc() + time::Duration::hours(hours)).unix_timestamp()
 }
 
-/// A completed implementer run of `profile` on `model` under a task of its
-/// own, with one `run_quota` event of `detail`.
 fn insert_run_with_quota(f: &Fixture, run_id: &str, profile: &str, model: &str, detail: &Value) {
     let (task, _) = f.create_task(Fixture::SPEC);
     let conn = f.state_conn();
@@ -752,7 +676,6 @@ fn insert_run_with_quota(f: &Fixture, run_id: &str, profile: &str, model: &str, 
     .unwrap();
 }
 
-/// The account's current windows: one `rate_limit_warning` on `run_id`.
 fn insert_windows(f: &Fixture, run_id: &str, five_hour: f64, seven_day: f64) {
     let detail = json!({"windows":[
         {"name":"five_hour","utilization":five_hour,"resets_at":epoch_hours_from_now(2)},
@@ -766,17 +689,12 @@ fn insert_windows(f: &Fixture, run_id: &str, five_hour: f64, seven_day: f64) {
         .unwrap();
 }
 
-/// The one usage row of `profile`'s `model`.
 fn usage_row(v: &Value, profile: &str, model: &str) -> Value {
     let rows = model_usage(v, profile, model);
     assert_eq!(rows.len(), 1, "one usage row for {profile} {model}: {rows:?}");
     rows[0].clone()
 }
 
-/// Review of attempt 1 (AC10): an exhausted account whose runs give no
-/// average has `runs_left` 0 but no window to name; the line keeps the
-/// known 0 and says the window is unknown, instead of `runs left 0` alone
-/// or `runs left unknown`.
 #[test]
 fn an_exhausted_account_without_an_average_prints_runs_left_zero_with_the_window_unknown() {
     let f = init();
@@ -790,17 +708,11 @@ fn an_exhausted_account_without_an_average_prints_runs_left_zero_with_the_window
     assert_eq!(row["quota_runs"], 0, "{row}");
     assert_eq!(row["runs_left"], 0, "{row}");
     assert!(row["runs_left_window"].is_null(), "{row}");
-    // CROSS-1: the known 0 alone, not `no data`
     let plain = recommend_plain(&f, "implementer", None);
     let cells = table_cells(&plain, "claude-a", "sonnet");
     assert_eq!(cells[6], "0", "{cells:?}");
 }
 
-/// Review of attempt 1: the averages prefer the reliable runs and fall back
-/// to the unreliable ones, checked through `recommend --json` on runs read
-/// from the database, not on a hand-built row. Three groups of one account:
-/// sonnet has reliable and unreliable runs, opus only an unreliable one with
-/// numbers, haiku only an unreliable one without.
 #[test]
 fn usage_averages_prefer_reliable_runs_and_fall_back_to_unreliable_ones() {
     let f = init();
@@ -833,7 +745,6 @@ fn usage_averages_prefer_reliable_runs_and_fall_back_to_unreliable_ones() {
     assert_eq!(sonnet["quota_points_avg"], 3.0, "{sonnet}");
     assert_eq!(sonnet["quota_points_weekly_avg"], 1.0, "the one reliable run with a weekly number: {sonnet}");
     assert_eq!(sonnet["estimate_reliable"], true, "{sonnet}");
-    // (95 - 20) / 3 = 25 for five_hour; (95 - 10) / 1 = 85 for seven_day
     assert_eq!(sonnet["runs_left"], 25, "{sonnet}");
     assert_eq!(sonnet["runs_left_window"], "five_hour", "{sonnet}");
 
@@ -853,7 +764,6 @@ fn usage_averages_prefer_reliable_runs_and_fall_back_to_unreliable_ones() {
     assert_eq!(haiku["estimate_reliable"], false, "{haiku}");
     assert!(haiku["runs_left"].is_null() && haiku["runs_left_window"].is_null(), "{haiku}");
 
-    // a shared account's estimate is never its own, reliable runs or not
     f.cmd().args(["profile", "set-shared", "claude-a", "on"]).assert().success();
     let v = recommend(&f, "implementer", None);
     assert_eq!(candidate(&v, "claude-a")["shared"], true, "{v}");
@@ -867,11 +777,6 @@ fn usage_averages_prefer_reliable_runs_and_fall_back_to_unreliable_ones() {
     assert!(plain.lines().any(|l| l.starts_with("claude-a (shared)  anthropic / claude-code")), "{plain}");
 }
 
-/// Review of attempt 2 (AC5 (2)): the unreliable runs are used only when the
-/// group has no reliable run at all. A reliable run whose two windows have no
-/// number keeps the group on the reliable side: both averages are null,
-/// nothing is estimated from the unreliable run's numbers, `quota_runs` is 0,
-/// and the estimate is still the account's own (not shared).
 #[test]
 fn a_reliable_run_without_numbers_keeps_the_unreliable_numbers_out() {
     let f = init();
@@ -896,7 +801,6 @@ fn a_reliable_run_without_numbers_keeps_the_unreliable_numbers_out() {
     assert!(row["quota_points_weekly_avg"].is_null(), "{row}");
     assert_eq!(row["estimate_reliable"], true, "the reliable side, of an account that is not shared: {row}");
     assert!(row["runs_left"].is_null() && row["runs_left_window"].is_null(), "no average, no count: {row}");
-    // CROSS-1: both averages null and no count read `no data`, not unreliable
     let plain = recommend_plain(&f, "implementer", None);
     let cells = table_cells(&plain, "claude-a", "sonnet");
     assert_eq!(cells[5], "no data", "{cells:?}");
@@ -904,9 +808,6 @@ fn a_reliable_run_without_numbers_keeps_the_unreliable_numbers_out() {
     assert!(!cells.iter().any(|c| c.contains("unreliable")), "{cells:?}");
 }
 
-/// AC5: a run fake-claude actually made on a `profile set-shared` account
-/// records a `run_quota` marked unreliable (`shared`); `usage` still gives
-/// that row an average and says the estimate is not the account's own.
 #[test]
 fn a_shared_claude_account_run_by_fake_claude_has_an_average_marked_unreliable() {
     let f = init();
@@ -927,19 +828,15 @@ fn a_shared_claude_account_run_by_fake_claude_has_an_average_marked_unreliable()
     assert_eq!(row["completed"], 1, "{row}");
     assert_eq!(row["quota_runs_unreliable"], 1, "the shared mark makes the run unreliable: {row}");
     assert_eq!(row["quota_runs"], 1, "its numbers are still averaged: {row}");
-    // fake-claude's one reading is both ends of the run: 0 points
     assert_eq!(row["quota_points_avg"], 0.0, "{row}");
     assert_eq!(row["quota_points_weekly_avg"], 0.0, "{row}");
     assert_eq!(row["estimate_reliable"], false, "{row}");
-    // an average of 0 gives no count
     assert!(row["runs_left"].is_null() && row["runs_left_window"].is_null(), "{row}");
     let plain = recommend_plain(&f, "implementer", None);
     let cells = table_cells(&plain, "claude-b", "sonnet");
     assert_eq!(cells[5], "0.00%/0.00% unreliable", "{cells:?}");
     assert_eq!(cells[6], "no data", "{cells:?}");
 }
-
-// --- AC6 ---------------------------------------------------------------------------------
 
 #[test]
 fn task_history_counts_attempts_and_rejects_and_names_the_newest_runs() {
@@ -989,7 +886,6 @@ fn task_history_counts_attempts_and_rejects_and_names_the_newest_runs() {
     assert!(line.starts_with(&format!("task {task}: attempt 2, rejected 1 time(s); last implementer run {second}: claude-b opus effort high (no verdict)")), "{plain}");
     assert!(!plain.contains("last reviewer"), "{plain}");
 
-    // the reviewer role adds the reviewer line; a reviewer run gives it facts
     let plain = recommend_plain(&f, "reviewer", Some(&task));
     assert_eq!(plain.lines().nth(1).unwrap(), "last reviewer run: none", "{plain}");
     let r = f.review_start(&task, "claude-a", "review_reject", &["--model", "sonnet", "--effort", "low"]);
@@ -1008,16 +904,11 @@ fn task_history_counts_attempts_and_rejects_and_names_the_newest_runs() {
     let plain = recommend_plain(&f, "reviewer", Some(&task));
     assert!(plain.lines().nth(1).unwrap().starts_with(&format!("last reviewer run {reviewer}: claude-a sonnet effort low (REJECT)")), "{plain}");
 
-    // a task of another repository is found too; one without --task is null
     assert!(recommend(&f, "implementer", None)["task_history"].is_null());
 }
 
 const IMPORTANT: &str = r#"{"goal":"guard the ledger","acceptance_criteria":["AC1: rejects a double spend","AC2: logs the rejection"],"constraints":[],"non_goals":[],"excluded_alternatives":[],"risk":"important"}"#;
 
-/// Review of attempt 1: `attempts` is the highest attempt of any run of the
-/// task, a spec review's included (a spec review carries the attempt the next
-/// dispatch will use), so a task whose only run is a spec review is at
-/// attempt 1, not 0.
 #[test]
 fn task_history_attempts_count_a_spec_review_run_too() {
     let f = init();
@@ -1045,7 +936,6 @@ fn task_history_attempts_count_a_spec_review_run_too() {
     let line = plain.lines().next().unwrap();
     assert_eq!(line, format!("task {task}: attempt 1, rejected 0 time(s); last implementer run: none"), "{plain}");
 
-    // an implementer run at the same attempt changes nothing in the count
     let d = f.dispatch(&task, "claude-b", "ok", &["--model", "sonnet", "--effort", "medium"]);
     let run = d["run_id"].as_str().unwrap().to_string();
     assert_eq!(d["attempt"], 1, "{d}");
@@ -1055,8 +945,6 @@ fn task_history_attempts_count_a_spec_review_run_too() {
     assert_eq!(h["last_implementer"]["run_id"], run.as_str(), "{h}");
     assert_eq!(h["last_implementer"]["attempt"], 1, "{h}");
 }
-
-// --- AC11: MCP ---------------------------------------------------------------------------
 
 struct Server {
     child: Child,
@@ -1140,7 +1028,6 @@ fn the_mcp_recommend_tool_returns_the_same_document_as_the_cli() {
     for needle in NEEDLES {
         assert!(description.contains(needle), "{needle}: {description}");
     }
-    // CROSS-1: `tables` joins the parameters; IMP-C6: and `compact`
     assert_eq!(sorted_keys(&tool["inputSchema"]["properties"]), ["compact", "repo", "role", "tables", "task"]);
     assert_eq!(tool["inputSchema"]["properties"]["tables"], json!({"type": "boolean"}));
     let help = String::from_utf8(f.cmd().args(["recommend", "--help"]).assert().success().get_output().stdout.clone()).unwrap();
@@ -1168,8 +1055,6 @@ fn the_mcp_recommend_tool_returns_the_same_document_as_the_cli() {
     assert_eq!(content["candidates"], with_tables["candidates"], "{content}");
 }
 
-/// Nothing in `recommend` writes: the caches, databases and the profile
-/// directories are untouched, reading the tables included.
 #[test]
 fn recommend_with_tables_is_still_read_only() {
     let f = init();
@@ -1178,7 +1063,6 @@ fn recommend_with_tables_is_still_read_only() {
     let before = snapshot(&f.home_path());
     recommend(&f, "implementer", None);
     recommend(&f, "reviewer", None);
-    // CROSS-1: the full tables are read the same way
     recommend_tables(&f, "implementer", None);
     recommend_tables(&f, "reviewer", None);
     assert_eq!(before, snapshot(&f.home_path()));

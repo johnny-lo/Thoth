@@ -1,8 +1,3 @@
-//! Compares an installed Thoth plugin folder with this executable.
-//!
-//! Reads two small files under the folder; opens no database, reads no
-//! settings, uses no network and starts no process.
-
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -24,7 +19,6 @@ fn skill_path(root: &Path) -> PathBuf {
     root.join("skills").join("thoth-dispatch").join("SKILL.md")
 }
 
-/// `None` when the folder matches this executable.
 pub fn compare(root: &Path) -> Option<Mismatch> {
     let expected = env!("CARGO_PKG_VERSION");
     let mut differences = Vec::new();

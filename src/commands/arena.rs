@@ -1,8 +1,3 @@
-//! Agent Arena (RJ-2): the Hugging Face dataset `lmarena-ai/leaderboard-dataset`
-//! (CC BY 4.0), fetched without a key through the same curl child process as
-//! the other score sources and kept whole in `$THOTH_HOME/model-scores-arena.json`.
-//! The filtering happens when `recommend` sends the table, not here.
-
 use crate::commands::models::{self, CacheFile, MANUAL_FETCH_MAX_TIME_SECONDS};
 use crate::config::Paths;
 use anyhow::{anyhow, bail, Context, Result};
@@ -19,13 +14,11 @@ pub(crate) const NAME: &str = "Agent Arena";
 pub(crate) const DEFAULT_ARENA_URL: &str = "https://huggingface.co";
 pub(crate) const SCHEMA: &str = "agent-arena-v1";
 const DATASET: &str = "lmarena-ai/leaderboard-dataset";
-/// Fixed, like `AA_SOURCE_URL`: the citation does not follow `arena-url`.
 pub(crate) const SOURCE_URL: &str = "https://huggingface.co/datasets/lmarena-ai/leaderboard-dataset";
 pub(crate) const LICENSE: &str = "CC BY 4.0";
 pub(crate) const LICENSE_URL: &str = "https://creativecommons.org/licenses/by/4.0/";
 pub(crate) const MAIN_BOARD: &str = "agent";
 const BOARD_FILE: &str = "latest-00000-of-00001.parquet";
-/// The whole automatic refresh (index plus every board) shares this limit.
 pub(crate) const AUTO_BUDGET_SECONDS: f64 = 20.0;
 const REQUIRED_COLUMNS: [&str; 4] = ["model_name", "organization", "score", "rank"];
 const KEPT_COLUMNS: [&str; 7] = [
@@ -47,7 +40,6 @@ pub(crate) fn read_cache(paths: &Paths) -> CacheFile {
     models::read_cache_file(cache_path(paths), SCHEMA)
 }
 
-/// The board names of a cache, sorted.
 pub(crate) fn board_names(cache: &CacheFile) -> Vec<String> {
     cache
         .value
@@ -67,11 +59,6 @@ pub(crate) fn cached_sha(cache: &CacheFile) -> Option<String> {
         .map(str::to_string)
 }
 
-// --- the time budget ---------------------------------------------------------
-
-/// How long the whole refresh may take: unlimited for `models --refresh`
-/// (each curl gets `MANUAL_FETCH_MAX_TIME_SECONDS`), a deadline for the
-/// automatic refresh.
 pub(crate) struct Budget {
     deadline: Option<Instant>,
 }
@@ -85,8 +72,6 @@ impl Budget {
         Self { deadline: Some(Instant::now() + Duration::from_secs_f64(total)) }
     }
 
-    /// curl's `--max-time` for the next request; `None` when less than a
-    /// second is left, so nothing more is fetched.
     fn max_time(&self) -> Option<u64> {
         match self.deadline {
             None => Some(MANUAL_FETCH_MAX_TIME_SECONDS),
@@ -95,7 +80,6 @@ impl Budget {
     }
 }
 
-/// The remaining budget as whole seconds, rounded up; `None` under a second.
 pub(crate) fn max_time_for(remaining: Duration) -> Option<u64> {
     if remaining < Duration::from_secs(1) {
         return None;
@@ -110,10 +94,6 @@ fn out_of_time() -> anyhow::Error {
     )
 }
 
-// --- the dataset index -------------------------------------------------------
-
-/// `agent` plus every `agent_*` folder that has a `latest` parquet file,
-/// sorted by name.
 pub(crate) fn board_configs(siblings: &[Value]) -> Vec<String> {
     let mut configs = vec![MAIN_BOARD.to_string()];
     let mut subsets: Vec<String> = siblings
@@ -130,8 +110,6 @@ pub(crate) fn board_configs(siblings: &[Value]) -> Vec<String> {
     configs
 }
 
-/// Fetches the boards one after another; a board that cannot be fetched or
-/// read stops the loop, and so does a budget with less than a second left.
 pub(crate) fn download_boards(
     configs: &[String],
     mut next_max_time: impl FnMut() -> Option<u64>,
@@ -145,8 +123,6 @@ pub(crate) fn download_boards(
     }
     Ok(boards)
 }
-
-// --- parquet -----------------------------------------------------------------
 
 fn field_to_json(field: &Field) -> Value {
     match field {
@@ -163,16 +139,10 @@ fn field_to_json(field: &Field) -> Value {
         Field::Float(f) => json!(f),
         Field::Double(f) => json!(f),
         Field::Str(s) => json!(s),
-        // Other types (dates, decimals, nested values) are not columns this
-        // board uses; a kept column of such a type is recorded as null.
         _ => Value::Null,
     }
 }
 
-/// The rows of one board file as `{column: value}` objects limited to the
-/// columns Thoth keeps. The four required columns must be in the file's
-/// schema (a file with no row is checked the same way) and set in every
-/// row; the others are null when the file lacks them.
 pub(crate) fn read_board_rows(path: &Path) -> Result<Vec<Map<String, Value>>> {
     let file = fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let reader = SerializedFileReader::new(file).map_err(|e| anyhow!("not a readable parquet file: {e}"))?;
@@ -218,7 +188,6 @@ pub(crate) fn read_board_rows(path: &Path) -> Result<Vec<Map<String, Value>>> {
     Ok(rows)
 }
 
-/// One board as stored in the cache: its publish date and its rows.
 fn board_json(rows: Vec<Map<String, Value>>) -> Value {
     let publish_date = rows
         .first()
@@ -235,15 +204,10 @@ fn board_json(rows: Vec<Map<String, Value>>) -> Value {
     json!({"publish_date": publish_date, "rows": rows})
 }
 
-// --- the refresh -------------------------------------------------------------
-
 fn now_rfc3339() -> Result<String> {
     Ok(OffsetDateTime::now_utc().format(&Rfc3339)?)
 }
 
-/// Refreshes the cache. `Ok(true)`: a new version of the dataset was
-/// downloaded and the cache replaced; `Ok(false)`: the cached `sha` is still
-/// current, only `fetched_at` moved; `Err`: nothing was changed.
 pub(crate) fn refresh(paths: &Paths, budget: &Budget) -> Result<bool> {
     let base = crate::commands::settings::effective("arena-url");
     let base = base.trim_end_matches('/').to_string();
@@ -320,14 +284,10 @@ mod tests {
     use parquet::schema::parser::parse_message_type;
     use std::sync::Arc;
 
-    /// Writes a board the way the dataset is encoded (SNAPPY, dictionary
-    /// encoding on); `with_rank` false leaves the rank column out.
     fn write_board(path: &Path, with_rank: bool) {
         write_board_rows(path, with_rank, 3);
     }
 
-    /// `write_board` with the first `count` of the three rows (0 for a file
-    /// that has the schema but no row).
     fn write_board_rows(path: &Path, with_rank: bool, count: usize) {
         let rank_column = if with_rank { "optional int64 rank;" } else { "" };
         let message = format!(
@@ -427,10 +387,6 @@ mod tests {
         assert!(error.contains("rank"), "{error}");
     }
 
-    /// Review of attempt 1: the required columns are a property of the file's
-    /// schema, so a board with no row at all and no `rank` column is refused
-    /// too (it must never replace the cache), while a complete schema with no
-    /// row reads as an empty board.
     #[test]
     fn a_board_with_no_rows_and_no_rank_column_is_an_error_too() {
         let dir = tempfile::tempdir().unwrap();

@@ -3,7 +3,6 @@ use crate::ingest::IngestOutcome;
 use crate::model::{InterruptedReason, RunStatus, TaskStatus};
 use anyhow::Result;
 
-/// What the runner learned from the child's stdout.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StreamTally {
     pub result: Option<ResultEvent>,
@@ -11,15 +10,10 @@ pub struct StreamTally {
     pub saw_rate_limit_warning: bool,
     pub saw_api_retry: bool,
     pub lines: u64,
-    /// Lines the parser could not read as JSON. Counted rather than dropped so a
-    /// harness that starts emitting a different shape shows up in the events
-    /// instead of silently looking like a clean run.
     pub unparsable_lines: u64,
     pub unparsable_bytes: u64,
 }
 
-/// Why the runner killed the child. Our own action, so it outranks whatever the
-/// child managed to print.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KillReason {
     Cancelled,
@@ -34,7 +28,6 @@ pub struct Outcome {
     pub note: String,
 }
 
-/// brief section 2.5, in the order given there, with our own kills checked first.
 pub fn classify_outcome(
     tally: &StreamTally,
     exit_code: Option<i32>,
@@ -62,7 +55,6 @@ pub fn classify_outcome(
     }
 
     let result = match &tally.result {
-        // No `result` line at all, whatever the exit code: crash.
         None => {
             return Outcome {
                 run_status: RunStatus::Interrupted,
@@ -98,11 +90,6 @@ pub fn classify_outcome(
     }
 
     if result.is_error {
-        // MODELS-1: Claude's structured `api_error` for a model the account's
-        // plan cannot run. Checked before the quota pattern because the text
-        // carries a 429 that would otherwise park the whole profile. Only
-        // this one value counts; `api_error_code: credits_required` alone
-        // does not (no recording shows what else carries it).
         if result.api_error.as_deref() == Some(crate::model_list::API_ERROR_MODEL_REQUIRES_CREDITS) {
             return Outcome {
                 run_status: RunStatus::Failed,
@@ -114,8 +101,6 @@ pub fn classify_outcome(
                 ),
             };
         }
-        // brief section 2.5: match the error text, and api_error_status folded in
-        // so a bare numeric 429 still trips the pattern.
         let haystack = format!(
             "{} {}",
             result.text.clone().unwrap_or_default(),
@@ -129,8 +114,6 @@ pub fn classify_outcome(
                 note: format!("quota interruption: {}", haystack.trim()),
             };
         }
-        // FC-1 (H1): checked after quota, so a text with both `429` and
-        // `overloaded` is still quota.
         if looks_like_transient(&haystack) {
             return Outcome {
                 run_status: RunStatus::Interrupted,
@@ -153,12 +136,9 @@ pub fn classify_outcome(
     }
 }
 
-/// MODELS-1: how the note of a run Claude refused for want of usage credits
-/// starts; `record_model_unavailable` recognises the outcome by it.
 pub(crate) const MODEL_UNAVAILABLE_PREFIX: &str = "model unavailable on this account: ";
 
 impl Outcome {
-    /// MODELS-1: a `failed` run whose model this account cannot use.
     pub(crate) fn is_model_unavailable(&self) -> bool {
         self.run_status == RunStatus::Failed
             && self.interrupted_reason.is_none()
@@ -166,9 +146,6 @@ impl Outcome {
     }
 }
 
-/// FC-1 (H2): the outcomes that get the runner's auth check - a plain failure,
-/// a crash, or a transient interruption. MODELS-1: not a model the account
-/// cannot use; the account is logged in, Claude said so in a structured way.
 pub(super) fn needs_login_check(outcome: &Outcome) -> bool {
     match outcome.run_status {
         RunStatus::Failed => outcome.interrupted_reason.is_none() && !outcome.is_model_unavailable(),
@@ -180,9 +157,6 @@ pub(super) fn needs_login_check(outcome: &Outcome) -> bool {
     }
 }
 
-/// FC-1 (H2): applies the auth check's answer to `outcome` and returns the
-/// `login_check` value for the final `status_change`. Only `signed_out`
-/// changes the outcome; an error or an unclear answer leaves it alone.
 pub(super) fn apply_login_check(
     outcome: &mut Outcome,
     profile_id: &str,

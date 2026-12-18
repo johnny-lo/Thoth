@@ -1,14 +1,8 @@
-//! RD-1 (RD-1a): secrets leave masked through `evidence show`, `review
-//! packet` and the review input a codex reviewer reads, while what is stored
-//! stays as it was. Every fake secret is built by concatenation, so no full
-//! key format appears in this file.
-
 mod common;
 
 use common::Fixture;
 use std::path::{Path, PathBuf};
 
-/// The exact value the tests put in `RD_TEST_TOKEN`, on single commands only.
 const RD_VALUE: &str = "dummy-rd-env-secret-1";
 const ALNUM36: &str = "dummyDUMMY0123456789dummyDUMMY012345";
 const B64_LINES: [&str; 2] = [
@@ -24,7 +18,6 @@ fn openai_key() -> String {
     format!("{}{}", ["s", "k-"].concat(), "dummyproj0123456789dummy")
 }
 
-/// A private key block: BEGIN line, `body` lines, END line, joined by `\n`.
 fn private_key_block(body: &[String]) -> String {
     let mut lines = vec![["-----BEGIN ", "RSA PRIVATE KEY-----"].concat()];
     lines.extend(body.iter().cloned());
@@ -32,14 +25,10 @@ fn private_key_block(body: &[String]) -> String {
     lines.join("\n")
 }
 
-/// `f.cmd()` without any variable of the test process whose name holds KEY,
-/// TOKEN, SECRET or PASSWORD (only the names are read), so the host's own
-/// values never take part.
 fn clean(f: &Fixture) -> assert_cmd::Command {
     let mut c = f.cmd();
     for (name, _) in std::env::vars_os() {
         let upper = name.to_string_lossy().to_ascii_uppercase();
-        // GITENV-1: with GIT_CONFIG_KEY_n the count and values go too, so git never sees a count without its keys
         if ["KEY", "TOKEN", "SECRET", "PASSWORD"].iter().any(|w| upper.contains(w)) || upper == "GIT_CONFIG_COUNT" || upper.starts_with("GIT_CONFIG_VALUE_") {
             c.env_remove(&name);
         }
@@ -47,8 +36,6 @@ fn clean(f: &Fixture) -> assert_cmd::Command {
     c
 }
 
-/// init, a claude profile, a two-criterion task, and the `hooks` fake
-/// worker's candidate at in_review. Returns (task_id, implementer run_id).
 fn candidate(f: &Fixture) -> (String, String) {
     clean(f).arg("init").assert().success();
     f.add_profile("claude-b");
@@ -68,7 +55,6 @@ fn candidate(f: &Fixture) -> (String, String) {
     (task, run)
 }
 
-/// The first command row with a stored blob.
 fn command_row(f: &Fixture, task: &str) -> serde_json::Value {
     f.evidence_rows(task)
         .into_iter()
@@ -93,8 +79,6 @@ fn set_label(f: &Fixture, task: &str, code: &str, text: &str) {
         .unwrap();
 }
 
-/// `text` holds neither `secret` nor any 8 consecutive characters of it
-/// from `prefix_len` on.
 fn no_secret(text: &str, secret: &str, prefix_len: usize) {
     assert!(!text.contains(secret), "the whole secret is in the output");
     let tail = &secret[prefix_len..];
@@ -104,7 +88,6 @@ fn no_secret(text: &str, secret: &str, prefix_len: usize) {
     }
 }
 
-/// `no_secret` for every secret these tests plant.
 fn no_secrets(text: &str) {
     no_secret(text, &github_token(), 4);
     no_secret(text, &openai_key(), 3);
@@ -132,7 +115,6 @@ fn kinds_of(e: &serde_json::Value) -> Vec<String> {
     e["detail"]["kinds"].as_object().unwrap().keys().cloned().collect()
 }
 
-/// (exit code, stdout, stderr) of a command.
 fn run(mut c: assert_cmd::Command) -> (i32, String, String) {
     let out = c.output().unwrap();
     (
@@ -150,8 +132,6 @@ fn show(f: &Fixture, task: &str, code: &str, extra: &[&str]) -> String {
     stdout
 }
 
-/// AC7 (t1): content is masked before it is cut, label too; the stored blob
-/// and label are unchanged; one `secret_redacted` per show that masked.
 #[test]
 fn redact_evidence_show_masks_before_cutting_and_records_the_event() {
     let f = common::fixture();
@@ -179,7 +159,6 @@ fn redact_evidence_show_masks_before_cutting_and_records_the_event() {
     let label = v["label"].as_str().unwrap();
     no_secrets(content);
     no_secrets(label);
-    // masked first, then cut: the 4000 bytes end inside the marker
     assert!(content.ends_with(" [redacted:"), "cut at the wrong place");
     assert_eq!(v["content_truncated"], true);
     assert!(label.contains("[redacted:openai-key]"), "{label}");
@@ -226,7 +205,6 @@ fn packet(f: &Fixture, task: &str, extra: &[String]) -> String {
     stdout
 }
 
-/// The 30 lines of `line-NN` whose lines 10 to 20 are a private key block.
 fn thirty_lines() -> String {
     let mut lines: Vec<String> = (1..=30).map(|i| format!("line-{i:02}")).collect();
     let body: Vec<String> = (1..=9).map(|i| format!("{}{i}", B64_LINES[i % 2])).collect();
@@ -237,7 +215,6 @@ fn thirty_lines() -> String {
     text
 }
 
-/// Every file under `dir`, recursively.
 fn files_under(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dir).unwrap() {
@@ -251,8 +228,6 @@ fn files_under(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// AC7 (t2): `review packet` in all three forms, and the files a codex
-/// reviewer reads, carry no secret; the events name the exit and the codes.
 #[test]
 fn redact_review_packet_and_the_codex_review_input_carry_no_secret() {
     let f = common::fixture();
@@ -365,8 +340,6 @@ fn redact_review_packet_and_the_codex_review_input_carry_no_secret() {
     );
 }
 
-/// AC2: a detail that is not JSON is masked in the human output, counted
-/// there, and stays null under --json.
 #[test]
 fn redact_evidence_show_masks_invalid_detail() {
     let f = common::fixture();
@@ -394,8 +367,6 @@ fn redact_evidence_show_masks_invalid_detail() {
     assert_eq!(secret_events(&f, &task).len(), 1, "--json hands no detail over, so nothing is counted");
 }
 
-/// AC5: when `secret_redacted` cannot be written, the masked output is still
-/// printed with exit 0, and stderr has one warning line.
 #[test]
 fn redact_event_record_failure_keeps_readouts_usable() {
     let f = common::fixture();

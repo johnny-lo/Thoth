@@ -5,21 +5,13 @@ use crate::spec::TaskSpec;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
-/// brief section 8: the exact text used when resuming an interrupted session.
-/// Phase 0 proved an interrupted tool call has no partial result, so the worker
-/// is told to re-check state and re-run (01-claude-cli-identity.md:131).
 pub const RESUME_PROMPT: &str = "The previous session was interrupted; a tool call may not have completed. Re-check the working tree state and continue the task. Re-run any tool call whose result you did not see.";
 
 pub struct ClaudeCodeAdapter {
     pub bin: String,
 }
 
-/// The built-in tools a research task's Claude worker or source checker gets on top of its list
-/// (RES-1a). Both are in claude's built-in set that `--tools` whitelists; no
-/// MCP server is added (`--strict-mcp-config` stays).
 pub const CLAUDE_RESEARCH_TOOLS: &[&str] = &["WebFetch", "WebSearch"];
-
-pub const REVIEWER_WRITE_PATH: &str = "./.agent/**";
 
 pub const REVIEWER_TOOL_NAMES: &[&str] = &["Read", "Glob", "Grep", "Bash", "Write", "Edit"];
 
@@ -39,14 +31,33 @@ pub fn evidence_show_command(thoth_exe: &str) -> String {
     format!("\"{thoth_exe}\" evidence show")
 }
 
-pub fn reviewer_rules(thoth_exe: &str, research: bool) -> String {
+pub fn reviewer_write_path(worktree: &Path) -> String {
+    let path = worktree.to_string_lossy();
+    let posix = if path.starts_with('/') {
+        path.into_owned()
+    } else {
+        let plain = match path.strip_prefix(r"\\?\UNC\") {
+            Some(share) => format!(r"\\{share}"),
+            None => path.strip_prefix(r"\\?\").unwrap_or(&path).to_string(),
+        }
+        .replace('\\', "/");
+        match plain.split_once(':') {
+            Some((drive, rest)) if drive.len() == 1 => format!("{}{rest}", drive.to_ascii_lowercase()),
+            _ => plain,
+        }
+    };
+    format!("//{}/.agent/**", posix.trim_start_matches('/'))
+}
+
+pub fn reviewer_rules(thoth_exe: &str, research: bool, worktree: &Path) -> String {
+    let write_path = reviewer_write_path(worktree);
     let mut rules = vec![
         "Read".to_string(),
         "Glob".to_string(),
         "Grep".to_string(),
         format!("Bash({} *)", evidence_show_command(thoth_exe)),
-        format!("Write({REVIEWER_WRITE_PATH})"),
-        format!("Edit({REVIEWER_WRITE_PATH})"),
+        format!("Write({write_path})"),
+        format!("Edit({write_path})"),
     ];
     if research {
         rules.extend(CLAUDE_RESEARCH_TOOLS.iter().map(|t| t.to_string()));
@@ -62,23 +73,8 @@ impl ClaudeCodeAdapter {
     }
 }
 
-/// brief §4: the worker prompt's evidence contract, verbatim. The wording is
-/// fixed because it is the only place a worker learns that citations are
-/// mandatory and that inventing codes is not an option.
 pub const EVIDENCE_SECTION: &str = "\n## Evidence\nEvery shell command you run is captured automatically. The file .agent/evidence-index.json in this directory lists the captured evidence with codes like E001. When you write .agent/result.json, each claim of kind test_result or doc_reference MUST cite at least one code from that file in its \"evidence\" array. Do not invent codes. If the index is empty when you finish, re-run the relevant command once so it is captured. Run each test, build or check command as its own shell command: do not pipe it into another command (for example | tail or | head) and do not chain other commands after it with ; or &&, because the captured exit code is the last command's.\n";
 
-/// Writes the per-run hook configuration and returns its path.
-///
-/// Shape copied from the Phase 0 capture's `settings_q1.json`
-/// (02-evidence-capture.md:238-252): `hooks` → one group per event → matcher
-/// `Bash` → one `command` hook. The command is this very executable's absolute
-/// path, quoted, so the hook never depends on `PATH` inside the worker's
-/// environment. `serde_json` escapes the backslashes in a Windows path when it
-/// serializes the string, which is exactly what Claude Code expects to read
-/// back.
-// Retired in Task 3: production caller is `runner::run_worker_inner`'s hook
-// wiring; also read by
-// `write_hooks_settings_produces_the_phase0_shape_with_an_absolute_exe`.
 pub fn write_hooks_settings(run_dir: &Path, thoth_exe: &Path) -> Result<PathBuf> {
     std::fs::create_dir_all(run_dir)
         .with_context(|| format!("creating {}", run_dir.display()))?;
@@ -100,34 +96,29 @@ pub fn write_hooks_settings(run_dir: &Path, thoth_exe: &Path) -> Result<PathBuf>
     Ok(path)
 }
 
-/// P7-1b: the worker prompt's section naming the approved checks `verify`
-/// will run, placed before the result.json contract.
 pub const CHECKS_HEADING: &str = "\n## Checks the control plane will re-run\n";
 pub const CHECKS_NOTE: &str = "Run the tests the spec names before you finish. Your verification_requests are kept for reference only; the control plane runs the checks above.\n";
 
-/// TESTS-1 (AC5): right after `CHECKS_NOTE`, in every worker prompt (Claude,
-/// agy and codex). A worker's command has a time limit; a whole suite that
-/// outruns it leaves an empty or cut-off evidence row, which a reviewer then
-/// counts as missing evidence. The whole-suite evidence is the control plane's
-/// `verify` of the checks above, so the worker runs what the spec names, one
-/// foreground command each. The sentence names no tool: Thoth serves any
-/// language's repo.
-pub const SUITE_NOTE: &str = "Evidence for the whole test suite comes from the control plane's verify of the checks above, not from you. Run the tests the spec names, each as its own foreground command, and do not start a whole-suite run that cannot finish within one command's time limit; when the spec asks for the whole suite, run it in parts that each finish, and keep each part's output.\n";
+pub const SUITE_NOTE: &str = "The whole test suite is not yours to run: the control plane's verify of the checks above runs it, and its rows are the evidence for it. Run only the tests the spec names, each as its own foreground command, and do not run the whole test suite unless the spec asks for the whole suite in so many words; when it does ask, run it in parts that each finish, and keep each part's output.\n";
 
-/// TESTRULE-1: the lead-in of the line right after SUITE_NOTE that hands the worker the reviewers' INTERFACE_TEST_RULE.
+pub const CRITERIA_CHECK_NOTE: &str = "Before you deliver, go through the acceptance criteria above one by one: check each against your diff and the output of the commands you ran, and fix any you have not met, or say in the summary which one and why.\n";
+
+pub const HIGH_RISK_CITATION_NOTE: &str = "On this task every claim except a research claim, completion and behavior claims included, must cite at least one control_plane evidence code in its \"evidence\" array: a code the control plane captured for this task, as listed in .agent/evidence-index.json (a made-up code, or one from another task, is refused), or the delivery is refused. For example:\n{\"kind\":\"completion\",\"text\":\"...\",\"evidence\":[\"E001\"]}\n";
+
+pub const CODEX_WINDOWS_SHELL_NOTE: &str = concat!(
+    "Commands here run in Windows PowerShell 5.1. A program passed inline to `python -c` or `node -e` breaks on PowerShell's quoting: write the program to a file and run the file. Do not start Git Bash (`bash` or `sh`): it has failed at start in this setup, so run your commands in PowerShell. ",
+    codex_windows_encoding_text!(),
+    "\n"
+);
+
+pub const SPEC_REWRITE_REWORK_NOTE: &str = "The spec above was rewritten after that review, so the rewritten spec wins wherever a finding conflicts with it. The findings below are for reference.\n";
+
+pub const ADVISORY_REWORK_NOTE_NO_FIX: &str = "The reviewer also left these advisory findings. They are notes, not required fixes: nothing here has to be fixed, they do not block the merge, and after the merge they are collected into the backlog's small-fixes list. You may fix one in passing when it is cheap and safe.\n";
+
 pub const INTERFACE_TEST_LEAD_IN: &str = "Reviewers apply this rule to the tests you add or change: ";
 
-/// LEAN-1: right after the result.json shape. The summary is for what Thoth
-/// cannot record by itself; files, commands, exit codes and usage it already
-/// has.
 pub const SUMMARY_NOTE: &str = "In the summary, say what you intended, its limitations and the decisions you made. Do not reproduce file lists, command logs, exit codes or usage: Thoth already records them.\n";
 
-/// P7-2: the worker prompt's last section. LEAN-1: Thoth works the list of
-/// protected changes out from the diff itself, so the section only says what
-/// is recorded and that the commander approves it; the worker declares
-/// nothing. It lists what the worker cannot work out by itself: the input
-/// files of every check (approved or not), the check words, and the repo's
-/// extra patterns, all from `protected`.
 pub fn protected_section(protected: &crate::protected::Catalogue) -> String {
     let list = |items: &[String]| {
         if items.is_empty() {
@@ -150,20 +141,13 @@ pub fn protected_section(protected: &crate::protected::Catalogue) -> String {
     s
 }
 
-/// RES-1a: the worker prompt's section for a research task, placed before the
-/// result.json contract. Ingest rejects a `research` claim without sources
-/// (rule 1) and a completed research delivery without one (rule 7).
 pub const RESEARCH_SECTION: &str = "\n## Research claims\nThis is a research task. For every factual claim in your report, add one claim of kind research to .agent/result.json. Its \"text\" is the claim itself. Its \"sources\" lists at least one source; each source has a \"url\" you actually opened (http://, https:// or file://) and a \"quote\": a verbatim excerpt of that page that supports the claim, at most 500 characters, copied exactly and not paraphrased. Its \"evidence\" may be an empty array. Leave any claim you have no source for out of the report. A completed delivery with no research claim is not accepted. For example:\n{\"kind\":\"research\",\"text\":\"...\",\"evidence\":[],\"sources\":[{\"url\":\"https://...\",\"quote\":\"...\"}]}\n";
 
-/// REV-2 (AC1): the heading of the rework section's advisory list.
 pub const ADVISORY_REWORK_HEAD: &str = "### Advisory findings (not required)\n";
 
-/// REV-2 (AC1): what the rework section says about its advisory list.
 pub const ADVISORY_REWORK_NOTE: &str = "The reviewer also left these advisory findings. They are notes, not required fixes: \"Fix exactly these\" above does not include them, they do not block the merge, and after the merge they are collected into the backlog's small-fixes list. You may fix one in passing when it is cheap and safe.\n";
 
-/// brief section 8: the implementer prompt. The result.json shape is spelled out
-/// literally so the worker has no room to improvise field names. `research`
-/// (a research task, `spec::is_research_task`) adds `RESEARCH_SECTION`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn build_prompt(
     task_id: &str,
@@ -175,13 +159,10 @@ pub fn build_prompt(
     protected: &crate::protected::Catalogue,
     research: bool,
 ) -> String {
-    build_prompt_impl(task_id, spec, rework, reroute, handoff, checks, protected, true, research)
+    build_implementer_prompt(task_id, spec, &[], rework, reroute, handoff, checks, protected, true, research)
 }
 
-/// The codex worker prompt (scope §2.6): byte-for-byte `build_prompt` except
-/// it tells the worker not to commit. Codex's sandbox cannot write a linked
-/// worktree's own gitdir (E9), so unlike Claude Code it never commits its own
-/// work; thoth commits on its behalf once the run exits cleanly.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn build_codex_prompt(
     task_id: &str,
@@ -193,13 +174,14 @@ pub fn build_codex_prompt(
     protected: &crate::protected::Catalogue,
     research: bool,
 ) -> String {
-    build_prompt_impl(task_id, spec, rework, reroute, handoff, checks, protected, false, research)
+    build_implementer_prompt(task_id, spec, &[], rework, reroute, handoff, checks, protected, false, research)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_prompt_impl(
+pub fn build_implementer_prompt(
     task_id: &str,
     spec: &TaskSpec,
+    read_first: &[String],
     rework: Option<&crate::spec::ReworkAddendum>,
     reroute: Option<&crate::spec::RerouteAddendum>,
     handoff: Option<&crate::handoff::HandoffRef>,
@@ -237,16 +219,10 @@ fn build_prompt_impl(
         s.push_str(c.trim());
         s.push('\n');
     }
-    // brief §9: a rework keeps the previous attempt's commits but not its
-    // conversation, so the findings have to arrive in the prompt.
+    s.push_str(&crate::read_first::prompt_section(read_first));
     if let Some(r) = rework {
         s.push_str("\n## Previous attempt was rejected\n");
         s.push_str(&format!("This is attempt {}. ", r.attempt));
-        // R2 (fix round 1): name the attempt the findings and the commits
-        // actually came from. It is not always `attempt - 1` - a crashed
-        // attempt never completes, so `latest_completed_run_for_role` can
-        // reach further back - and when there is no completed previous run at
-        // all there is no attempt number to name and no commits to build on.
         if r.previous_attempt > 0 {
             s.push_str(&format!(
                 "Attempt {} was reviewed and rejected. ",
@@ -259,6 +235,10 @@ fn build_prompt_impl(
             s.push_str("Its commits are not in this worktree, so start from the spec above.\n");
         } else {
             s.push_str("Its commits are already in this worktree: build on them rather than starting over.\n");
+        }
+        let required = !r.unmet.is_empty() || !r.extra_findings.is_empty();
+        if r.spec_rewrite && (required || !r.advisory.is_empty()) {
+            s.push_str(SPEC_REWRITE_REWORK_NOTE);
         }
         if !r.unmet.is_empty() {
             s.push_str("Unmet acceptance criteria:\n");
@@ -276,14 +256,14 @@ fn build_prompt_impl(
                 s.push('\n');
             }
         }
-        s.push_str("For each finding that changes behaviour, first add or change a test that fails on the code as it is now, and run that test on its own so the failing run is captured; then fix the code and run the test again. Findings that change no behaviour (for example documentation) do not need this.\n");
-        s.push_str("Fix exactly these. Do not re-litigate the spec; if you believe a finding is wrong, say so in your summary and fix what you can.\n");
-        // REV-2 (AC1): advisory findings come after the required lists and
-        // the instructions that apply to them, so "these" above never
-        // reaches them.
+        let fix_required = required && !r.spec_rewrite;
+        if fix_required {
+            s.push_str("For each finding that changes behaviour, first add or change a test that fails on the code as it is now, and run that test on its own so the failing run is captured; then fix the code and run the test again. Findings that change no behaviour (for example documentation) do not need this.\n");
+            s.push_str("Fix exactly these. Do not re-litigate the spec; if you believe a finding is wrong, say so in your summary and fix what you can.\n");
+        }
         if !r.advisory.is_empty() {
             s.push_str(ADVISORY_REWORK_HEAD);
-            s.push_str(ADVISORY_REWORK_NOTE);
+            s.push_str(if fix_required { ADVISORY_REWORK_NOTE } else { ADVISORY_REWORK_NOTE_NO_FIX });
             for a in &r.advisory {
                 s.push_str("- ");
                 s.push_str(a.trim());
@@ -291,8 +271,6 @@ fn build_prompt_impl(
             }
         }
     }
-    // A reroute reuses the attempt and the worktree, but the conversation is
-    // new, so the reason the last result.json was refused has to be said.
     if let Some(r) = reroute {
         s.push_str("\n## Previous run's result.json was not accepted\n");
         s.push_str(&format!(
@@ -304,9 +282,6 @@ fn build_prompt_impl(
         s.push('\n');
         s.push_str("That run's work is already in this worktree, so check and fix rather than start over. Write .agent/result.json again with every test_result and doc_reference claim citing a code from .agent/evidence-index.json.\n");
     }
-    // S3-9: a run that stopped early (quota, timeout, crash) left its work in
-    // this worktree. The prompt names the handoff file; the file itself is not
-    // copied in.
     if let Some(h) = handoff {
         s.push_str("\n## Continuing an interrupted run\n");
         s.push_str(&format!(
@@ -316,8 +291,6 @@ fn build_prompt_impl(
             crate::handoff::PATH
         ));
     }
-    // P7-1b: `verify` runs the approved checks, not what the worker declares,
-    // so the worker is told which ones before it writes its result.
     s.push_str(CHECKS_HEADING);
     if checks.is_empty() {
         s.push_str("(none approved yet)\n");
@@ -326,14 +299,13 @@ fn build_prompt_impl(
         s.push_str(&format!("{}: {} ({})\n", c.check_id, c.cmd, c.shell));
     }
     s.push_str(CHECKS_NOTE);
-    // TESTS-1: the whole suite is verify's job; the worker runs what the spec
-    // names, in parts that finish.
     s.push_str(SUITE_NOTE);
     s.push_str(&format!("{}{}\n", INTERFACE_TEST_LEAD_IN, crate::review_json::INTERFACE_TEST_RULE));
     if research {
         s.push_str(RESEARCH_SECTION);
     }
     s.push('\n');
+    s.push_str(CRITERIA_CHECK_NOTE);
     if worker_commits {
         s.push_str("When done, commit your work on the current branch, then write the file `.agent/result.json` in the current directory with exactly this shape:\n");
     } else {
@@ -342,10 +314,11 @@ fn build_prompt_impl(
     s.push_str("{\"task_id\":\"");
     s.push_str(task_id);
     s.push_str("\",\"status\":\"completed\",\"brief\":\"<short conclusion>\",\"summary\":\"<one paragraph>\",\"claims\":[{\"kind\":\"test_result\",\"text\":\"...\",\"evidence\":[]}]}\n");
-    // CLAIMKIND-1: a research task's prompt is unchanged; its
-    // `RESEARCH_SECTION` already says what a research claim needs.
     if !research {
         s.push_str(CLAIM_KINDS_NOTE);
+    }
+    if spec.risk == "high" {
+        s.push_str(HIGH_RISK_CITATION_NOTE);
     }
     s.push_str(BRIEF_NOTE);
     s.push_str(SUMMARY_NOTE);
@@ -354,7 +327,9 @@ fn build_prompt_impl(
         s.push_str("Do not commit: leave your changes in the worktree. thoth will commit whatever is there once this run finishes cleanly.\n");
     }
     s.push_str(SINGLE_RUN_NOTE);
-    // SMALL-16: only the codex prompt (`worker_commits` false), only on Linux.
+    if !worker_commits && cfg!(windows) {
+        s.push_str(CODEX_WINDOWS_SHELL_NOTE);
+    }
     if !worker_commits && cfg!(target_os = "linux") {
         s.push_str(CODEX_LINUX_SANDBOX_NOTE);
     }
@@ -363,38 +338,14 @@ fn build_prompt_impl(
     s
 }
 
-/// CLAIMKIND-1: the claim kinds a worker of a task that is not a research task
-/// uses, right after the result.json shape. Without it a worker with a note for
-/// the commander guessed `other`, then `research` without sources, and both
-/// deliveries were rule 1.
 pub const CLAIM_KINDS_NOTE: &str = "Use these claim kinds: test_result and doc_reference (each must cite at least one evidence code), completion and behavior (a summary, a note, a decision you took, or a finding for the commander), and protected_change. The kind research is only for a research task, and this is not one.\n";
 
-/// BRIEF-1: what the worker puts in result.json's `brief`, which the
-/// commander reads first.
 pub const BRIEF_NOTE: &str = "`brief` is your short conclusion, which the commander reads first: what you delivered (name the paths of any documents you wrote), the outcome of your checks in one sentence, and any decision you need from the commander. Keep it within 1,000 characters: a longer brief is cut at 1,000 characters and marked as cut, and without a brief the start of your summary is shown instead. Put the full explanation in `summary`. Do not list the files you changed or the commands you ran in either: they are already recorded as evidence.\n";
 
-/// The worker prompt's note that the run is one unattended turn. A worker that
-/// starts a command in the background and ends its turn is killed with it, and
-/// delivers nothing. The note also says how to wait for a command that is
-/// still running: by process id or the shell's `wait`, never `pgrep -f` on the
-/// command's own text, which matches the waiting loop itself. Reviewer prompts
-/// do not carry it.
 pub const SINGLE_RUN_NOTE: &str = "This is a single unattended run: when you end your turn the process exits, and anything still running in the background is killed. Do not start background commands; run every command in the foreground. If you ever have to wait for a command that is still running, wait for it by its process id (`wait PID`, or `kill -0 PID` in a loop) or with the shell's `wait`; never look for it with `pgrep -f` on the command's own text, because that also matches the waiting loop itself and the wait never ends. Finish everything - your checks, the commit if you make one, and .agent/result.json - before you end your turn.\n";
 
-/// SMALL-16: the Codex implementer prompt's note on Linux, where codex's
-/// sandbox blocks the systemd user bus a runner needs. It follows
-/// `SINGLE_RUN_NOTE` and comes before the Evidence section; the Claude and
-/// agy prompts and the Windows codex prompt do not carry it.
 pub const CODEX_LINUX_SANDBOX_NOTE: &str = "Tests that start a runner (for example tests/codex.rs, tests/antigravity.rs, tests/review.rs) cannot run in this sandbox on Linux, because it blocks the systemd user bus and they fail with 'Failed to connect to user scope bus via local transport: Operation not permitted'. Do not try to fix that or investigate systemd: say in your summary which of them you did not run; the commander's verify runs them.\n";
 
-/// brief §4: the reviewer prompt.
-///
-/// Everything v6 §4 says a reviewer must be given, in one place: the spec it is
-/// judging against, the *whole* evidence index (§2.3 - it reads the index, not
-/// the logs), the code of the candidate diff so the must-read is a concrete
-/// command rather than an instruction, and the exact output shape. The thoth
-/// path is absolute for the same reason the hook command is: a worker's `PATH`
-/// is not ours to assume.
 pub fn build_review_prompt(
     task_id: &str,
     spec: &TaskSpec,
@@ -468,9 +419,6 @@ pub fn build_review_prompt(
             "1. No diff evidence was captured for this candidate. Record that as an extra finding and judge what you can from the worktree itself.\n",
         ),
     }
-    // P7-2: the control plane's own list of protected files the candidate
-    // changed. Whether a change weakened a check is the reviewer's call, so
-    // the list comes with the instruction to make it, file by file.
     if !protected_changes.is_empty() {
         s.push_str("   Protected files this candidate changed (existing test files, check input files, existing Rust source files whose inline test region changed, and files named like a word of a check's command), as worked out by the control plane from the diff:\n");
         for line in protected_changes {
@@ -481,14 +429,9 @@ pub fn build_review_prompt(
     s.push_str("2. Judge every acceptance criterion separately as met or unmet, and cite at least one evidence code for each judgement. Do not invent codes.\n");
     s.push_str("3. Do not trust the implementer's summary. A claim is not evidence.\n");
     s.push_str("4. Change no file in this directory but your report, .agent/review.json.\n");
-    // REV-1 (AC2): only a blocking finding is a reason to REJECT; the same
-    // rule text for all three harnesses.
     s.push_str(&format!("5. {}\n", crate::review_json::VERDICT_RULE));
     s.push_str(&format!("6. {}\n", crate::review_json::INTERFACE_TEST_RULE));
-    // TESTS-1 (AC6): the implementer no longer runs the whole suite; the
-    // reviewer reads the control plane's verify rows for it.
     s.push_str(&format!("7. {}\n", crate::review_json::SUITE_EVIDENCE_RULE));
-    // REV-3 (AC2): a required check that did not run blocks.
     s.push_str(&format!("8. {}\n", crate::review_json::REQUIRED_CHECKS_RULE));
 
     s.push_str("\n## Output\n");
@@ -510,9 +453,6 @@ fn s(v: &serde_json::Value) -> Option<String> {
     v.as_str().map(|x| x.to_string())
 }
 
-/// Every key of `rate_limit_info.unifiedWindows`, named as the harness
-/// wrote it; a key without a numeric `utilization` is skipped, and anything
-/// that is not an object (absent included) yields no windows.
 fn unified_windows(v: &serde_json::Value) -> Vec<super::RateLimitWindow> {
     v.as_object()
         .into_iter()
@@ -529,9 +469,6 @@ fn unified_windows(v: &serde_json::Value) -> Vec<super::RateLimitWindow> {
 
 impl HarnessAdapter for ClaudeCodeAdapter {
     fn build_command(&self, req: &LaunchRequest<'_>) -> CommandPlan {
-        // W3: the prompt goes to stdin, not argv - Windows caps a command
-        // line at 32,767 UTF-16 units. `claude -p` with no positional prompt
-        // reads stdin to EOF (measured 2026-10-06, fresh and `--resume`).
         let mut args: Vec<String> = vec!["-p".to_string()];
         match req.resume_session_id {
             Some(sid) => {
@@ -549,16 +486,9 @@ impl HarnessAdapter for ClaudeCodeAdapter {
         args.push("--output-format".to_string());
         args.push("stream-json".to_string());
         args.push("--verbose".to_string());
-        // #25 (final review): clap's own default for --allowed-tools is
-        // non-empty, so only an explicit `--allowed-tools ""` reaches here -
-        // and the real harness's behaviour with an empty `--allowedTools ""`
-        // is unverified, so skip the flag entirely rather than pass it.
         if !req.allowed_tools.is_empty() {
             args.push("--allowedTools".to_string());
             args.push(req.allowed_tools.to_string());
-            // `--allowedTools` only auto-approves; `--tools` is the real
-            // whitelist of built-in tools (measured 2026-09-26, claude
-            // 2.1.283). Same list, same empty-skip rule.
             args.push("--tools".to_string());
             args.push(if req.reviewer {
                 reviewer_tool_names(req.research)
@@ -566,13 +496,7 @@ impl HarnessAdapter for ClaudeCodeAdapter {
                 req.allowed_tools.to_string()
             });
         }
-        // With no `--mcp-config`, this loads no MCP servers at all, so the
-        // account's claude.ai connectors are out of the worker's reach.
         args.push("--strict-mcp-config".to_string());
-        // Phase 0 02-evidence-capture.md:22 measured that `--settings` really
-        // does load `hooks`, and that it *merges* with user-level settings
-        // rather than replacing them. Appended last so the flags Phase 1's
-        // tests pin keep their positions.
         if req.reviewer {
             args.push("--permission-mode".to_string());
             args.push("dontAsk".to_string());
@@ -595,9 +519,6 @@ impl HarnessAdapter for ClaudeCodeAdapter {
         }
     }
 
-    /// `--allowed-tools` verbatim; a research task's worker also gets
-    /// `CLAUDE_RESEARCH_TOOLS`, which reach `--allowedTools` and `--tools`
-    /// through `build_command` like every other tool.
     fn implementer_allowed_tools(&self, given: &str, research: bool) -> String {
         if research {
             super::with_tools(given, CLAUDE_RESEARCH_TOOLS)
@@ -606,8 +527,8 @@ impl HarnessAdapter for ClaudeCodeAdapter {
         }
     }
 
-    fn reviewer_allowed_tools(&self, _default: &str, research: bool, thoth_exe: &str) -> String {
-        reviewer_rules(thoth_exe, research)
+    fn reviewer_allowed_tools(&self, _default: &str, research: bool, thoth_exe: &str, worktree: &Path) -> String {
+        reviewer_rules(thoth_exe, research, worktree)
     }
 
     fn auth_command(&self, config_dir: &str, cwd: &Path) -> CommandPlan {
@@ -628,7 +549,6 @@ impl HarnessAdapter for ClaudeCodeAdapter {
     }
 
     fn login_command(&self, config_dir: &str, cwd: &Path) -> CommandPlan {
-        // Bare `claude`: its first screen logs in (or `/login` switches).
         CommandPlan {
             program: self.bin.clone(),
             args: vec![],
@@ -643,12 +563,10 @@ impl HarnessAdapter for ClaudeCodeAdapter {
             .context("claude auth status --json did not return JSON")?;
         Ok(AuthStatus {
             logged_in: v["loggedIn"].as_bool().unwrap_or(false),
-            // Only an explicit `"loggedIn": false` is the CLI saying so (FC-1).
             signed_out: v["loggedIn"].as_bool() == Some(false),
             email: s(&v["email"]),
             subscription_type: s(&v["subscriptionType"]),
             config_directory: s(&v["configDirectory"]),
-            // `auth status` says nothing about models (MODELS-1).
             models: None,
         })
     }
@@ -684,9 +602,18 @@ impl HarnessAdapter for ClaudeCodeAdapter {
                 resets_at: v["rate_limit_info"]["resetsAt"].as_i64(),
                 windows: unified_windows(&v["rate_limit_info"]["unifiedWindows"]),
             },
-            ("assistant", _) => StreamEvent::Assistant {
-                session_id: s(&v["session_id"]),
-            },
+            ("assistant", _) => {
+                let message = &v["message"];
+                let usage = &message["usage"];
+                StreamEvent::Assistant {
+                    session_id: s(&v["session_id"]),
+                    main_model_call: v.get("parent_tool_use_id").is_some_and(serde_json::Value::is_null)
+                        && message["model"].as_str().is_some_and(|model| !model.is_empty() && model != "<synthetic>"),
+                    input_tokens: usage["input_tokens"].as_i64(),
+                    cache_creation_input_tokens: usage["cache_creation_input_tokens"].as_i64(),
+                    cache_read_input_tokens: usage["cache_read_input_tokens"].as_i64(),
+                }
+            }
             ("result", _) => {
                 let api_error_status = match &v["api_error_status"] {
                     serde_json::Value::Null => None,
@@ -698,8 +625,6 @@ impl HarnessAdapter for ClaudeCodeAdapter {
                 let output_tokens = usage["output_tokens"].as_i64();
                 let cache_read_tokens = usage["cache_read_input_tokens"].as_i64();
                 let cache_write_tokens = usage["cache_creation_input_tokens"].as_i64();
-                // Anthropic's `input_tokens` holds neither cache kind and
-                // `output_tokens` already holds the thinking tokens.
                 let total_tokens = if input_tokens.is_none() && output_tokens.is_none() {
                     None
                 } else {
@@ -716,8 +641,6 @@ impl HarnessAdapter for ClaudeCodeAdapter {
                     subtype: subtype.map(|x| x.to_string()),
                     text: s(&v["result"]),
                     api_error_status,
-                    // MODELS-1: the structured error names, when the line
-                    // has them (a real credits_required line carries both).
                     api_error: s(&v["api_error"]),
                     api_error_code: s(&v["api_error_code"]),
                     input_tokens,
@@ -726,11 +649,8 @@ impl HarnessAdapter for ClaudeCodeAdapter {
                     cache_write_tokens,
                     reasoning_tokens: usage["output_tokens_details"]["thinking_tokens"].as_i64(),
                     total_tokens,
-                    // A result's usage covers only the turn that produced it.
                     usage_cumulative: false,
                     model_usage: v["modelUsage"].as_object().map(|m| {
-                        // serde_json's map is sorted by key already; the
-                        // explicit sort keeps that from being an accident.
                         let mut rows: Vec<(String, i64)> = m
                             .iter()
                             .map(|(k, u)| (k.clone(), u["outputTokens"].as_i64().unwrap_or(0)))
@@ -739,7 +659,6 @@ impl HarnessAdapter for ClaudeCodeAdapter {
                         rows
                     }),
                     subagents_spawned: v["subagent_stats"]["spawned"].as_i64(),
-                    // `quota` stays false: the Claude Code parser never sets it.
                     ..Default::default()
                 })
             }
@@ -752,7 +671,6 @@ impl HarnessAdapter for ClaudeCodeAdapter {
         }
     }
 
-    /// brief §4: a worker run's commands come through `thoth hook`.
     fn hooks_through_inbox(&self) -> bool {
         true
     }
@@ -767,8 +685,6 @@ mod tests {
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/stream-sample.jsonl"
     ));
-    /// Constructed from docs/phase0/03-process-and-worktree.md:105-119, NOT from a
-    /// real sample: the Phase 0 probes never triggered a real 429.
     const SYNTHETIC: &str = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/stream-synthetic.jsonl"
@@ -804,7 +720,6 @@ mod tests {
         }
     }
 
-    // DT-1 u1: every token kind of a result line.
     #[test]
     fn a_result_line_carries_every_token_kind_and_a_total_without_double_counting() {
         let r = result_of(lines(SAMPLE)[3]);
@@ -825,7 +740,6 @@ mod tests {
         assert_eq!(r.total_tokens, Some(12));
         assert!(!r.usage_cumulative);
 
-        // no usage at all: no total either
         let r = result_of(r#"{"type":"result","subtype":"success","is_error":false,"result":"x"}"#);
         assert_eq!(r.input_tokens, None);
         assert_eq!(r.total_tokens, None);
@@ -849,7 +763,6 @@ mod tests {
                 assert_eq!(session_id.as_deref(), Some("00000000-0000-4000-8000-000000000101"));
                 assert_eq!(model.as_deref(), Some("claude-haiku-4-5-20251001"));
                 assert!(cwd.unwrap().ends_with("ws"));
-                // AGY-1: only agy reports a tool list
                 assert_eq!(tools, None);
             }
             other => panic!("expected Init, got {other:?}"),
@@ -868,8 +781,6 @@ mod tests {
         }
     }
 
-    /// S3-12 AC1: the real sample's `unifiedWindows` holds exactly two
-    /// windows, and both come through with their own reset times.
     #[test]
     fn rate_limit_event_yields_every_unified_window() {
         match adapter().parse_stream_line(lines(SAMPLE)[1]) {
@@ -886,9 +797,6 @@ mod tests {
         }
     }
 
-    /// S3-12 AC1's rules: a key's name is kept as is (not limited to
-    /// five_hour and seven_day), a key without `utilization` is skipped, a
-    /// missing `resetsAt` is None, and no `unifiedWindows` means no windows.
     #[test]
     fn unified_windows_keep_any_name_skip_a_key_without_utilization_and_may_be_empty() {
         let line = r#"{"type":"rate_limit_event","rate_limit_info":{"rateLimitType":"seven_day_opus","resetsAt":5,"unifiedWindows":{"seven_day_opus":{"utilization":0.5,"resetsAt":5},"no_util":{"resetsAt":6},"no_reset":{"utilization":0.25}}}}"#;
@@ -971,7 +879,6 @@ mod tests {
             StreamEvent::Other { kind } => assert_eq!(kind, "system/thinking_tokens"),
             other => panic!("expected Other, got {other:?}"),
         }
-        // "half a line {" is 13 bytes; `raw_len` is `line.len()`, i.e. bytes
         match a.parse_stream_line("half a line {") {
             StreamEvent::Unparsable { raw_len } => assert_eq!(raw_len, 13),
             other => panic!("expected Unparsable, got {other:?}"),
@@ -1049,7 +956,6 @@ mod tests {
         assert_eq!(plan.args[1], "--resume");
         assert_eq!(plan.args[2], "11111111-2222-3333-4444-555555555555");
         assert!(!plan.args.contains(&"--session-id".to_string()));
-        // a resumed worker is locked to the same tools as a fresh one
         let at = plan.args.iter().position(|a| a == "--tools").unwrap();
         assert_eq!(plan.args[at + 1], "Bash");
         assert!(plan.args.contains(&"--strict-mcp-config".to_string()));
@@ -1135,9 +1041,6 @@ mod tests {
 
     #[test]
     fn build_command_omits_the_allowed_tools_flag_when_empty() {
-        // #25 (final review): an empty allowed_tools must not send
-        // `--allowedTools ""` - the real harness's behaviour there is
-        // unverified, so the flag is skipped entirely.
         let req = LaunchRequest {
             prompt: "PROMPT-BODY".to_string(),
             model: "sonnet",
@@ -1156,7 +1059,6 @@ mod tests {
         };
         let plan = adapter().build_command(&req);
         assert!(!plan.args.contains(&"--allowedTools".to_string()));
-        // `--tools` is skipped exactly like `--allowedTools`; the MCP lock is not
         assert!(!plan.args.contains(&"--tools".to_string()));
         assert!(plan.args.contains(&"--strict-mcp-config".to_string()));
         assert_eq!(plan.stdin.as_deref(), Some("PROMPT-BODY"));
@@ -1169,7 +1071,7 @@ mod tests {
             model: "sonnet",
             session_id: "11111111-2222-3333-4444-555555555555",
             resume_session_id: None,
-            allowed_tools: r#"Read,Glob,Grep,Bash("C:\tools (x86)\thoth.exe" evidence show *),Write(./.agent/**),Edit(./.agent/**)"#,
+            allowed_tools: r#"Read,Glob,Grep,Bash("C:\tools (x86)\thoth.exe" evidence show *),Write(//c/wt/a1/.agent/**),Edit(//c/wt/a1/.agent/**)"#,
             config_dir: "C:/cfg/claude-b",
             cwd: std::path::PathBuf::from("C:/wt/a1"),
             settings_path: None,
@@ -1191,6 +1093,23 @@ mod tests {
         assert_eq!(plan.args.iter().filter(|a| *a == "--setting-sources=").count(), 1);
         assert!(!plan.args.contains(&"--settings".to_string()));
         assert_eq!(plan.stdin.as_deref(), Some("P"));
+    }
+
+    #[test]
+    fn reviewer_write_rules_name_the_worktree_as_an_absolute_posix_path() {
+        for (worktree, root) in [
+            (r"C:\Users\me\wt", "//c/Users/me/wt"),
+            (r"\\?\C:\Users\me\wt", "//c/Users/me/wt"),
+            (r"\\server\share\wt", "//server/share/wt"),
+            (r"\\?\UNC\server\share\wt", "//server/share/wt"),
+            ("/home/me/wt", "//home/me/wt"),
+        ] {
+            assert_eq!(
+                reviewer_rules("thoth", false, Path::new(worktree)),
+                format!(r#"Read,Glob,Grep,Bash("thoth" evidence show *),Write({root}/.agent/**),Edit({root}/.agent/**)"#),
+                "{worktree}"
+            );
+        }
     }
 
     #[test]
@@ -1287,8 +1206,6 @@ mod tests {
                 "the hook command must be an absolute, quoted path so it never depends on PATH"
             );
         }
-        // nothing else is configured: this file must not carry permissions,
-        // models or anything else that would change how the worker behaves
         assert_eq!(v.as_object().unwrap().len(), 1);
         assert_eq!(v["hooks"].as_object().unwrap().len(), 3);
     }
@@ -1319,7 +1236,6 @@ mod tests {
 
     #[test]
     fn auth_status_parses_the_real_eight_field_shape() {
-        // 01-claude-cli-identity.md:28-40
         let real = r#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty",
             "email":"u***@example.com","orgName":"u***@example.com's Organization",
             "subscriptionType":"max","configDirectory":"C:\\Users\\user\\.claude"}"#;
@@ -1340,11 +1256,6 @@ mod tests {
         assert!(adapter().parse_auth_status("not json").is_err());
     }
 
-    /// FC-1: tests/fixtures/stream-oauth-refresh-failed.jsonl is the real
-    /// `result` line of a Claude Code 2.1.283 run on the Linux machine (taken
-    /// from that run's stream.jsonl in the thoth state directory, unchanged).
-    /// claude exited 1. The runner classifies it as transient
-    /// (`runner::tests::the_recorded_claude_oauth_refresh_failure_is_transient`).
     #[test]
     fn the_recorded_oauth_refresh_failure_parses_as_an_error_result() {
         let line = include_str!(concat!(
@@ -1433,7 +1344,6 @@ mod tests {
             &index,
             &[],
         );
-        // P7-2: with nothing protected changed, the prompt has no such list
         assert!(!p.contains("Protected files this candidate changed"));
 
         let listed = build_review_prompt(
@@ -1453,7 +1363,6 @@ mod tests {
         assert!(listed.contains("   - cargo.bat (added, check_word) [E002]\n"));
         assert!(listed.contains("decide whether the change weakened a check"));
         assert!(listed.contains("file by file, in your findings"));
-        // after rule 1, before rule 2
         assert!(list_at > listed.find("1. Read the candidate diff").unwrap());
         assert!(list_at < listed.find("2. Judge every acceptance criterion").unwrap());
 
@@ -1470,18 +1379,15 @@ mod tests {
         assert!(p.contains("## Non-goals\n- rewriting the transport"));
         assert!(p.contains("## Excluded alternatives\n- backoff crate - too heavy"));
 
-        // the whole index, with exit codes
         assert!(p.contains("E001"));
         assert!(p.contains("cargo test"));
         assert!(p.contains("E002"));
         assert!(p.contains("git diff aaaaaaaa..bbbbbbbb"));
 
-        // v6 §4's must-read list, naming the diff code explicitly
         assert!(p.contains(r#""C:\tools\thoth.exe" evidence show E002"#));
         assert!(p.contains("It includes the test files"));
         assert!(p.contains("A claim is not evidence."));
 
-        // the output contract
         assert!(p.contains(".agent/review.json"));
         assert!(p.contains("\"verdict\":\"PASS\""));
         assert!(p.contains("\"extra_findings\""));
@@ -1498,21 +1404,16 @@ mod tests {
         let rule = p.find(crate::review_json::INTERFACE_TEST_RULE).expect("the interface rule");
         assert!(rules < rule && rule < output, "{p}");
         assert!(p.contains("\n6. New or changed tests must check behaviour through the interface"), "{p}");
-        // TESTS-1 (AC6): the suite-evidence rule is rule 7, right after the
-        // interface rule, once, and the last rule before ## Output
         const SUITE_RULE: &str = "The implementer is told to run only the tests the spec names; the whole suite is run by the control plane's verify, which appears in the evidence index as rows labelled verify: with collected_by control_plane. Do not judge a criterion unmet or UNVERIFIED because the implementer did not run the whole suite itself, and do not count an implementer's cut-off or empty whole-suite output as missing evidence when a verify row covers the same check. Use only a candidate verify row for the same run and check, with successful completion and usable output; a verify@base: row, a failed, refused, timed-out or incomplete verify does not prove that check passed. When no usable verify row exists for a check, report what is missing in an extra finding with category evidence; do not treat an existing row as success or waive an explicit evidence requirement.";
         let suite = p.find(SUITE_RULE).expect("the suite rule");
         assert!(rule < suite && suite < output, "{p}");
         assert_eq!(p.matches(SUITE_RULE).count(), 1, "{p}");
-        // REV-3 (AC2): the required-checks rule follows it as rule 8, the
-        // last rule before ## Output.
         assert!(p.contains(&format!(
             "\n6. {}\n7. {SUITE_RULE}\n8. {}\n\n## Output\n",
             crate::review_json::INTERFACE_TEST_RULE,
             crate::review_json::REQUIRED_CHECKS_RULE
         )), "{p}");
         assert!(!p.contains("\n9. "), "{p}");
-        // the id line is untouched; the label lines follow it
         assert!(p.contains("Every id in \"criteria\" must be one of: AC1, AC2. Judge each exactly once."));
         assert!(p.contains("\"severity\":\"minor\",\"note\":\"...\",\"evidence\":[\"E001\"],\"fix_size\":\"S\",\"category\":\"docs\"}"), "{p}");
         let after = &p[output..];
@@ -1526,9 +1427,6 @@ mod tests {
         ] {
             assert!(after.contains(line), "missing {line:?} in:\n{after}");
         }
-        // REV-1 (AC2): the shared verdict rule replaces "PASS only if every
-        // criterion is met", and every category line names its class, both
-        // taken from the public definitions in src/review_json.rs.
         assert!(p.contains(&format!("\n5. {}\n", crate::review_json::VERDICT_RULE)), "{p}");
         assert!(!p.contains("PASS only if every criterion is met"), "{p}");
         for c in crate::review_json::CATEGORIES {
@@ -1571,8 +1469,6 @@ mod tests {
         assert!(p.contains(".agent/evidence-index.json"));
         assert!(p.contains("MUST cite at least one code from that file"));
         assert!(p.contains("Do not invent codes."));
-        // the Evidence section comes after the result.json contract, so the
-        // last thing the worker reads before writing the file is how to cite
         let evidence_at = p.find("## Evidence").unwrap();
         let result_at = p.find(".agent/result.json").unwrap();
         assert!(result_at < evidence_at, "the result contract comes first");
@@ -1586,7 +1482,6 @@ mod tests {
         assert!(p.contains("| tail or | head"));
         assert!(p.contains("with ; or &&"));
         assert!(p.contains("the captured exit code is the last command's"));
-        // the instruction sits inside the Evidence section
         assert!(p.find("as its own shell command").unwrap() > p.find("## Evidence").unwrap());
     }
 
@@ -1607,9 +1502,6 @@ mod tests {
         }
     }
 
-    /// P7-1b / AC7: the approved checks are listed, one `id: cmd (shell)` line
-    /// each, in a section that sits before the result.json contract, in both
-    /// the Claude and the codex prompt.
     #[test]
     fn the_worker_prompt_lists_the_approved_checks_before_the_result_contract() {
         let checks = [
@@ -1627,31 +1519,26 @@ mod tests {
                  lint: if (Test-Path x) {{ exit 0 }} (powershell)\n\
                  Run the tests the spec names before you finish. Your verification_requests are kept for \
                  reference only; the control plane runs the checks above.\n\
-                 Evidence for the whole test suite comes from the control plane's verify of the \
-                 checks above, not from you. Run the tests the spec names, each as its own \
-                 foreground command, and do not start a whole-suite run that cannot finish within \
-                 one command's time limit; when the spec asks for the whole suite, run it in parts \
-                 that each finish, and keep each part's output.\n{}{}\n\nWhen done, ",
+                 The whole test suite is not yours to run: the control plane's verify of the \
+                 checks above runs it, and its rows are the evidence for it. Run only the tests \
+                 the spec names, each as its own foreground command, and do not run the whole \
+                 test suite unless the spec asks for the whole suite in so many words; when it \
+                 does ask, run it in parts that each finish, and keep each part's output.\n{}{}\n\n{}When done, ",
                 INTERFACE_TEST_LEAD_IN,
-                crate::review_json::INTERFACE_TEST_RULE
+                crate::review_json::INTERFACE_TEST_RULE,
+                CRITERIA_CHECK_NOTE
             );
             assert!(section.starts_with(&expected), "{section}");
             assert!(!p.contains("(none approved yet)"));
-            // before the result.json contract, after the spec sections
             assert!(at < p.find("write the file `.agent/result.json`").unwrap());
             assert!(at > p.find("## Excluded alternatives").unwrap());
         }
     }
 
-    /// TESTS-1 (AC5): the checks note's first sentence and the suite note,
-    /// as English, once each, in this order: checks note, suite note, the
-    /// result.json contract, `## Protected files`; a research prompt puts the
-    /// suite note before `## Research claims`. Claude and agy (`build_prompt`)
-    /// and codex (`build_codex_prompt`), with and without approved checks.
     #[test]
     fn the_suite_note_follows_the_checks_note_in_every_worker_prompt() {
         const CHECKS: &str = "Run the tests the spec names before you finish. Your verification_requests are kept for reference only; the control plane runs the checks above.\n";
-        const SUITE: &str = "Evidence for the whole test suite comes from the control plane's verify of the checks above, not from you. Run the tests the spec names, each as its own foreground command, and do not start a whole-suite run that cannot finish within one command's time limit; when the spec asks for the whole suite, run it in parts that each finish, and keep each part's output.\n";
+        const SUITE: &str = "The whole test suite is not yours to run: the control plane's verify of the checks above runs it, and its rows are the evidence for it. Run only the tests the spec names, each as its own foreground command, and do not run the whole test suite unless the spec asks for the whole suite in so many words; when it does ask, run it in parts that each finish, and keep each part's output.\n";
         assert_eq!(CHECKS_NOTE, CHECKS);
         assert_eq!(SUITE_NOTE, SUITE);
         let approved_checks = [approved("test", "cargo test", "argv")];
@@ -1672,7 +1559,6 @@ mod tests {
                     assert!(checks_at < suite_at, "{label}");
                     assert!(suite_at < result_at, "{label}");
                     assert!(result_at < protected_at, "{label}");
-                    // the suite note is the very next line after the checks note
                     assert_eq!(checks_at + CHECKS.len(), suite_at, "{label}: {p}");
                     let line_before = if checks.is_empty() {
                         "(none approved yet)\n"
@@ -1692,8 +1578,6 @@ mod tests {
         }
     }
 
-    /// The implementer prompt carries the reviewers' interface test rule once,
-    /// after the suite note and before the result.json instruction.
     #[test]
     fn every_implementer_prompt_carries_the_interface_test_rule_once() {
         let line = format!(
@@ -1718,10 +1602,6 @@ mod tests {
         }
     }
 
-    /// RES-1a AC5: a research task's prompt (Claude and agy, and codex) has
-    /// the `## Research claims` section right before the result.json shape,
-    /// and is otherwise the non-research prompt byte for byte, less the
-    /// non-research prompt's `CLAIM_KINDS_NOTE` (CLAIMKIND-1).
     #[test]
     fn a_research_prompt_adds_the_research_claims_section_before_the_shape() {
         let pairs = [
@@ -1751,9 +1631,6 @@ mod tests {
         }
     }
 
-    /// Every worker prompt (Claude and agy share `build_prompt`; codex has its
-    /// own entry point) forbids background commands; the reviewer's does not,
-    /// and the note is not the prompt's last section.
     #[test]
     fn worker_prompts_forbid_background_commands_and_reviewer_prompt_does_not() {
         for p in [
@@ -1768,10 +1645,6 @@ mod tests {
         assert!(!r.contains("Do not start background commands"), "{r}");
     }
 
-    /// P7-2 / AC5, AC9: the `## Protected files` section comes after
-    /// `## Evidence`, lists the inputs of the checks that apply to the task
-    /// and every check word, and says an added or modified file named like a
-    /// check word must be declared too. Same in the Claude and codex prompts.
     #[test]
     fn the_worker_prompt_ends_with_the_protected_files_section() {
         let mut test = approved("test", "cargo test", "argv");
@@ -1795,7 +1668,6 @@ mod tests {
             assert!(section.contains("Also treated as test files in this repo: *.snap\n"));
         }
 
-        // with no checks at all the section is still there, and says so
         let bare = build_prompt("01T", &demo_spec(), None, None, None, &[], &Default::default(), false);
         let section = &bare[bare.find("\n## Protected files\n").expect("section")..];
         assert!(section.contains("Check input files: (none)\n"));
@@ -1803,7 +1675,6 @@ mod tests {
         assert!(!section.contains("Also treated as test files"));
     }
 
-    /// P7-2 / AC5: a reroute quotes the refused delivery's reason, so the next worker is told why; the sample reason is one rule 6 gave before LEAN-1 retired it.
     #[test]
     fn a_reroute_after_rule_6_quotes_the_missing_claim_reason() {
         const REASON: &str = "claim missing for protected file tests/x.rs (modified): add a claim \
@@ -1842,6 +1713,7 @@ mod tests {
             unmet: vec!["AC1: the retry never fires (evidence E002)".to_string()],
             extra_findings: vec!["major: the test asserts a constant".to_string()],
             advisory: vec![],
+            spec_rewrite: false,
         };
         let p = build_prompt("01T", &demo_spec(), Some(&addendum), None, None, &[], &Default::default(), false);
         assert!(p.contains("## Previous attempt was rejected"));
@@ -1850,13 +1722,10 @@ mod tests {
         assert!(p.contains("- AC1: the retry never fires (evidence E002)"));
         assert!(p.contains("- major: the test asserts a constant"));
         assert!(p.contains("build on them rather than starting over"));
-        // the rework section comes before the result.json contract, so the
-        // instructions the worker reads last are still about reporting
         assert!(
             p.find("## Previous attempt was rejected").unwrap()
                 < p.find(".agent/result.json").unwrap()
         );
-        // and the Evidence section is still last
         assert!(p.contains("## Evidence"));
     }
 
@@ -1874,21 +1743,18 @@ mod tests {
             unmet: vec!["AC1: the retry never fires".to_string()],
             extra_findings: vec!["major: the test asserts a constant".to_string()],
             advisory: vec![],
+            spec_rewrite: false,
         };
         let p = build_prompt("01T", &demo_spec(), Some(&addendum), None, None, &[], &Default::default(), false);
         assert!(p.contains(ASK));
         assert!(p.contains("run that test on its own"));
         assert!(p.contains("then fix the code and run the test again"));
         assert!(p.contains("change no behaviour"));
-        // after the findings lists, before the result.json contract
         let ask_at = p.find(ASK).unwrap();
         assert!(ask_at > p.find("- major: the test asserts a constant").unwrap());
         assert!(ask_at < p.find(".agent/result.json").unwrap());
     }
 
-    /// REV-2 (AC1): advisory findings get their own subsection after the
-    /// required lists and after "Fix exactly these", in both the Claude and
-    /// the codex prompt; with no advisory findings there is no subsection.
     #[test]
     fn the_rework_section_lists_advisory_findings_after_the_required_ones() {
         let addendum = crate::spec::ReworkAddendum {
@@ -1902,6 +1768,7 @@ mod tests {
                 "AC2: help text is stale (evidence E003)".to_string(),
                 "minor: typo in usage".to_string(),
             ],
+            spec_rewrite: false,
         };
         for p in [
             build_prompt("01T", &demo_spec(), Some(&addendum), None, None, &[], &Default::default(), false),
@@ -1910,8 +1777,6 @@ mod tests {
             let head = p.find("### Advisory findings (not required)\n").expect("advisory subsection");
             let fix = p.find("Fix exactly these.").unwrap();
             let (required, rest) = p.split_at(head);
-            // the required lists come before "Fix exactly these", the
-            // advisory ones only after it
             assert!(required.contains("- AC1: the error is swallowed (evidence E002)"));
             assert!(required.contains("- major: race on rename"));
             assert!(!required.contains("help text is stale"));
@@ -1955,18 +1820,12 @@ mod tests {
         assert!(p.contains("check and fix rather than start over"));
         assert!(p.contains("every test_result and doc_reference claim"));
         assert!(p.contains(".agent/evidence-index.json"));
-        // before the result.json contract, and it is not a rework
         assert!(p.find(HEAD).unwrap() < p.find("When done, commit").unwrap());
         assert!(!p.contains("## Previous attempt was rejected"));
     }
 
-    /// R2 (fix round 1): the prompt must not tell the worker that attempt
-    /// `N-1` was reviewed when the findings are older than that, nor that
-    /// commits are in the worktree when none are.
     #[test]
     fn the_rework_section_names_the_attempt_the_findings_really_came_from() {
-        // attempt 3, but attempt 2 crashed, so the candidate and the findings
-        // are attempt 1's
         let after_a_crash = crate::spec::ReworkAddendum {
             attempt: 3,
             previous_run: "01RUNA1".to_string(),
@@ -1975,6 +1834,7 @@ mod tests {
             unmet: vec!["AC1: not met".to_string()],
             extra_findings: vec![],
             advisory: vec![],
+            spec_rewrite: false,
         };
         let p = build_prompt("01T", &demo_spec(), Some(&after_a_crash), None, None, &[], &Default::default(), false);
         assert!(p.contains("This is attempt 3"));
@@ -1985,7 +1845,6 @@ mod tests {
         assert!(!p.contains("Attempt 2 was reviewed"));
         assert!(p.contains("build on them rather than starting over"));
 
-        // nothing completed before: no attempt to name and no commits to build on
         let nothing_before = crate::spec::ReworkAddendum {
             attempt: 2,
             previous_run: String::new(),
@@ -1994,6 +1853,7 @@ mod tests {
             unmet: vec!["AC1: not met".to_string()],
             extra_findings: vec![],
             advisory: vec![],
+            spec_rewrite: false,
         };
         let p = build_prompt("01T", &demo_spec(), Some(&nothing_before), None, None, &[], &Default::default(), false);
         assert!(p.contains("A previous attempt was reviewed and rejected"));
@@ -2001,9 +1861,6 @@ mod tests {
         assert!(!p.contains("build on them rather than starting over"));
         assert!(p.contains("Its commits are not in this worktree"));
     }
-
-    // AC1 (scope §2.6): the codex prompt tells the worker not to commit, and
-    // is otherwise byte-for-byte the Claude prompt.
 
     #[test]
     fn the_claude_prompt_still_tells_the_worker_to_commit_its_work() {
@@ -2039,6 +1896,7 @@ mod tests {
             unmet: vec!["AC1: not met".to_string()],
             extra_findings: vec!["found a leak".to_string()],
             advisory: vec![],
+            spec_rewrite: false,
         };
         let reroute = crate::spec::RerouteAddendum {
             previous_run: "01RUNB1".to_string(),
@@ -2052,10 +1910,7 @@ mod tests {
         ] {
             let claude = build_prompt("01T", &demo_spec(), rework, reroute, None, &[], &Default::default(), false);
             let codex = build_codex_prompt("01T", &demo_spec(), rework, reroute, None, &[], &Default::default(), false);
-            // SMALL-16: on Linux the codex prompt also carries the sandbox note
-            // (a test of its own, tests/codex.rs, pins where); everything else
-            // is still the commit instruction only.
-            let codex = codex.replacen(CODEX_LINUX_SANDBOX_NOTE, "", 1);
+            let codex = codex.replacen(CODEX_LINUX_SANDBOX_NOTE, "", 1).replacen(CODEX_WINDOWS_SHELL_NOTE, "", 1);
             let claude_no_commit = claude.replacen(
                 "When done, commit your work on the current branch, then write the file \
                  `.agent/result.json`",
@@ -2084,9 +1939,6 @@ mod tests {
         }
     }
 
-    /// S3-9 AC4: the handoff section sits after the excluded alternatives and
-    /// before the checks, names the file and the reason, and carries none of
-    /// the file's content - in the Claude and the codex prompt alike.
     #[test]
     fn a_handoff_adds_the_continuing_section_before_the_checks_in_both_prompts() {
         let h = demo_handoff();
@@ -2104,7 +1956,6 @@ mod tests {
         }
     }
 
-    /// S3-9 AC4: without a handoff the prompt has no such section.
     #[test]
     fn no_handoff_means_no_continuing_section() {
         let p = build_prompt("01T", &demo_spec(), None, None, None, &[], &Default::default(), false);
@@ -2112,5 +1963,53 @@ mod tests {
         let with = build_prompt("01T", &demo_spec(), None, None, Some(&demo_handoff()), &[], &Default::default(), false);
         let (head, _) = with.split_once("\n## Continuing an interrupted run\n").unwrap();
         assert!(p.starts_with(head), "only the new section is added");
+    }
+
+    #[test]
+    fn first_turn_usage_comes_from_the_main_thread_assistant_lines_of_the_real_recordings() {
+        let sample = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/stream-sample.jsonl"));
+        let first = sample
+            .lines()
+            .map(|l| adapter().parse_stream_line(l))
+            .find(|e| matches!(e, StreamEvent::Assistant { .. }))
+            .unwrap();
+        assert!(matches!(first, StreamEvent::Assistant {
+            main_model_call: true,
+            input_tokens: Some(10),
+            cache_creation_input_tokens: Some(0),
+            cache_read_input_tokens: Some(50_472),
+            ..
+        }), "{first:?}");
+
+        let usage = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/claude-usage-stream.jsonl"));
+        let synthetic: Vec<_> = usage
+            .lines()
+            .map(|l| adapter().parse_stream_line(l))
+            .filter(|e| matches!(e, StreamEvent::Assistant { .. }))
+            .collect();
+        assert_eq!(synthetic.len(), 1);
+        assert!(matches!(synthetic[0], StreamEvent::Assistant { main_model_call: false, .. }));
+    }
+
+    #[test]
+    fn first_turn_counters_are_none_when_absent_or_not_numbers() {
+        let e = adapter().parse_stream_line(
+            r#"{"type":"assistant","parent_tool_use_id":"toolu_1","message":{"model":"m","usage":{"input_tokens":"x"}}}"#,
+        );
+        assert_eq!(e, StreamEvent::Assistant {
+            session_id: None,
+            main_model_call: false,
+            input_tokens: None,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: None,
+        });
+        let e = adapter().parse_stream_line(r#"{"type":"assistant","parent_tool_use_id":null,"message":{"model":"m"}}"#);
+        assert!(matches!(e, StreamEvent::Assistant { main_model_call: true, input_tokens: None, .. }));
+        for line in [
+            r#"{"type":"assistant","parent_tool_use_id":null,"message":{"usage":{"input_tokens":10}}}"#,
+            r#"{"type":"assistant","message":{"model":"m","usage":{"input_tokens":10}}}"#,
+        ] {
+            assert!(matches!(adapter().parse_stream_line(line), StreamEvent::Assistant { main_model_call: false, .. }));
+        }
     }
 }

@@ -1,25 +1,4 @@
-//! `thoth verify <run>` — the control plane's re-run of the repo's approved
-//! checks (v6 §2.2 rule 4, brief §10; P7-1b).
-//!
-//! It runs only checks from the human-approved catalogue (`thoth checks`):
-//! the ids the task's own spec lists under `checks`, or every check in the
-//! catalogue when it lists none. Each runs with the shell it declares, in the
-//! run's own worktree, once its fingerprint, re-computed there, matches one of
-//! the check's approvals, or differs from one only in package information
-//! (`checks::match_approval`); anything else becomes a refused row. Each is recorded as
-//! `collected_by = control_plane` evidence. The `verification_requests` a
-//! worker declared in its `result.json` are listed as `worker_declared` for
-//! reference and never run - nothing a worker wrote, and nothing on the
-//! command line, is executed. It does not touch the task's status - a
-//! Supervisor reads the table and decides. `--dry-run` prints what would run
-//! without running it.
-//!
-//! Fix round 1 hardened three things a first pass got wrong, and they still
-//! hold: a `cwd` is checked before it is ever joined onto the worktree path
-//! (I1), a re-run has a deadline and a kill path (I2), and the run's own
-//! ingested record - not the mutable worktree file - is what the reference
-//! list is read from (I3).
-
+use crate::base_compare;
 use crate::checks::{self, cwd_escapes_the_worktree, Check};
 use crate::config::Paths;
 use crate::db::state::{self, NewEvent, Run};
@@ -36,24 +15,6 @@ use rusqlite::Connection;
 
 use std::path::{Path, PathBuf};
 
-/// The commands a run declared (P7-1b: listed for reference, never run), a
-/// human-readable note about where they were read from, and - when both
-/// sources exist and disagree, or neither exists - a warning.
-///
-/// Fix round 1 / I3 (reverses Open question 15's file-first choice): the run's
-/// own `result_ingested` event wins whenever one holds a readable
-/// `result_json`. `dispatch` reuses one worktree across every attempt of a
-/// task, so the worktree's
-/// `.agent/result.json` is mutable and can be silently overwritten by a later
-/// run sharing that attempt; `parse_result` only validates the task id, which
-/// every run of the task shares, so a stale/foreign file would otherwise pass
-/// unnoticed. `verify` exists so the control plane can check a worker's
-/// submission independently, and its instructions must come from the record
-/// that worker cannot rewrite after ingest. The file is read only as a
-/// fallback, for a run with no such event - or, per Minor 6, one whose event
-/// carries no readable `result_json` (every run a Phase 1 build ingested).
-/// That second case warns, because falling back there is a degradation, not
-/// the normal absence of a record.
 pub fn requests_for_run(
     conn: &Connection,
     run: &Run,
@@ -68,20 +29,10 @@ pub fn requests_for_run(
             serde_json::from_value(v["result_json"].clone()).ok()?;
         Some(doc.verification_requests)
     });
-    // Whole-branch review Minor 6: `from_event` is `None` for two different
-    // reasons, and only one of them is "this run has no `result_ingested`
-    // event". The other is "the event exists but its `result_json` is absent
-    // or unreadable" - which is every run ingested by a Phase 1 build, whose
-    // event carried no `result_json` at all - and that case fell through to
-    // the mutable worktree file silently, i.e. to exactly the source this
-    // function exists to distrust. It still falls through (there is nothing
-    // else to fall through to), but the operator is told.
     let event_unreadable = detail.is_some() && from_event.is_none();
 
     if let Some(requests) = from_event {
         let source = format!("the result_ingested event for run {}", run.run_id);
-        // Read the file purely to compare and warn - never to use its
-        // contents once an event exists.
         let warning = std::fs::read_to_string(&path)
             .ok()
             .and_then(|text| crate::result_json::parse_result(&text, &run.task_id).ok())
@@ -96,7 +47,6 @@ pub fn requests_for_run(
         return Ok((requests, source, warning));
     }
 
-    // No usable result_ingested event for this run: fall back to the file.
     if let Ok(text) = std::fs::read_to_string(&path) {
         if let Ok(doc) = crate::result_json::parse_result(&text, &run.task_id) {
             let warning = event_unreadable.then(|| {
@@ -117,8 +67,6 @@ pub fn requests_for_run(
             ));
         }
     }
-    // P7-1b: the list is reference only, so its absence is a warning, not a
-    // reason to refuse the approved checks.
     Ok((
         Vec::new(),
         "nowhere".to_string(),
@@ -131,14 +79,9 @@ pub fn requests_for_run(
     ))
 }
 
-/// The temporary checkout `--at-base` runs in. Dropping it removes the
-/// worktree, so a failed or timed-out request (or an early `?`) cannot leave
-/// one behind.
 pub(crate) struct BaseWorktree {
     pub(crate) root: PathBuf,
     pub(crate) path: PathBuf,
-    /// SWEEP-1: the checkout's owner record, let go of after the checkout is
-    /// removed (`None` when it could not be made).
     pub(crate) hold: Option<crate::baseline_hold::Hold>,
 }
 
@@ -158,10 +101,6 @@ impl Drop for BaseWorktree {
     }
 }
 
-/// SWEEP-1: the sweep of leftover baseline checkouts, the owner record, then
-/// the detached checkout of `commit` at `baseline-worktrees/NAME`, guarded.
-/// `what` names the checkout in the refusal to reuse one. Shared by `verify
-/// --at-base` and `suite run`; the sweep's stderr lines are printed here.
 pub(crate) fn make_baseline_checkout(
     paths: &Paths,
     repo_id: &str,
@@ -174,8 +113,19 @@ pub(crate) fn make_baseline_checkout(
     crate::baseline_hold::warn(&swept);
     let path = crate::baseline_hold::checkouts_dir(paths, repo_id).join(name);
     let hold = crate::baseline_hold::acquire(paths, repo_id, name);
-    // Forget registrations whose directory is already gone.
     worktree::prune_worktrees(root);
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        found => {
+            if let Some(h) = hold {
+                h.discard();
+            }
+            match found {
+                Err(e) => bail!("{what} {} cannot be looked at ({e}); refusing to use it", path.display()),
+                Ok(_) => bail!("{what} {} already exists; refusing to reuse it", path.display()),
+            }
+        }
+    }
     let ensured = match worktree::ensure_detached_worktree(root, &path, commit) {
         Ok(e) => e,
         Err(e) => {
@@ -194,14 +144,9 @@ pub(crate) fn make_baseline_checkout(
     Ok((BaseWorktree { root: root.to_path_buf(), path, hold }, swept))
 }
 
-/// The message when there is nothing approved to run (`--json`:
-/// `reason: "no_approved_checks"`).
 pub const NO_APPROVED_CHECKS: &str = "no approved checks for this repository; add them with \
      thoth checks add ... then approve them with: thoth checks approve --reason \"WHY\"";
 
-/// The ids a task's own spec (`tasks.spec`, not the run's copy) lists under
-/// `checks`, in spec order. Read leniently: a spec that predates the key, or
-/// one that does not parse, lists none.
 fn spec_check_ids(task_spec: &str) -> Vec<String> {
     serde_json::from_str::<serde_json::Value>(task_spec)
         .ok()
@@ -215,26 +160,16 @@ fn spec_check_ids(task_spec: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// What `refusal_for` found out besides the refusal itself.
 #[derive(Default)]
 pub(crate) struct Compared {
-    /// AC10 (1): `false` unless the fingerprint was compared and matched -
-    /// never null, including for a check refused before any comparison.
     pub(crate) fingerprint_ok: bool,
-    /// Whether the `input=` lines took part in a comparison that happened.
     inputs_checked: bool,
-    /// AC10 (2), AC14 (b): the absolute path of the file the fingerprint
-    /// resolved - the one that is executed, whatever the shell.
     pub(crate) program: Option<PathBuf>,
-    /// The approval the fingerprint matched, and how (`exact` or
-    /// `package_info_only`).
     pub(crate) approval: Option<(checks::Approval, &'static str)>,
-    /// The lines package-info auto-accept let through.
     package_lines: Vec<checks::PackageLine>,
 }
 
 impl Compared {
-    /// `results[].approval` and the evidence detail's `approval`.
     pub(crate) fn approval_json(&self) -> serde_json::Value {
         match &self.approval {
             None => serde_json::Value::Null,
@@ -245,7 +180,6 @@ impl Compared {
         }
     }
 
-    /// `results[].package_info_lines` and the evidence detail's.
     pub(crate) fn package_lines_json(&self) -> serde_json::Value {
         self.package_lines
             .iter()
@@ -254,14 +188,11 @@ impl Compared {
     }
 }
 
-/// What `refusal_for` reads besides the check: the run's state.db, and the
-/// blob store that holds the approved copies of package files.
 pub(crate) struct Store<'a> {
     pub(crate) conn: &'a Connection,
     pub(crate) blobs_dir: &'a Path,
 }
 
-/// Why an existing, approved check must not run here, or `None`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn refusal_for(
     store: &Store<'_>,
@@ -271,7 +202,6 @@ pub(crate) fn refusal_for(
     dir: &Path,
     tree_exists: bool,
     at_base: bool,
-    // `None` for `suite run`, which has no run to approve from.
     run_id: Option<&str>,
     out: &mut Compared,
 ) -> Result<Option<String>> {
@@ -281,8 +211,6 @@ pub(crate) fn refusal_for(
             "check {id} is not approved; approve it with: thoth checks approve --reason \"WHY\""
         )));
     }
-    // Fix round 1 / I1 (kept): the cwd is checked before it is ever joined
-    // onto a path that is used.
     if cwd_escapes_the_worktree(&c.cwd) {
         return Ok(Some(format!(
             "cwd '{}' is not allowed: it must stay inside the run's worktree (no absolute path, \
@@ -297,15 +225,10 @@ pub(crate) fn refusal_for(
             std::env::consts::OS
         )));
     };
-    // AC12 (b): the fingerprint pins the first word as the program; a shell
-    // that reads quotes in it would run another file. AC14 (a): a shell check
-    // is one program and plain arguments, so the shell has nothing left to
-    // interpret.
     if let Some(reason) = checks::command_refusal(&c.shell, &c.cmd) {
         return Ok(Some(format!("check {id}: {reason}")));
     }
     let word = checks::program_word(&c.shell, &c.cmd);
-    // A baseline dry run has no checkout to fingerprint yet.
     let mut program: Option<PathBuf> = None;
     if tree_exists {
         if !dir.is_dir() {
@@ -316,20 +239,13 @@ pub(crate) fn refusal_for(
             )));
         }
         let now = checks::fingerprint(c, tree)?;
-        // AC14 (b): the file this resolution found is the file that runs;
-        // nothing below resolves the program again.
         let found = now.program.as_deref();
-        // AC14 (d), ahead of AC11: PowerShell hands a batch file to cmd.
-        // AC11 (b)(i), (c): an in-tree cmd/powershell program is named in
-        // full. AC14 (c), (d): a file the shell would not run as itself.
         if let Some(reason) = checks::powershell_batch_refusal(&c.shell, found)
             .or_else(|| checks::shell_program_refusal(&c.shell, &word, tree, &c.cwd))
             .or_else(|| checks::resolved_program_refusal(&c.shell, &word, found))
         {
             return Ok(Some(format!("check {id}: {reason}")));
         }
-        // Any approval of this check may match: exactly, or (with the input
-        // files read) differing only in package information.
         let approvals = checks::approvals(store.conn, id)?;
         let matched = checks::match_approval(c, &approvals, &now, tree, store.blobs_dir, !at_base);
         out.inputs_checked = !at_base;
@@ -359,11 +275,6 @@ pub(crate) fn refusal_for(
         {
             return Ok(Some(format!("check {id}: {reason}")));
         }
-        // AC10 (2): run exactly the file the fingerprint resolved. Handing
-        // the word itself to `Command::new` would, on Windows, resolve a
-        // relative path against thoth's own working directory instead. AC13:
-        // `program_word` is the first element of the same split the run uses,
-        // so a quoted path with a space is the program the fingerprint pinned.
         if tree_exists && program.is_none() {
             return Ok(Some(format!(
                 "check {id}: program '{word}' does not resolve to an executable file \
@@ -387,10 +298,6 @@ pub fn run(
 ) -> Result<i32> {
     let (repo_id, root, conn) = crate::commands::task::open_repo(paths, cwd)?;
     let run_id = ids::resolve_prefix(&state::list_run_ids(&conn)?, needle)?;
-    // SMALL-11 (5): while the checks run, the run's worktree is held against
-    // every sweep. A dry run and `--at-base` run nothing in it. REVFIX-3: the
-    // hold is taken under the worktree's lock; when it cannot be, nothing
-    // runs, nothing is recorded and no sweep follows.
     let hold = if dry_run || at_base {
         None
     } else {
@@ -398,8 +305,6 @@ pub fn run(
     };
     let result = run_held(paths, &repo_id, &root, &conn, &run_id, dry_run, timeout_secs, at_base, json);
     if let Some(hold) = hold {
-        // Whatever the result, and after the hold is let go: if the task is
-        // finished by now, its worktrees go, by the checks every sweep runs.
         drop(hold);
         if !crate::commands::worktrees::inside_a_run()
             && !crate::commands::worktrees::cwd_inside_worktrees(paths, &repo_id, cwd)
@@ -410,10 +315,6 @@ pub fn run(
     result
 }
 
-/// REVFIX-3: the hold on the run's worktree (`None` when it is not there, or
-/// when the run is unknown: `run_held` then refuses as before), or the
-/// refusal when the worktree's lock is kept by a sweep removing it, or the
-/// lock or the hold cannot be made.
 fn hold_run_worktree(
     paths: &Paths,
     repo_id: &str,
@@ -439,15 +340,16 @@ fn hold_run_worktree(
     }
 }
 
-/// The sweep a verify runs for its run's task once it holds nothing; never
-/// changes verify's output or exit code.
 fn sweep_task_after_verify(paths: &Paths, repo_id: &str, root: &Path, conn: &Connection, run_id: &str) {
     use crate::commands::worktrees::{sweep, Scope, SOURCE_VERIFY};
     let Ok(Some(run)) = state::get_run(conn, run_id) else {
         return;
     };
     if let Err(e) = sweep(paths, repo_id, root, conn, Scope::Task(&run.task_id), SOURCE_VERIFY) {
-        masked_eprintln!("thoth: warning: worktree cleanup failed: {e:#}");
+        match crate::commands::worktrees::skipped(&e) {
+            Some(cause) => masked_eprintln!("thoth: warning: worktree cleanup skipped: {cause}"),
+            None => masked_eprintln!("thoth: warning: worktree cleanup failed: {e:#}"),
+        }
     }
 }
 
@@ -468,14 +370,6 @@ fn run_held(
     let run = state::get_run(conn, &run_id)?
         .ok_or_else(|| anyhow::anyhow!("run {run_id} disappeared"))?;
 
-    // Fix round 1 / R3, reworked in fix round 2 / R4: a queued/running run's
-    // worktree may still be getting edited by the worker itself, and
-    // result.json/its ingest may be half-written. Nothing below is executed
-    // or recorded for such a run. Reuses `runner::is_run_status_terminal`
-    // (the same predicate the runner itself uses to decide whether a status
-    // means "nobody will touch this run again") instead of a second,
-    // independent `"queued" | "running"` match, so a future non-terminal
-    // status cannot silently bypass this guard by not being named here.
     if !crate::runner::is_run_status_terminal(&run.status) {
         bail!(
             "run {run_id} is still {}; verify only re-runs a run's own settled submission, not \
@@ -484,7 +378,6 @@ fn run_held(
         );
     }
 
-    // P7-1b: what the worker declared is listed for reference and never run.
     let (declared, _declared_from, warning) = requests_for_run(conn, &run)?;
     let warnings: Vec<String> = warning.into_iter().collect();
     if !json {
@@ -514,17 +407,8 @@ fn run_held(
         .map(|id| checks::get_check(conn, id))
         .collect::<Result<_>>()?;
 
-    // The *task's* base_commit, not the run's: a rework run's own base_commit
-    // is the previous attempt's candidate, which is not a baseline.
     let at_commit: Option<String> = at_base.then(|| task.base_commit.clone());
-    let label_prefix = if at_base {
-        evidence::VERIFY_AT_BASE_LABEL_PREFIX
-    } else {
-        evidence::VERIFY_LABEL_PREFIX
-    };
 
-    // CK-1: the approved checks now, against those the previous verify (any
-    // task, any run) saw.
     let approved_checks: Vec<String> = checks::list_checks(conn)?
         .into_iter()
         .filter(|c| c.approved_at.is_some())
@@ -535,8 +419,6 @@ fn run_held(
         compare_with_previous(conn, &approved_checks, previous.as_ref())?;
     let previous_line = missing_line(&previous_verify, &missing_since_last_verify);
 
-    // An empty catalogue, or a spec none of whose ids is in it: nothing to
-    // run, and that is a failure, not a pass.
     if catalogue.iter().all(Option::is_none) {
         let mut doc = serde_json::json!({
             "ok": false, "run_id": run_id, "task_id": run.task_id, "source": source,
@@ -545,6 +427,7 @@ fn run_held(
             "approved_checks": approved_checks, "previous_verify": previous_verify,
             "missing_since_last_verify": missing_since_last_verify,
             "head_commit": null, "head_commit_after": null, "worktree_clean": null,
+            "base_comparison": null,
         });
         if let Some(c) = &at_commit {
             doc["at_commit"] = serde_json::json!(c);
@@ -552,35 +435,25 @@ fn run_held(
         let mut human = vec![NO_APPROVED_CHECKS.to_string()];
         human.extend(previous_line.clone());
         push_worker_declared(&mut human, &worker_declared);
+        let (headline, next) = verify_hints(conn, &run, &doc, dry_run, at_base)?;
+        crate::commands::hints::attach(&mut doc, &headline, next);
         output::emit(json, &doc, &human.join("\n"));
         return Ok(1);
     }
 
     let run_worktree = PathBuf::from(&run.worktree);
-    // A baseline run never touches the run's own worktree, so it does not need
-    // it to exist.
     if !at_base && !run_worktree.is_dir() {
         bail!(
             "the worktree for run {run_id} is gone ({}), so there is nowhere to re-run",
             run_worktree.display()
         );
     }
-    // Where the checks execute: the run's worktree, or a temporary detached
-    // checkout of base_commit under THOTH_HOME (removed by the guard on
-    // every exit path, including a `?`). A dry run only names the path.
     let mut _base_guard: Option<BaseWorktree> = None;
-    // SWEEP-1: what the sweep before this run's checkout did (`--json`:
-    // `baseline_sweep`); only once the checkout is being made.
     let mut baseline_sweep: Option<serde_json::Value> = None;
     let worktree = if at_base {
-        // A nonce keeps the path unique, so a checkout an interrupted run left
-        // behind can never be picked up as this run's baseline.
         let name = format!("{}-{}", run.run_id, ids::new_run_id());
         let path = crate::baseline_hold::checkouts_dir(paths, &repo_id).join(&name);
         if !dry_run {
-            // The guard's drop is skipped when the command is killed (SIGKILL,
-            // Ctrl-C, a reboot); the checkout's owner record then lets the
-            // next sweep (here, `suite run` or `worktrees prune`) remove it.
             let base = at_commit.as_deref().unwrap_or_default();
             let (guard, swept) =
                 make_baseline_checkout(paths, &repo_id, &root, &name, base, "baseline checkout")?;
@@ -592,23 +465,15 @@ fn run_held(
         run_worktree.clone()
     };
 
-    // VSCOPE-1: the test targets a scoped check runs, from the task's own
-    // spec and the diff from the task's base to the commit under
-    // verification - never from anything the worker wrote. Worked out only
-    // when a check to run has a scope.
+    let candidate_head = if run_worktree.is_dir() {
+        worktree::rev_parse_head(&run_worktree).ok()
+    } else {
+        run.candidate_commit.clone()
+    };
     let scope_plan: Option<ScopePlan> = catalogue.iter().flatten().any(|c| c.scope.is_some()).then(|| {
-        let candidate = if run_worktree.is_dir() {
-            worktree::rev_parse_head(&run_worktree).ok()
-        } else {
-            run.candidate_commit.clone()
-        };
-        scope_plan_for(&root, &task.spec, &task.base_commit, candidate.as_deref(), at_commit.as_deref())
+        scope_plan_for(&root, &task.spec, &task.base_commit, candidate_head.as_deref(), at_commit.as_deref())
     });
 
-    // RFIX-1: the commit the checks ran on, and whether they left it alone:
-    // HEAD before and after, and no project file changed (`.agent/` and
-    // `.agents/` are Thoth's; ignored files such as build output do not
-    // count, a generated file that is not ignored does). Nothing for a dry run.
     let tree_state = |dir: &Path| -> (Option<String>, bool) {
         let head = worktree::rev_parse_head(dir).ok();
         let clean = crate::review_fix_edits::project_changes(dir, false).map(|c| c.is_empty()).unwrap_or(false);
@@ -627,251 +492,30 @@ fn run_held(
         task_id: &run.task_id,
         run_id: &run.run_id,
     };
-    let timeout = std::time::Duration::from_secs(timeout_secs);
     let mut results: Vec<serde_json::Value> = Vec::new();
-    // Parallel to `results`: which rows were refused, for the human exit column.
     let mut refused: Vec<bool> = Vec::new();
     let mut failures = 0usize;
-    // A baseline dry run has not created its checkout, so there is nothing to
-    // look in (or fingerprint) yet.
     let tree_exists = !(dry_run && at_base);
     let blobs_dir = paths.blobs_dir(&repo_id);
     let store = Store { conn, blobs_dir: &blobs_dir };
+    let checker = Checker {
+        paths,
+        repo_id: &repo_id,
+        conn,
+        store: &store,
+        ctx: &ctx,
+        run_id: &run.run_id,
+        at_commit: at_commit.as_deref(),
+        timeout_secs,
+        dry_run,
+    };
     for (i, (id, row)) in check_ids.iter().zip(&catalogue).enumerate() {
-        let cmd = row.as_ref().map(|c| c.cmd.clone()).unwrap_or_default();
-        let check_cwd = row.as_ref().map(|c| c.cwd.clone()).unwrap_or_else(|| ".".into());
-        let shell_name = row.as_ref().map(|c| c.shell.clone());
-        let shell = shell_name.as_deref().and_then(process::Shell::parse);
-        let exe_pin = row.as_ref().map(|c| c.exe_pin.clone());
-        let dir = worktree.join(&check_cwd);
-        // VSCOPE-1: a scoped check's row carries its plan, and runs the
-        // approved command with the plan's arguments appended. The approval
-        // and the fingerprint only ever see the approved command.
-        let plan = row.as_ref().filter(|c| c.scope.is_some()).and(scope_plan.as_ref());
-        let scope_json: Option<serde_json::Value> = plan.map(ScopePlan::to_json);
-        let run_cmd = with_appended(&cmd, &plan.map(ScopePlan::appended_args).unwrap_or_default());
-
-        let mut compared = Compared::default();
-        let refusal: Option<String> = match row {
-            None => Some(format!("check {id} is not in this repository's check catalogue")),
-            Some(c) => refusal_for(
-                &store,
-                c,
-                shell,
-                &worktree,
-                &dir,
-                tree_exists,
-                at_base,
-                Some(&run.run_id),
-                &mut compared,
-            )?,
-        };
-        let approval = compared.approval_json();
-        let package_info_lines = compared.package_lines_json();
-        // A tree that matches an approval exactly holds the approved bytes:
-        // keep a copy of its package files for a later package-info match.
-        if !dry_run && !at_base && approval["match"] == "exact" {
-            if let Some(c) = row {
-                checks::store_package_copies(paths, &repo_id, c, &worktree);
-            }
-        }
-
-        if dry_run {
-            let mut r = serde_json::json!({
-                "index": i + 1, "check_id": id, "shell": shell_name, "cmd": cmd,
-                "cwd": dir.display().to_string(), "dry_run": true,
-                "would_refuse": refusal.is_some(), "fingerprint_ok": compared.fingerprint_ok,
-                "exe_pin": exe_pin, "approval": approval,
-                "package_info_lines": package_info_lines,
-            });
-            if let Some(reason) = &refusal {
-                r["reason"] = serde_json::json!(reason);
-            }
-            if let Some(scope) = &scope_json {
-                r["scope"] = scope.clone();
-            }
-            results.push(r);
-            refused.push(refusal.is_some());
-            continue;
-        }
-
-        let mut extra = serde_json::Map::new();
-        extra.insert("check_id".into(), serde_json::json!(id));
-        extra.insert("shell".into(), serde_json::json!(shell_name));
-        // The matched approval's hash and time; without a match, the newest
-        // approval's (the `checks` row holds a copy of it).
-        let (fingerprint, approved_at) = match &compared.approval {
-            Some((a, _)) => (Some(a.fingerprint.clone()), Some(a.approved_at.clone())),
-            None => (
-                row.as_ref().and_then(|c| c.approved_fingerprint.clone()),
-                row.as_ref().and_then(|c| c.approved_at.clone()),
-            ),
-        };
-        extra.insert("fingerprint".into(), serde_json::json!(fingerprint));
-        extra.insert("fingerprint_ok".into(), serde_json::json!(compared.fingerprint_ok));
-        extra.insert("inputs_checked".into(), serde_json::json!(compared.inputs_checked));
-        extra.insert("approved_at".into(), serde_json::json!(approved_at));
-        extra.insert("approval".into(), approval.clone());
-        extra.insert("package_info_lines".into(), package_info_lines.clone());
-        if approval["match"] == "package_info_only" {
-            extra.insert("auto_accepted".into(), serde_json::json!(AUTO_ACCEPTED));
-        }
-        extra.insert(
-            "program".into(),
-            serde_json::json!(compared.program.as_ref().map(|p| p.display().to_string())),
-        );
-        extra.insert("exe_pin".into(), serde_json::json!(exe_pin));
-        if shell == Some(process::Shell::PowerShell) {
-            extra.insert(
-                "script".into(),
-                serde_json::json!(process::powershell_script(process::shell_args_text(&run_cmd))),
-            );
-        }
-        if let Some(scope) = &scope_json {
-            extra.insert("scope".into(), scope.clone());
-        }
-
-        // Every refusal is recorded as data and none aborts the batch, so
-        // `refresh_index`/`verify_ran` still run afterward and a later check
-        // in the same run still gets its chance.
-        if let Some(reason) = &refusal {
-            failures += 1;
-            let code = evidence::record_control_plane_command(
-                conn,
-                &ctx,
-                label_prefix,
-                &cmd,
-                &dir.display().to_string(),
-                None,
-                None,
-                "",
-                "",
-                &[],
-                Some(reason),
-                false,
-                at_commit.as_deref(),
-                &extra,
-            )?;
-            results.push(with_scope(serde_json::json!({
-                "index": i + 1, "check_id": id, "shell": shell_name, "cmd": cmd,
-                "cwd": dir.display().to_string(),
-                "exit_code": None::<i64>, "evidence": code, "error": reason,
-                "exe_pin": exe_pin, "approval": approval,
-                "package_info_lines": package_info_lines,
-            }), &scope_json));
-            refused.push(true);
-            continue;
-        }
-        refused.push(false);
-        let shell = shell.expect("a check with an unknown shell was refused above");
-
-        // Fix round 1 / I1: a spawn failure is also data, not a `?` that
-        // tears down the rest of the batch. A check that got this far always
-        // has its fingerprint's program (`refusal_for`).
-        let program = compared.program.clone().unwrap_or_default();
-        let ran = process::run_shell(shell, &program, &run_cmd, &dir, timeout);
-        let out = match ran {
-            Ok(out) => out,
-            Err(e) => {
-                failures += 1;
-                let reason = format!("failed to run: {e:#}");
-                let argv = process::shell_argv(shell, &program, &run_cmd);
-                let code = evidence::record_control_plane_command(
-                    conn,
-                    &ctx,
-                    label_prefix,
-                    &cmd,
-                    &dir.display().to_string(),
-                    None,
-                    None,
-                    "",
-                    "",
-                    &argv,
-                    Some(&reason),
-                    false,
-                    at_commit.as_deref(),
-                    &extra,
-                )?;
-                results.push(with_scope(serde_json::json!({
-                    "index": i + 1, "check_id": id, "shell": shell_name, "cmd": cmd,
-                    "cwd": dir.display().to_string(),
-                    "exit_code": None::<i64>, "evidence": code, "error": reason,
-                    "exe_pin": exe_pin, "approval": approval,
-                    "package_info_lines": package_info_lines,
-                }), &scope_json));
-                continue;
-            }
-        };
-        // Fix round 2 / N1.4: an incomplete-output check counts as a failure
-        // even when the exit code was 0 - a command that leaves a descendant
-        // behind holding its pipes did not complete cleanly.
-        let is_failure = out.exit_code != Some(0) || out.output_incomplete;
-        if is_failure {
+        let ran = checker.run(i, id, row.as_ref(), &worktree, tree_exists, scope_plan.as_ref())?;
+        if ran.failed {
             failures += 1;
         }
-        // Fix round 1 / I2, extended by fix round 2 / N1.4 and R3: a
-        // timed-out or incomplete-output check is `exit_code: null` (or,
-        // per `ShellOutput::exit_code`'s doc, occasionally so off Windows for
-        // a signal-killed child) and needs its `error` populated the same
-        // way a refusal's is. All three reasons can combine (timeout and
-        // incomplete output commonly do), so this builds up to a joined
-        // message rather than picking one.
-        let mut error_parts: Vec<String> = Vec::new();
-        if out.timed_out {
-            error_parts.push(format!("timed out after {timeout_secs}s"));
-        }
-        if out.output_incomplete {
-            error_parts.push(format!(
-                "output may be incomplete: a descendant process still held the output pipe \
-                 {}s after the command exited",
-                process::DRAIN_GRACE_SECS
-            ));
-        }
-        if error_parts.is_empty() && out.exit_code.is_none() {
-            error_parts.push("terminated without an exit code".to_string());
-        }
-        let error = if error_parts.is_empty() {
-            None
-        } else {
-            Some(error_parts.join("; "))
-        };
-        let code = evidence::record_control_plane_command(
-            conn,
-            &ctx,
-            label_prefix,
-            &cmd,
-            &dir.display().to_string(),
-            out.exit_code,
-            Some(out.duration_ms),
-            &out.stdout,
-            &out.stderr,
-            &out.argv,
-            error.as_deref(),
-            out.output_truncated,
-            at_commit.as_deref(),
-            &extra,
-        )?;
-        results.push(with_scope(serde_json::json!({
-            "index": i + 1,
-            "check_id": id,
-            "shell": shell_name,
-            "cmd": cmd,
-            "cwd": dir.display().to_string(),
-            "exit_code": out.exit_code,
-            "duration_ms": out.duration_ms,
-            "evidence": code,
-            "stdout_bytes": out.stdout.len(),
-            "stderr_bytes": out.stderr.len(),
-            // Whole-branch review Important 4: not a failure and not an
-            // `error` - the exit code is still the command's own - but the
-            // stored output is a prefix, and a reader comparing
-            // `stdout_bytes` against what they expected needs to know.
-            "output_truncated": out.output_truncated,
-            "error": error,
-            "exe_pin": exe_pin,
-            "approval": approval,
-            "package_info_lines": package_info_lines,
-        }), &scope_json));
+        results.push(ran.result);
+        refused.push(ran.refused);
     }
 
     let (head_after, clean_after) = if dry_run { (None, false) } else { tree_state(&worktree) };
@@ -881,8 +525,22 @@ fn run_held(
         "head_commit_after": head_after,
         "worktree_clean": ran.then(|| clean_before && clean_after && head_before.is_some() && head_before == head_after),
     });
-    if !dry_run {
-        // The new rows belong in the index the worker and reviewer read.
+    let base_comparison = if dry_run || at_base {
+        serde_json::Value::Null
+    } else {
+        let base = BaseInputs {
+            checker: &checker,
+            root: &root,
+            task: &task,
+            catalogue: &catalogue,
+            candidate_head: candidate_head.as_deref(),
+        };
+        compare_with_base(&base, &results)?
+    };
+    let batch_review;
+    if dry_run {
+        batch_review = crate::batch_review::without_verify(conn, &task, "a dry run runs no check")?;
+    } else {
         if let Err(e) = evidence::refresh_index(conn, &run.task_id, &run_worktree) {
             masked_eprintln!("thoth: warning: could not republish the evidence index: {e:#}");
         }
@@ -907,7 +565,8 @@ fn run_held(
         for (k, v) in head_keys.as_object().into_iter().flatten() {
             detail[k] = v.clone();
         }
-        state::append_event(
+        detail["base_comparison"] = base_comparison.clone();
+        let seq = state::append_event(
             conn,
             &NewEvent {
                 task_id: Some(run.task_id.clone()),
@@ -916,7 +575,29 @@ fn run_held(
                 detail,
             },
         )?;
+        batch_review = if at_base {
+            crate::batch_review::without_verify(conn, &task, "a baseline verify checks the base commit, not the candidate")?
+        } else {
+            crate::batch_review::after_verify(
+                conn,
+                &root,
+                &run.task_id,
+                &crate::batch_review::Verified {
+                    run_id: &run.run_id,
+                    seq,
+                    head_before: head_before.as_deref(),
+                    head_after: head_after.as_deref(),
+                    clean: clean_before && clean_after,
+                    passed: failures == 0,
+                    base_comparison: &base_comparison,
+                },
+            )
+        };
+        if batch_review["deferred"] == true {
+            crate::commands::report::refresh_if_present(paths);
+        }
     }
+    let deferred = batch_review["deferred"] == true;
 
     let human = {
         let mut lines = vec![format!(
@@ -934,11 +615,6 @@ fn run_held(
             lines.push(format!("  warning: {w}"));
         }
         for (r, was_refused) in results.iter().zip(&refused) {
-            // Fix round 2 / R2: a `None` exit code can mean several different
-            // things (a refusal, a spawn failure, a timeout, or - off Windows
-            // - a signal). Refusals are tracked above; each other `error`
-            // string's wording is what this file itself chose when building
-            // it, so the prefixes below are not a guess at someone else's text.
             let exit_disp = match r["exit_code"].as_i64() {
                 Some(c) => c.to_string(),
                 None if *was_refused => "REFUSED".to_string(),
@@ -988,13 +664,24 @@ fn run_held(
                 lines.push(format!("        scope: {}", scope_text(scope)));
             }
         }
+        for entry in base_comparison["checks"].as_array().into_iter().flatten() {
+            lines.push(base_line(entry));
+        }
         push_worker_declared(&mut lines, &worker_declared);
-        if failures > 0 {
+        if failures > 0 && !deferred {
             lines.push(format!(
                 "{failures} of {} check(s) exited non-zero or were refused; the task's status \
                  is unchanged - that call is yours",
                 results.len()
             ));
+        }
+        if deferred {
+            let red = if failures > 0 { " (red only like the base commit)" } else { "" };
+            lines.push(format!(
+                "the task is review_deferred now{red}: merge its branch if that is not done yet; it waits for a batch review"
+            ));
+        } else if let Some(why) = batch_review["why_not"].as_str() {
+            lines.push(format!("marked for batch review, but not deferred: {why}"));
         }
         lines.join("\n")
     };
@@ -1011,7 +698,11 @@ fn run_held(
         "approved_checks": approved_checks,
         "previous_verify": previous_verify,
         "missing_since_last_verify": missing_since_last_verify,
+        "base_comparison": base_comparison,
     });
+    if crate::batch_review::mark_of(conn, &run.task_id)?.is_some() {
+        doc["batch_review"] = batch_review;
+    }
     if let Some(c) = &at_commit {
         doc["at_commit"] = serde_json::json!(c);
     }
@@ -1021,16 +712,585 @@ fn run_held(
     if let Some(s) = baseline_sweep {
         doc["baseline_sweep"] = s;
     }
+    let (headline, next) = verify_hints(conn, &run, &doc, dry_run, at_base)?;
+    crate::commands::hints::attach(&mut doc, &headline, next);
     output::emit(json, &doc, &human);
-    // Non-zero when a check failed (or was refused/timed out), so a script
-    // notices. The task's status is deliberately untouched (brief §10).
     Ok(if failures > 0 { 1 } else { 0 })
 }
 
-/// VSCOPE-1: the plan for the task's scoped checks. `candidate` is the
-/// commit under verification; a diff that cannot be read (or an unknown
-/// candidate) falls back to every test target. `at_base`: the base commit a
-/// `--at-base` run checks out; targets whose file is not there are dropped.
+struct Checker<'a> {
+    paths: &'a Paths,
+    repo_id: &'a str,
+    conn: &'a Connection,
+    store: &'a Store<'a>,
+    ctx: &'a evidence::EvidenceContext<'a>,
+    run_id: &'a str,
+    at_commit: Option<&'a str>,
+    timeout_secs: u64,
+    dry_run: bool,
+}
+
+struct Ran {
+    result: serde_json::Value,
+    refused: bool,
+    failed: bool,
+}
+
+impl Checker<'_> {
+    fn run(
+        &self,
+        i: usize,
+        id: &str,
+        row: Option<&Check>,
+        worktree: &Path,
+        tree_exists: bool,
+        scope_plan: Option<&ScopePlan>,
+    ) -> Result<Ran> {
+        let (conn, paths, repo_id, dry_run, at_commit) = (self.conn, self.paths, self.repo_id, self.dry_run, self.at_commit);
+        let at_base = at_commit.is_some();
+        let label_prefix = if at_base {
+            evidence::VERIFY_AT_BASE_LABEL_PREFIX
+        } else {
+            evidence::VERIFY_LABEL_PREFIX
+        };
+        let timeout_secs = self.timeout_secs;
+        let timeout = std::time::Duration::from_secs(timeout_secs);
+        let cmd = row.map(|c| c.cmd.clone()).unwrap_or_default();
+        let check_cwd = row.map(|c| c.cwd.clone()).unwrap_or_else(|| ".".into());
+        let shell_name = row.map(|c| c.shell.clone());
+        let shell = shell_name.as_deref().and_then(process::Shell::parse);
+        let exe_pin = row.map(|c| c.exe_pin.clone());
+        let dir = worktree.join(&check_cwd);
+        let plan = row.filter(|c| c.scope.is_some()).and(scope_plan);
+        let scope_json: Option<serde_json::Value> = plan.map(ScopePlan::to_json);
+        let run_cmd = with_appended(&cmd, &plan.map(ScopePlan::appended_args).unwrap_or_default());
+
+        let mut compared = Compared::default();
+        let refusal: Option<String> = match row {
+            None => Some(format!("check {id} is not in this repository's check catalogue")),
+            Some(c) => refusal_for(
+                self.store,
+                c,
+                shell,
+                worktree,
+                &dir,
+                tree_exists,
+                at_base,
+                Some(self.run_id),
+                &mut compared,
+            )?,
+        };
+        let approval = compared.approval_json();
+        let package_info_lines = compared.package_lines_json();
+        if !dry_run && !at_base && approval["match"] == "exact" {
+            if let Some(c) = row {
+                checks::store_package_copies(paths, repo_id, c, worktree);
+            }
+        }
+
+        if dry_run {
+            let mut r = serde_json::json!({
+                "index": i + 1, "check_id": id, "shell": shell_name, "cmd": cmd,
+                "cwd": dir.display().to_string(), "dry_run": true,
+                "would_refuse": refusal.is_some(), "fingerprint_ok": compared.fingerprint_ok,
+                "exe_pin": exe_pin, "approval": approval,
+                "package_info_lines": package_info_lines,
+            });
+            if let Some(reason) = &refusal {
+                r["reason"] = serde_json::json!(reason);
+            }
+            if let Some(scope) = &scope_json {
+                r["scope"] = scope.clone();
+            }
+            return Ok(Ran { result: r, refused: refusal.is_some(), failed: false });
+        }
+
+        let mut extra = serde_json::Map::new();
+        extra.insert("check_id".into(), serde_json::json!(id));
+        extra.insert("shell".into(), serde_json::json!(shell_name));
+        let (fingerprint, approved_at) = match &compared.approval {
+            Some((a, _)) => (Some(a.fingerprint.clone()), Some(a.approved_at.clone())),
+            None => (
+                row.and_then(|c| c.approved_fingerprint.clone()),
+                row.and_then(|c| c.approved_at.clone()),
+            ),
+        };
+        extra.insert("fingerprint".into(), serde_json::json!(fingerprint));
+        extra.insert("fingerprint_ok".into(), serde_json::json!(compared.fingerprint_ok));
+        extra.insert("inputs_checked".into(), serde_json::json!(compared.inputs_checked));
+        extra.insert("approved_at".into(), serde_json::json!(approved_at));
+        extra.insert("approval".into(), approval.clone());
+        extra.insert("package_info_lines".into(), package_info_lines.clone());
+        if approval["match"] == "package_info_only" {
+            extra.insert("auto_accepted".into(), serde_json::json!(AUTO_ACCEPTED));
+        }
+        extra.insert(
+            "program".into(),
+            serde_json::json!(compared.program.as_ref().map(|p| p.display().to_string())),
+        );
+        extra.insert("exe_pin".into(), serde_json::json!(exe_pin));
+        if shell == Some(process::Shell::PowerShell) {
+            extra.insert(
+                "script".into(),
+                serde_json::json!(process::powershell_script(process::shell_args_text(&run_cmd))),
+            );
+        }
+        if let Some(scope) = &scope_json {
+            extra.insert("scope".into(), scope.clone());
+        }
+
+        if let Some(reason) = &refusal {
+            let code = evidence::record_control_plane_command(
+                conn,
+                self.ctx,
+                label_prefix,
+                &cmd,
+                &dir.display().to_string(),
+                None,
+                None,
+                "",
+                "",
+                &[],
+                Some(reason),
+                false,
+                at_commit,
+                &extra,
+            )?;
+            let result = with_scope(serde_json::json!({
+                "index": i + 1, "check_id": id, "shell": shell_name, "cmd": cmd,
+                "cwd": dir.display().to_string(),
+                "exit_code": None::<i64>, "evidence": code, "error": reason,
+                "exe_pin": exe_pin, "approval": approval,
+                "package_info_lines": package_info_lines,
+            }), &scope_json);
+            return Ok(Ran { result, refused: true, failed: true });
+        }
+        let shell = shell.expect("a check with an unknown shell was refused above");
+
+        let program = compared.program.clone().unwrap_or_default();
+        let ran = process::run_shell(shell, &program, &run_cmd, &dir, timeout);
+        let out = match ran {
+            Ok(out) => out,
+            Err(e) => {
+                let reason = format!("failed to run: {e:#}");
+                let argv = process::shell_argv(shell, &program, &run_cmd);
+                let code = evidence::record_control_plane_command(
+                    conn,
+                    self.ctx,
+                    label_prefix,
+                    &cmd,
+                    &dir.display().to_string(),
+                    None,
+                    None,
+                    "",
+                    "",
+                    &argv,
+                    Some(&reason),
+                    false,
+                    at_commit,
+                    &extra,
+                )?;
+                let result = with_scope(serde_json::json!({
+                    "index": i + 1, "check_id": id, "shell": shell_name, "cmd": cmd,
+                    "cwd": dir.display().to_string(),
+                    "exit_code": None::<i64>, "evidence": code, "error": reason,
+                    "exe_pin": exe_pin, "approval": approval,
+                    "package_info_lines": package_info_lines,
+                }), &scope_json);
+                return Ok(Ran { result, refused: false, failed: true });
+            }
+        };
+        let is_failure = out.exit_code != Some(0) || out.output_incomplete;
+        let mut error_parts: Vec<String> = Vec::new();
+        if out.timed_out {
+            error_parts.push(format!("timed out after {timeout_secs}s"));
+        }
+        if out.output_incomplete {
+            error_parts.push(format!(
+                "output may be incomplete: a descendant process still held the output pipe \
+                 {}s after the command exited",
+                process::DRAIN_GRACE_SECS
+            ));
+        }
+        if error_parts.is_empty() && out.exit_code.is_none() {
+            error_parts.push("terminated without an exit code".to_string());
+        }
+        let error = if error_parts.is_empty() {
+            None
+        } else {
+            Some(error_parts.join("; "))
+        };
+        let code = evidence::record_control_plane_command(
+            conn,
+            self.ctx,
+            label_prefix,
+            &cmd,
+            &dir.display().to_string(),
+            out.exit_code,
+            Some(out.duration_ms),
+            &out.stdout,
+            &out.stderr,
+            &out.argv,
+            error.as_deref(),
+            out.output_truncated,
+            at_commit,
+            &extra,
+        )?;
+        let result = with_scope(serde_json::json!({
+            "index": i + 1,
+            "check_id": id,
+            "shell": shell_name,
+            "cmd": cmd,
+            "cwd": dir.display().to_string(),
+            "exit_code": out.exit_code,
+            "duration_ms": out.duration_ms,
+            "evidence": code,
+            "stdout_bytes": out.stdout.len(),
+            "stderr_bytes": out.stderr.len(),
+            "output_truncated": out.output_truncated,
+            "error": error,
+            "exe_pin": exe_pin,
+            "approval": approval,
+            "package_info_lines": package_info_lines,
+        }), &scope_json);
+        Ok(Ran { result, refused: false, failed: is_failure })
+    }
+}
+
+struct BaseInputs<'a> {
+    checker: &'a Checker<'a>,
+    root: &'a Path,
+    task: &'a state::Task,
+    catalogue: &'a [Option<Check>],
+    candidate_head: Option<&'a str>,
+}
+
+struct BaseEntry<'a> {
+    index: usize,
+    check_id: String,
+    check: Option<&'a Check>,
+    candidate_evidence: serde_json::Value,
+    reason: Option<&'static str>,
+    candidate: Option<Vec<base_compare::Binary>>,
+    failing: Vec<String>,
+    base: Option<(state::Evidence, bool)>,
+}
+
+fn stored_streams(row: &state::Evidence) -> (Option<String>, Option<String>) {
+    let lossy = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
+    let stdout = row.blob_path.as_deref().and_then(|p| std::fs::read(p).ok()).map(lossy);
+    let detail: serde_json::Value = serde_json::from_str(&row.detail).unwrap_or_default();
+    let stderr = match detail["stderr_sha"].as_str().filter(|s| !s.is_empty()) {
+        None => Some(String::new()),
+        Some(sha) => row
+            .blob_path
+            .as_deref()
+            .and_then(|p| Path::new(p).parent())
+            .and_then(|dir| std::fs::read(dir.join(sha)).ok())
+            .map(lossy),
+    };
+    (stdout, stderr)
+}
+
+fn row_detail(row: &state::Evidence) -> serde_json::Value {
+    serde_json::from_str(&row.detail).unwrap_or_default()
+}
+
+fn completed(detail: &serde_json::Value) -> bool {
+    detail["exit_code"].is_i64() && detail["error"].is_null() && detail["truncated_inline"] != true
+}
+
+fn readable_tests(row: &state::Evidence) -> Option<Vec<base_compare::Binary>> {
+    let detail = row_detail(row);
+    let exit = detail["exit_code"].as_i64()?;
+    let (stdout, stderr) = stored_streams(row);
+    base_compare::readable(&stdout?, stderr.as_deref(), exit)
+}
+
+fn appended_of(detail: &serde_json::Value) -> Vec<String> {
+    detail["scope"]["appended_args"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a.as_str().map(String::from))
+        .collect()
+}
+
+fn reusable_base(
+    conn: &Connection,
+    task: &state::Task,
+    check: &Check,
+    appended: &[String],
+) -> Result<Option<state::Evidence>> {
+    let Some(newest) = checks::approvals(conn, &check.check_id)?
+        .into_iter()
+        .find(|a| a.approved_at.as_str() >= check.created_at.as_str())
+    else {
+        return Ok(None);
+    };
+    Ok(state::list_evidence_for_task(conn, &task.task_id)?.into_iter().rev().find(|e| {
+        let d = row_detail(e);
+        e.collected_by == evidence::COLLECTED_BY_CONTROL_PLANE
+            && e.label.starts_with(evidence::VERIFY_AT_BASE_LABEL_PREFIX)
+            && d["at_commit"] == task.base_commit.as_str()
+            && d["check_id"] == check.check_id.as_str()
+            && d["approval"]["fingerprint"] == newest.fingerprint.as_str()
+            && d["approval"]["approved_at"] == newest.approved_at.as_str()
+            && appended_of(&d) == appended
+            && completed(&d)
+    }))
+}
+
+fn compare_with_base(inputs: &BaseInputs<'_>, results: &[serde_json::Value]) -> Result<serde_json::Value> {
+    use base_compare as bc;
+    let checker = inputs.checker;
+    let (conn, task) = (checker.conn, inputs.task);
+    let mut entries: Vec<BaseEntry<'_>> = Vec::new();
+    for (index, r) in results.iter().enumerate() {
+        if r["exit_code"].as_i64() == Some(0) && r["error"].is_null() {
+            continue;
+        }
+        let check = inputs.catalogue.get(index).and_then(Option::as_ref);
+        let mut entry = BaseEntry {
+            index,
+            check_id: r["check_id"].as_str().unwrap_or_default().to_string(),
+            check,
+            candidate_evidence: r["evidence"].clone(),
+            reason: None,
+            candidate: None,
+            failing: Vec::new(),
+            base: None,
+        };
+        let row = match r["evidence"].as_str() {
+            Some(code) => state::get_evidence_by_code(conn, &task.task_id, code)?,
+            None => None,
+        };
+        let cargo = check.and_then(|c| checks::cargo_test(&c.shell, &c.cmd));
+        entry.reason = match (&cargo, &row) {
+            (None, _) => Some(bc::NOT_COMPARABLE),
+            (Some(c), _) if !c.no_fail_fast => Some(bc::FAIL_FAST),
+            (_, None) => Some(bc::DID_NOT_COMPLETE),
+            (_, Some(row)) if !completed(&row_detail(row)) => Some(bc::DID_NOT_COMPLETE),
+            (_, Some(row)) => match readable_tests(row) {
+                None => Some(bc::NO_FAILING_TEST),
+                Some(bins) => {
+                    entry.failing = bc::failing(&bins);
+                    entry.candidate = Some(bins);
+                    None
+                }
+            },
+        };
+        entries.push(entry);
+    }
+    if entries.is_empty() {
+        return Ok(serde_json::Value::Null);
+    }
+
+    let needs_base = entries.iter().any(|e| e.candidate.is_some());
+    let base_plan: Option<ScopePlan> = (needs_base
+        && entries.iter().any(|e| e.candidate.is_some() && e.check.is_some_and(|c| c.scope.is_some())))
+    .then(|| {
+        scope_plan_for(inputs.root, &task.spec, &task.base_commit, inputs.candidate_head, Some(&task.base_commit))
+    });
+    let appended_for = |c: &Check| -> Vec<String> {
+        match (&c.scope, &base_plan) {
+            (Some(_), Some(plan)) => plan.appended_args(),
+            _ => Vec::new(),
+        }
+    };
+    for e in entries.iter_mut().filter(|e| e.candidate.is_some()) {
+        if let Some(c) = e.check {
+            e.base = reusable_base(conn, task, c, &appended_for(c))?.map(|row| (row, true));
+        }
+    }
+
+    let mut baseline_sweep = serde_json::Value::Null;
+    if entries.iter().any(|e| e.candidate.is_some() && e.base.is_none()) {
+        let name = format!("{}-{}", checker.run_id, ids::new_run_id());
+        match make_baseline_checkout(checker.paths, checker.repo_id, inputs.root, &name, &task.base_commit, "baseline checkout") {
+            Err(e) => {
+                masked_eprintln!("thoth: warning: could not check out the base commit to compare with: {e:#}");
+            }
+            Ok((guard, swept)) => {
+                baseline_sweep = swept.to_json();
+                let at_base = Checker { at_commit: Some(&task.base_commit), dry_run: false, ..*checker };
+                for e in entries.iter_mut().filter(|e| e.candidate.is_some() && e.base.is_none()) {
+                    let ran = at_base.run(e.index, &e.check_id, e.check, &guard.path, true, base_plan.as_ref())?;
+                    if let Some(code) = ran.result["evidence"].as_str() {
+                        e.base = state::get_evidence_by_code(conn, &task.task_id, code)?.map(|row| (row, false));
+                    }
+                }
+                drop(guard);
+            }
+        }
+    }
+
+    let mut checks_json: Vec<serde_json::Value> = Vec::new();
+    for e in &entries {
+        let (comparison, reason, introduced) = match (&e.reason, &e.candidate, &e.base) {
+            (Some(reason), _, _) => (bc::UNDECIDED, Some(*reason), Vec::new()),
+            (None, Some(cand), Some((base, _))) => {
+                let d = row_detail(base);
+                if !completed(&d) {
+                    (bc::UNDECIDED, Some(bc::BASE_DID_NOT_COMPLETE), Vec::new())
+                } else if d["exit_code"] == 0 {
+                    (bc::INTRODUCED, None, bc::introduced(cand, None))
+                } else {
+                    match readable_tests(base) {
+                        None => (bc::UNDECIDED, Some(bc::BASE_UNREADABLE), Vec::new()),
+                        Some(base_bins) => {
+                            let introduced = bc::introduced(cand, Some(&base_bins));
+                            if introduced.is_empty() {
+                                (bc::SAME_AS_BASE, None, introduced)
+                            } else {
+                                (bc::INTRODUCED, None, introduced)
+                            }
+                        }
+                    }
+                }
+            }
+            _ => (bc::UNDECIDED, Some(bc::BASE_DID_NOT_COMPLETE), Vec::new()),
+        };
+        let base_detail = e.base.as_ref().map(|(row, _)| row_detail(row));
+        checks_json.push(serde_json::json!({
+            "check_id": e.check_id,
+            "comparison": comparison,
+            "reason": reason,
+            "candidate_evidence": e.candidate_evidence,
+            "base_evidence": e.base.as_ref().map(|(row, _)| row.code.clone()),
+            "base_exit_code": base_detail.as_ref().map(|d| d["exit_code"].clone()).unwrap_or_default(),
+            "base_reused": e.base.as_ref().is_some_and(|(_, reused)| *reused),
+            "failing": e.failing,
+            "introduced": introduced,
+        }));
+    }
+    let all = |c: &str| checks_json.iter().all(|e| e["comparison"] == c);
+    let decision = if all(bc::SAME_AS_BASE) {
+        bc::NO_NEW_FAILURES
+    } else if checks_json.iter().any(|e| e["comparison"] == bc::INTRODUCED) {
+        bc::NEW_FAILURES
+    } else {
+        bc::UNDECIDED
+    };
+    Ok(serde_json::json!({
+        "base_commit": task.base_commit,
+        "decision": decision,
+        "checks": checks_json,
+        "baseline_sweep": baseline_sweep,
+    }))
+}
+
+fn base_line(entry: &serde_json::Value) -> String {
+    let check = entry["check_id"].as_str().unwrap_or("?");
+    let comparison = entry["comparison"].as_str().unwrap_or("?");
+    let names: Vec<&str> = entry["introduced"].as_array().into_iter().flatten().filter_map(|n| n.as_str()).collect();
+    let tail = match comparison {
+        base_compare::INTRODUCED => format!(": {}", names.join(", ")),
+        base_compare::UNDECIDED => format!(" ({})", entry["reason"].as_str().unwrap_or("?")),
+        _ => String::new(),
+    };
+    format!("  base: {check} {comparison}{tail}")
+}
+
+fn verify_hints(
+    conn: &Connection,
+    run: &state::Run,
+    doc: &serde_json::Value,
+    dry_run: bool,
+    at_base: bool,
+) -> Result<(String, Vec<String>)> {
+    let (run_id, task_id) = (&run.run_id, &run.task_id);
+    let what = if dry_run {
+        "A dry run of verify"
+    } else if at_base {
+        "A baseline verify"
+    } else {
+        "Verify"
+    };
+    let count = doc["results"].as_array().map(Vec::len).unwrap_or(0);
+    let failures = doc["failures"].as_i64().unwrap_or(0);
+    if doc["batch_review"]["deferred"] == true {
+        let outcome = if failures > 0 {
+            format!("failed {failures} of {count} checks only like the base commit")
+        } else {
+            format!("passed {count} checks")
+        };
+        let merge = crate::batch_review::deferral(conn, task_id)?.map(|d| format!("git merge --no-ff {}", d.branch));
+        return Ok((
+            format!("Verify of run {run_id} {outcome}; task {task_id} waits for a batch review, and the commander may merge it now."),
+            merge.into_iter().collect(),
+        ));
+    }
+    if doc["ok"] != true {
+        let why = if doc["reason"] == "no_approved_checks" {
+            "found no approved check to run".to_string()
+        } else {
+            format!("had {failures} of {count} checks fail or refused")
+        };
+        return Ok((
+            format!("{what} of run {run_id} (task {task_id}) {why}; the commander reads the evidence."),
+            vec![format!("thoth evidence list {task_id} --json")],
+        ));
+    }
+    if dry_run || at_base {
+        return Ok((
+            format!("{what} of run {run_id} (task {task_id}) passed {count} checks; it launches nothing, and the commander decides the next step."),
+            Vec::new(),
+        ));
+    }
+    let Some(task) = state::get_task(conn, task_id)? else {
+        return Ok((format!("Verify of run {run_id} passed {count} checks, but task {task_id} is gone."), Vec::new()));
+    };
+    use crate::commands::hints;
+    let live = hints::live_run(conn, task_id).is_some();
+    let fix = crate::commands::review_fix::state(conn, &task)?;
+    if run.role == crate::model::role::REVIEWER {
+        let applied = fix.applied.as_ref().filter(|(r, _)| fix.pending_fix && r.reviewer_run_id.as_deref() == Some(run_id.as_str()));
+        if let Some((_, detail)) = applied {
+            let fix_commit = detail["fix_commit"].as_str().unwrap_or_default();
+            if !live && crate::commands::review_fix::usable_verify(conn, run_id, fix_commit)?.is_ok() {
+                let mut next = hints::approval_first(conn, run);
+                let headline = if next.is_empty() {
+                    format!("Verify of edit run {run_id} passed {count} checks on the pending fix of task {task_id}; the commander confirms the fix with another model or effort.")
+                } else {
+                    format!("Verify of edit run {run_id} passed {count} checks on the pending fix of task {task_id}; the commander reads and approves its protected changes, then confirms the fix.")
+                };
+                next.push(hints::review_confirm(task_id));
+                return Ok((headline, next));
+            }
+        }
+        return Ok((
+            format!("Verify of reviewer run {run_id} (task {task_id}) passed {count} checks; nothing is to be confirmed with it now."),
+            Vec::new(),
+        ));
+    }
+    let newest = state::list_runs_for_task(conn, task_id)?
+        .into_iter()
+        .filter(|r| r.role == crate::model::role::IMPLEMENTER)
+        .map(|r| r.run_id)
+        .max();
+    let eligible = run.role == crate::model::role::IMPLEMENTER
+        && task.status == crate::model::TaskStatus::InReview.as_str()
+        && newest.as_deref() == Some(run_id.as_str())
+        && !live
+        && !fix.pending_fix;
+    Ok(if eligible {
+        let mut next = hints::approval_first(conn, run);
+        let headline = if next.is_empty() {
+            format!("Verify of run {run_id} passed {count} checks and task {task_id} is in_review; the commander starts its review.")
+        } else {
+            format!("Verify of run {run_id} passed {count} checks, but its protected changes wait for approval; the commander reads and approves them, then starts the review of task {task_id}.")
+        };
+        next.push(hints::review_start(task_id));
+        (headline, next)
+    } else {
+        (
+            format!("Verify of run {run_id} passed {count} checks; task {task_id} is {}, so no review is started from it.", task.status),
+            Vec::new(),
+        )
+    })
+}
+
 fn scope_plan_for(
     root: &Path,
     task_spec: &str,
@@ -1057,8 +1317,6 @@ fn scope_plan_for(
     }
 }
 
-/// The approved command line with `args` appended (each a plain word; see
-/// `test_scope`), or the command itself when there are none.
 pub(crate) fn with_appended(cmd: &str, args: &[String]) -> String {
     if args.is_empty() {
         cmd.to_string()
@@ -1067,7 +1325,6 @@ pub(crate) fn with_appended(cmd: &str, args: &[String]) -> String {
     }
 }
 
-/// `row` with the `scope` key when the check has one.
 fn with_scope(mut row: serde_json::Value, scope: &Option<serde_json::Value>) -> serde_json::Value {
     if let Some(s) = scope {
         row["scope"] = s.clone();
@@ -1075,8 +1332,6 @@ fn with_scope(mut row: serde_json::Value, scope: &Option<serde_json::Value>) -> 
     row
 }
 
-/// One line about a `scope` object: `targets a (spec), b (diff_added)`,
-/// `targets (none)` or `all tests (PATHS)`, plus what was dropped.
 pub(crate) fn scope_text(scope: &serde_json::Value) -> String {
     let list = |key: &str| -> Vec<String> {
         scope[key]
@@ -1112,10 +1367,6 @@ pub(crate) fn scope_text(scope: &serde_json::Value) -> String {
     text
 }
 
-/// CK-1: the `previous_verify` object (null when there is no earlier verify;
-/// its `approved_checks` is null for an event written before this field
-/// existed) and the approved checks that earlier verify saw but this one does
-/// not: `removed` (not in the catalogue) or `pending` (there, not approved).
 fn compare_with_previous(
     conn: &Connection,
     approved_now: &[String],
@@ -1148,7 +1399,6 @@ fn compare_with_previous(
     Ok((previous_verify, missing))
 }
 
-/// `ID (removed)` / `ID (pending re-approval)`, joined with `, `.
 pub(crate) fn missing_items(missing: &[serde_json::Value]) -> String {
     missing
         .iter()
@@ -1163,8 +1413,6 @@ pub(crate) fn missing_items(missing: &[serde_json::Value]) -> String {
         .join(", ")
 }
 
-/// The one human line naming approved checks missing since the previous
-/// verify, or `None` when there are none. `previous` carries `run_id` and `ts`.
 pub(crate) fn missing_line(
     previous: &serde_json::Value,
     missing: &[serde_json::Value],
@@ -1180,12 +1428,8 @@ pub(crate) fn missing_line(
     ))
 }
 
-/// Why a check whose fingerprint differs from its approval only in package
-/// information ran anyway (`auto_accepted` in the evidence detail).
 pub(crate) const AUTO_ACCEPTED: &str = "only package info changed";
 
-/// `PATH:LINE, PATH:LINE` of a `package_info_lines` array (already sorted by
-/// path, then line), or `line endings only` when it is empty.
 pub(crate) fn package_lines_text(lines: &serde_json::Value) -> String {
     let items: Vec<String> = lines
         .as_array()
@@ -1200,7 +1444,6 @@ pub(crate) fn package_lines_text(lines: &serde_json::Value) -> String {
     }
 }
 
-/// The human output's reference-only list of what the worker declared.
 fn push_worker_declared(lines: &mut Vec<String>, declared: &[serde_json::Value]) {
     lines.push("worker declared (reference only):".to_string());
     if declared.is_empty() {
@@ -1281,10 +1524,6 @@ mod tests {
         std::fs::write(dir.join(".agent").join("result.json"), body).unwrap();
     }
 
-    /// Fix round 1 / I3 (c): no `result_ingested` event exists for this run,
-    /// so the worktree's file is the only source and must still work. (This
-    /// test previously asserted the file always wins; Open question 15 was
-    /// reversed by I3 below, so it now only covers the no-event case.)
     #[test]
     fn requests_fall_back_to_the_worktree_file_when_there_is_no_ingested_event() {
         let (conn, run, dir) = setup();
@@ -1305,9 +1544,6 @@ mod tests {
         assert!(warning.is_none(), "no event to disagree with");
     }
 
-    /// Fix round 1 / I3: reverses Open question 15's file-first choice. The
-    /// run-scoped `result_ingested` event wins whenever one exists; the
-    /// worktree's copy - gone or invalid - is only a fallback.
     #[test]
     fn requests_prefer_the_result_ingested_event_over_the_worktree_file() {
         let (conn, run, dir) = setup();
@@ -1331,7 +1567,6 @@ mod tests {
         )
         .unwrap();
 
-        // no file at all
         let (reqs, source, warning) = requests_for_run(&conn, &run).unwrap();
         assert_eq!(reqs.len(), 1);
         assert_eq!(reqs[0].cmd, "cargo test --all");
@@ -1339,8 +1574,6 @@ mod tests {
         assert!(source.contains("result_ingested"), "got {source}");
         assert!(warning.is_none());
 
-        // an unreadable file falls back the same way, and an unreadable file
-        // cannot be compared, so still no warning
         write_result(dir.path(), "{not json");
         let (reqs, source, warning) = requests_for_run(&conn, &run).unwrap();
         assert_eq!(reqs.len(), 1);
@@ -1348,8 +1581,6 @@ mod tests {
         assert!(warning.is_none());
     }
 
-    /// Fix round 1 / I3 (a): event and file agree -> the event is used and no
-    /// warning is produced.
     #[test]
     fn requests_agreeing_between_event_and_file_produce_no_warning() {
         let (conn, run, dir) = setup();
@@ -1384,10 +1615,6 @@ mod tests {
         assert!(warning.is_none(), "event and file agree");
     }
 
-    /// Fix round 1 / I3 (b): the file is rewritten after ingest with a
-    /// different command (simulating a later run sharing this attempt's
-    /// worktree) -> the event's commands are what's returned, and a warning
-    /// names both sources.
     #[test]
     fn requests_disagreeing_between_event_and_file_use_the_event_and_warn() {
         let (conn, run, dir) = setup();
@@ -1424,8 +1651,6 @@ mod tests {
         assert!(warning.contains("result_ingested"), "got {warning}");
     }
 
-    /// P7-1b: the declared list is reference only, so having none is an empty
-    /// list plus a warning naming both places, not an error.
     #[test]
     fn no_document_anywhere_is_an_empty_list_and_a_warning_that_names_both_places() {
         let (conn, run, _dir) = setup();
@@ -1446,13 +1671,8 @@ mod tests {
         assert!(spec_check_ids("{not json").is_empty());
     }
 
-    /// Fix round 1 / I1: a lexical check only, but it must catch every shape
-    /// `Path::join` would otherwise mishandle.
     #[test]
     fn cwd_escapes_the_worktree_rejects_absolute_drive_and_parent_but_allows_relative() {
-        // A drive letter only means "absolute" on Windows; on Linux `C:` is an
-        // ordinary directory name, so `C:/Windows` is a relative path that
-        // stays inside the worktree.
         #[cfg(windows)]
         assert!(cwd_escapes_the_worktree("C:/Windows"));
         #[cfg(not(windows))]

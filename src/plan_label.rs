@@ -1,12 +1,3 @@
-//! TIER-1: the subscription tier next to each account. The rule for what a
-//! tier may look like, how a stored tier is written next to an account id
-//! (`claude-a (Max)`, `claude-a（Max）` on Chinese pages), and the one place
-//! that stores a tier a CLI reported.
-//!
-//! Display only reads global.db: no child process, no network, no migration.
-//! Storing is best effort: a failed write prints one warning on stderr and
-//! never changes what the command reports.
-
 use crate::config::Paths;
 use crate::db::global;
 use crate::lang::Lang;
@@ -14,11 +5,8 @@ use anyhow::Result;
 use rusqlite::Connection;
 use std::collections::HashMap;
 
-/// The longest tier or account label written next to an account id.
 const MAX_CHARS: usize = 32;
 
-/// A tier as the CLI reported it, trimmed and lower-cased: 1-32 ASCII letters,
-/// digits, `-`, `_` or `.`. Anything else counts as not seen.
 pub(crate) fn normalize(raw: &str) -> Option<String> {
     let p = raw.trim().to_ascii_lowercase();
     let ok = (1..=MAX_CHARS).contains(&p.len())
@@ -26,7 +14,6 @@ pub(crate) fn normalize(raw: &str) -> Option<String> {
     ok.then_some(p)
 }
 
-/// The display name of a stored tier: its first letter upper-cased.
 pub(crate) fn display(plan: &str) -> String {
     let mut chars = plan.chars();
     match chars.next() {
@@ -35,9 +22,6 @@ pub(crate) fn display(plan: &str) -> String {
     }
 }
 
-/// The text in brackets after an account id: the tier if one is stored, else
-/// the operator's `--label` (control characters removed, at most 32
-/// characters), else nothing.
 pub(crate) fn label(plan: Option<&str>, account_label: Option<&str>) -> Option<String> {
     if let Some(p) = plan.map(str::trim).filter(|p| !p.is_empty()) {
         return Some(display(p));
@@ -48,7 +32,6 @@ pub(crate) fn label(plan: Option<&str>, account_label: Option<&str>) -> Option<S
         return None;
     }
     if cleaned.chars().count() > MAX_CHARS {
-        // RD-4: a label is cut for display, so it is masked whole first
         let masked = crate::redact::Masker::current().mask_text(cleaned).0;
         if masked.chars().count() <= MAX_CHARS {
             return Some(masked);
@@ -59,8 +42,6 @@ pub(crate) fn label(plan: Option<&str>, account_label: Option<&str>) -> Option<S
     Some(cleaned.to_string())
 }
 
-/// An account id with its bracket text: `claude-a (Max)` in English,
-/// `claude-a（Max）` in Chinese, the bare id when there is no text.
 pub(crate) fn named(id: &str, label: Option<&str>, lang: Lang) -> String {
     match (label, lang) {
         (None, _) => id.to_string(),
@@ -69,8 +50,6 @@ pub(crate) fn named(id: &str, label: Option<&str>, lang: Lang) -> String {
     }
 }
 
-/// Every profile's bracket text, keyed by profile id; profiles without one are
-/// left out. A read error gives an empty map: display never fails a command.
 pub(crate) fn labels(conn: &Connection) -> HashMap<String, String> {
     let (Ok(profiles), Ok(plans)) = (global::list_profiles(conn), global::profile_plans(conn)) else {
         return HashMap::new();
@@ -84,8 +63,6 @@ pub(crate) fn labels(conn: &Connection) -> HashMap<String, String> {
         .collect()
 }
 
-/// `labels` from global.db opened read-only and not migrated. No global.db, or
-/// one that cannot be opened, gives an empty map; nothing is created.
 pub(crate) fn read_only_labels(paths: &Paths) -> HashMap<String, String> {
     let path = paths.global_db();
     if !path.is_file() {
@@ -97,8 +74,6 @@ pub(crate) fn read_only_labels(paths: &Paths) -> HashMap<String, String> {
     }
 }
 
-/// Store the tier a CLI reported, if it is a valid one. Returns whether it was
-/// stored; a missing or invalid tier keeps the old one and runs no SQL.
 pub(crate) fn remember(conn: &Connection, profile_id: &str, raw: Option<&str>) -> Result<bool> {
     let Some(plan) = raw.and_then(normalize) else {
         return Ok(false);
@@ -107,7 +82,6 @@ pub(crate) fn remember(conn: &Connection, profile_id: &str, raw: Option<&str>) -
     Ok(true)
 }
 
-/// `remember`, with a failure turned into one warning line on stderr.
 pub(crate) fn remember_or_warn(conn: &Connection, profile_id: &str, raw: Option<&str>) -> bool {
     match remember(conn, profile_id, raw) {
         Ok(stored) => stored,

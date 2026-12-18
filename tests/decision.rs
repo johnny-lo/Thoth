@@ -1,24 +1,10 @@
 mod common;
 
-// Linux support: the checks below run in the platform's own shell (`cmd` on
-// Windows, `sh` elsewhere; see `SHELL`). AC14: a shell check is one program
-// and plain arguments, so whatever needs shell syntax is one of the scripts
-// `commit_scripts` puts in the fixture repo, and a check names it (`script`).
-
-/// An absolute directory outside every worktree.
 #[cfg(windows)]
 const OUTSIDE_ABS: &str = "C:/Windows";
 #[cfg(not(windows))]
 const OUTSIDE_ABS: &str = "/etc";
 
-/// The scripts every `settled_run` repo holds, as (stem, Windows body, Linux
-/// body). `ex N` exits N; `say X` prints X; `mark` writes `marker.txt` in its
-/// cwd; `long` runs (about 120 s) far longer than the `--timeout` it is used
-/// with (1 s or 10 s), so a timeout, not its end, is what stops it;
-/// `detached` exits at once, leaving a detached child that still holds its
-/// pipes; `needscand` passes only where `cand.txt` exists (the run's worktree
-/// has it, a checkout of the base commit does not); `args A B` prints
-/// `[A] [B]`.
 const SCRIPTS: &[(&str, &str, &str)] = &[
     ("ex", "exit /b %1", "exit \"$1\""),
     ("say", "echo %1", "echo \"$1\""),
@@ -29,11 +15,6 @@ const SCRIPTS: &[(&str, &str, &str)] = &[
     ("args", "echo [%1] [%2]", "echo \"[$1] [$2]\""),
 ];
 
-/// Commits `SCRIPTS` (`STEM.cmd` / executable `STEM.sh`), plus a PowerShell
-/// script on Windows and a bash script on Linux, to the fixture repo, so the
-/// main tree, every run's worktree and a baseline checkout hold the same
-/// bytes. The main tree's copies are then checked out again, so git's line
-/// ending conversion (if any) is applied to them exactly as to a worktree.
 fn commit_scripts(f: &common::Fixture) {
     let repo = f.repo_path();
     let mut names = Vec::new();
@@ -73,14 +54,11 @@ fn commit_scripts(f: &common::Fixture) {
     common::git(&repo, &checkout);
 }
 
-/// The check command that runs script `stem` from `SCRIPTS` with `args`.
 fn script(stem: &str, args: &str) -> String {
     let program = if cfg!(windows) { format!(r".\{stem}.cmd") } else { format!("./{stem}.sh") };
     format!("{program} {args}").trim_end().to_string()
 }
 
-/// v6 §6.4 and §10.7: the write path for a long-lived decision. One line, one
-/// event, no commit.
 #[test]
 fn decision_add_appends_a_dated_line_and_records_an_event() {
     let f = common::fixture();
@@ -97,7 +75,6 @@ fn decision_add_appends_a_dated_line_and_records_an_event() {
     let v: serde_json::Value = serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap();
     assert_eq!(v["created_file"], true);
     assert_eq!(v["committed"], false);
-    // v6 §6.4 rides on AGENTS.md, which this throwaway repo does not have
     assert_eq!(v["warnings"].as_array().unwrap().len(), 1);
     assert!(v["warnings"][0].as_str().unwrap().contains("AGENTS.md"));
 
@@ -109,7 +86,6 @@ fn decision_add_appends_a_dated_line_and_records_an_event() {
     assert!(bullets[0].ends_with(": use SQLite, not Postgres"), "got {}", bullets[0]);
     assert_eq!(bullets[0].len(), "- 2026-09-16: use SQLite, not Postgres".len());
 
-    // a second decision appends rather than replacing, and creates nothing
     let out = f
         .cmd()
         .args(["decision", "add", "worktrees live outside the repo", "--json"])
@@ -123,13 +99,11 @@ fn decision_add_appends_a_dated_line_and_records_an_event() {
     let text = std::fs::read_to_string(&path).unwrap();
     assert_eq!(text.lines().filter(|l| l.starts_with("- ")).count(), 2);
 
-    // nothing was committed
     assert!(
         common::git(&f.repo_path(), &["status", "--porcelain"]).contains("decisions.md"),
         "decision add must leave the file uncommitted"
     );
 
-    // --file goes where it is told, relative to the repo root
     f.cmd()
         .args(["decision", "add", "keep blobs forever", "--file", "docs/adr.md"])
         .assert()
@@ -149,17 +123,14 @@ fn decision_add_appends_a_dated_line_and_records_an_event() {
     assert!(details[0].contains("use SQLite"));
     assert!(details[2].contains("adr.md"));
 
-    // an empty decision is refused
     f.cmd().args(["decision", "add", "   "]).assert().failure();
 }
 
-/// The shell the platform-specific command lines in this file are written for.
 #[cfg(windows)]
 const SHELL: &str = "cmd";
 #[cfg(not(windows))]
 const SHELL: &str = "sh";
 
-/// Writes `marker.txt` in its cwd if it ever runs.
 #[cfg(windows)]
 const WRITES_MARKER: &str = "echo x> marker.txt";
 #[cfg(not(windows))]
@@ -169,7 +140,6 @@ fn json_of(out: Vec<u8>) -> serde_json::Value {
     serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap()
 }
 
-/// `checks add ID --cmd CMD --shell SHELL [extra...]`.
 fn add_check_as(f: &common::Fixture, id: &str, cmd: &str, shell: &str, extra: &[&str]) {
     f.cmd()
         .args(["checks", "add", id, "--cmd", cmd, "--shell", shell])
@@ -179,12 +149,10 @@ fn add_check_as(f: &common::Fixture, id: &str, cmd: &str, shell: &str, extra: &[
         .success();
 }
 
-/// A check in this platform's shell (`cmd` / `sh`).
 fn add_check(f: &common::Fixture, id: &str, cmd: &str) {
     add_check_as(f, id, cmd, SHELL, &[]);
 }
 
-/// `checks approve` (the human's step), from the main tree or a run's worktree.
 fn approve(f: &common::Fixture, run: Option<&str>) {
     let mut c = f.cmd();
     c.args(["checks", "approve", "--reason", "test approval", "--json"]);
@@ -194,16 +162,12 @@ fn approve(f: &common::Fixture, run: Option<&str>) {
     c.assert().success();
 }
 
-/// Points an existing check's cwd somewhere `checks add` would refuse, the
-/// way only a direct write to state.db can.
 fn set_check_cwd(f: &common::Fixture, id: &str, cwd: &str) {
     f.state_conn()
         .execute("UPDATE checks SET cwd = ?2 WHERE check_id = ?1", [id, cwd])
         .unwrap();
 }
 
-/// init, one profile, a task from `spec`, one `hooks` run that settled in
-/// review. Returns (task_id, run_id, base_commit, worktree).
 fn settled_run(f: &common::Fixture, spec: &str) -> (String, String, String, std::path::PathBuf) {
     commit_scripts(f);
     f.cmd().arg("init").assert().success();
@@ -218,7 +182,6 @@ fn settled_run(f: &common::Fixture, spec: &str) -> (String, String, String, std:
     (task_id, run_id, base, worktree)
 }
 
-/// `verify RUN [args...] --json`, expecting exit 0 (`ok`) or 1.
 fn verify(f: &common::Fixture, run_id: &str, args: &[&str], ok: bool) -> serde_json::Value {
     let mut c = f.cmd();
     c.args(["verify", run_id]).args(args).arg("--json");
@@ -227,7 +190,6 @@ fn verify(f: &common::Fixture, run_id: &str, args: &[&str], ok: bool) -> serde_j
     json_of(a.get_output().stdout.clone())
 }
 
-/// `verify RUN [args...]` without `--json`: the human text.
 fn verify_human(f: &common::Fixture, run_id: &str, args: &[&str]) -> String {
     let out = f.cmd().args(["verify", run_id]).args(args).assert().get_output().stdout.clone();
     String::from_utf8(out).unwrap()
@@ -251,7 +213,6 @@ fn verify_ran_details(f: &common::Fixture) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// Submits `requests` as the run's declared verification_requests.
 fn resubmit_requests(f: &common::Fixture, task_id: &str, run_id: &str, requests: serde_json::Value) {
     let file = f.home_path().join("resubmit-requests.json");
     std::fs::write(
@@ -271,9 +232,6 @@ fn resubmit_requests(f: &common::Fixture, task_id: &str, run_id: &str, requests:
         .success();
 }
 
-/// brief §10 / v6 §2.2 rule 4, P7-1b: `verify` runs the repo's approved checks
-/// and records each as control_plane evidence, without touching the task's
-/// status; what the worker declared is only listed.
 #[test]
 fn verify_runs_the_approved_checks_as_control_plane_evidence() {
     let f = common::fixture();
@@ -292,7 +250,6 @@ fn verify_runs_the_approved_checks_as_control_plane_evidence() {
         )
         .unwrap();
 
-    // --dry-run lists without running or recording
     let v = verify(&f, &run_id, &["--dry-run"], true);
     assert_eq!(v["dry_run"], true);
     assert_eq!(v["source"], "approved checks (all)");
@@ -303,14 +260,12 @@ fn verify_runs_the_approved_checks_as_control_plane_evidence() {
     assert_eq!(listed[0]["shell"], SHELL);
     assert_eq!(listed[0]["fingerprint_ok"], true);
     assert_eq!(listed[1]["cmd"], ex3.as_str());
-    // the fake worker's own two requests, listed for reference only
     assert_eq!(
         v["worker_declared"],
         serde_json::json!([{"cmd": "echo verify-one", "cwd": "."}, {"cmd": "exit 3", "cwd": "."}])
     );
     assert_eq!(f.evidence_rows(&task_id).len(), 5, "a dry run records nothing");
 
-    // the real run: one check succeeds, one exits 3, and both are recorded
     let v = verify(&f, &run_id, &[], false);
     assert_eq!(v["ok"], false);
     assert_eq!(v["failures"], 1);
@@ -329,14 +284,10 @@ fn verify_runs_the_approved_checks_as_control_plane_evidence() {
     let verify_rows = verify_rows(&f, &task_id, "verify: ");
     assert_eq!(verify_rows.len(), 2);
     assert_eq!(verify_rows[0]["label"], format!("verify: {say}"));
-    // Fix round 1 / R1: `collected_by` is always "control_plane" for every
-    // row `insert_row` writes, hook-captured ones included - it is not what
-    // distinguishes a `verify` row. The label prefix and these are.
     assert_eq!(verify_rows[0]["detail"]["event"], "control_plane_rerun");
     assert_eq!(verify_rows[0]["detail"]["blob_source"], "control_plane");
     assert_eq!(verify_rows[0]["detail"]["truncated_inline"], false);
     assert_eq!(results[0]["output_truncated"], false);
-    // P7-1b / AC3: which approved check ran, and against which approval
     let detail = &verify_rows[0]["detail"];
     assert_eq!(detail["check_id"], "c1-echo");
     assert_eq!(detail["shell"], SHELL);
@@ -344,8 +295,6 @@ fn verify_runs_the_approved_checks_as_control_plane_evidence() {
     assert_eq!(detail["fingerprint_ok"], true);
     assert_eq!(detail["inputs_checked"], true);
     assert!(detail["approved_at"].is_string(), "got {detail:#}");
-    // L7: the argv that actually ran is on the record next to the cmd; AC14
-    // (b): the program goes to the shell as the absolute path pinned
     let program = detail["program"].as_str().unwrap();
     assert_eq!(
         std::fs::canonicalize(program).unwrap(),
@@ -360,10 +309,8 @@ fn verify_runs_the_approved_checks_as_control_plane_evidence() {
     let stdout = std::fs::read_to_string(verify_rows[0]["blob_path"].as_str().unwrap()).unwrap();
     assert!(stdout.contains("verify-one"), "got {stdout:?}");
 
-    // the task's status is deliberately unchanged
     assert_eq!(f.task_status(&task_id), "in_review");
 
-    // the event and the republished index
     let detail = verify_ran_details(&f).pop().unwrap();
     assert_eq!(detail["count"], 2);
     assert_eq!(detail["failures"], 1);
@@ -376,14 +323,11 @@ fn verify_runs_the_approved_checks_as_control_plane_evidence() {
     assert_eq!(index.len(), 7);
     assert_eq!(index[6]["exit_code"], 3);
 
-    // the human text lists the declared commands after the results
     let human = verify_human(&f, &run_id, &["--dry-run"]);
     let at = human.find("worker declared (reference only):").expect(&human);
     assert!(human.find(&format!("c2-exit: {ex3}")).unwrap() < at, "{human}");
     assert!(human[at..].contains("echo verify-one"), "{human}");
 
-    // and a worker may now cite the re-run: `submit` the same document again
-    // with the new code attached
     let resubmit = f.home_path().join("resubmit.json");
     std::fs::write(
         &resubmit,
@@ -406,17 +350,10 @@ fn verify_runs_the_approved_checks_as_control_plane_evidence() {
     assert_eq!(f.task_status(&task_id), "in_review");
 }
 
-/// Fix round 1 / I1, kept by P7-1b: an absolute cwd, a `..`, and a directory
-/// that does not exist must each be refused as data - not spawned, and not
-/// allowed to abort the rest of the batch - while a later, valid check in the
-/// same run still runs. The first two can only reach the catalogue through a
-/// direct write to state.db, which is exactly why `verify` checks again.
 #[test]
 fn verify_rejects_an_unsafe_or_missing_cwd_without_aborting_the_batch() {
     let f = common::fixture();
     let (task_id, run_id, _, _) = settled_run(&f, common::Fixture::SPEC);
-    // Each refused one carries a distinctive exit code (7/8/9) that would show
-    // up in `exit_code` if the safety check had a hole and it actually ran.
     add_check(&f, "a-abs", &script("ex", "7"));
     add_check(&f, "b-parent", &script("ex", "8"));
     add_check_as(&f, "c-missing", &script("ex", "9"), SHELL, &["--cwd", "does-not-exist-xyz"]);
@@ -434,10 +371,8 @@ fn verify_rejects_an_unsafe_or_missing_cwd_without_aborting_the_batch() {
         let err = r["error"].as_str().expect("a refused row must carry an error");
         assert!(err.contains(expect_substr), "got {err}");
     }
-    // the fourth, valid check still ran
     assert_eq!(results[3]["exit_code"], 0);
 
-    // the rows themselves agree: exit_code null, error populated
     let rows = verify_rows(&f, &task_id, "verify: ");
     assert_eq!(rows.len(), 4);
     for r in &rows[..3] {
@@ -447,33 +382,22 @@ fn verify_rejects_an_unsafe_or_missing_cwd_without_aborting_the_batch() {
     }
     assert_eq!(rows[3]["detail"]["exit_code"], 0);
 
-    // refresh_index and verify_ran still ran despite the refusals
     let detail = verify_ran_details(&f).pop().unwrap();
     assert_eq!(detail["count"], 4);
     assert_eq!(detail["failures"], 3);
 
-    // the human exit column says REFUSED for them
     let human = verify_human(&f, &run_id, &[]);
     assert_eq!(human.matches("REFUSED").count(), 3, "{human}");
 }
 
-/// Fix round 1 / I2: a timed-out check must become a failed, `exit_code: null`
-/// row - not an error that aborts the batch - and the next check must still
-/// run.
 #[test]
 fn verify_records_a_timed_out_check_as_a_failure_and_still_runs_the_next_one() {
     let f = common::fixture();
     let (_task_id, run_id, _, _) = settled_run(&f, common::Fixture::SPEC);
-    // runs (about 120 s) for far longer than the 10 s --timeout below
     add_check(&f, "a-long", &script("long", ""));
     add_check(&f, "b-ok", &script("ex", "0"));
     approve(&f, None);
 
-    // FLAKY-1: --timeout is one limit for every check, so it has to cover
-    // starting the shell and running the passing `ex 0` too. With 1 s, a busy
-    // machine timed b-ok out as well (failures 2): that measured process
-    // start-up, not Thoth. 10 s leaves b-ok room, and `long` still runs many
-    // times longer than the limit, so the timeout path is still what is tested.
     let v = verify(&f, &run_id, &["--timeout", "10s"], false);
     assert_eq!(v["failures"], 1);
     let results = v["results"].as_array().unwrap();
@@ -486,9 +410,6 @@ fn verify_records_a_timed_out_check_as_a_failure_and_still_runs_the_next_one() {
     );
     assert_eq!(results[1]["exit_code"], 0);
 
-    // Fix round 2 / R2: the human line for a timed-out check says TIMEOUT,
-    // not REFUSED; and the human form exits non-zero just like --json.
-    // (1 s stays here: none of these assertions needs b-ok to finish.)
     let a = f.cmd().args(["verify", &run_id, "--timeout", "1s"]).assert();
     let code = a.get_output().status.code();
     assert!(code.is_some() && code != Some(0), "a timed-out check must fail the command, got {code:?}");
@@ -497,8 +418,6 @@ fn verify_records_a_timed_out_check_as_a_failure_and_still_runs_the_next_one() {
     assert!(!human.contains("REFUSED"), "got {human}");
 }
 
-/// Fix round 1 / R3: a queued or running run's worktree may still be edited
-/// by the worker itself. `verify` must refuse rather than execute anything.
 #[test]
 fn verify_refuses_a_run_that_is_still_queued_or_running() {
     let f = common::fixture();
@@ -507,8 +426,6 @@ fn verify_refuses_a_run_that_is_still_queued_or_running() {
     approve(&f, None);
     let before = f.evidence_rows(&task_id).len();
 
-    // Force the already-settled run back to "running" to exercise the guard
-    // without racing a real in-flight worker.
     f.state_conn()
         .execute(
             "UPDATE runs SET status = 'running' WHERE run_id = ?1",
@@ -522,8 +439,6 @@ fn verify_refuses_a_run_that_is_still_queued_or_running() {
     assert_eq!(f.evidence_rows(&task_id).len(), before, "nothing must be recorded");
 }
 
-/// Fix round 1 / R2, P7-1b / AC1: with nothing approved to run, `verify`
-/// exits 1 with the same key set as the normal path plus `reason`.
 #[test]
 fn verify_reports_the_same_json_shape_when_there_are_no_approved_checks() {
     let f = common::fixture();
@@ -540,8 +455,9 @@ fn verify_reports_the_same_json_shape_when_there_are_no_approved_checks() {
         "dry_run", "failures", "ok", "reason", "results", "run_id", "source", "task_id",
         "warnings", "worker_declared", "approved_checks", "previous_verify",
         "missing_since_last_verify",
-        // RFIX-1: where the checks ran, null when nothing ran
         "head_commit", "head_commit_after", "worktree_clean",
+        "headline", "next_commands",
+        "base_comparison",
     ];
     expected.sort();
     assert_eq!(keys(&v), expected);
@@ -564,7 +480,6 @@ fn verify_reports_the_same_json_shape_when_there_are_no_approved_checks() {
         "got {human}"
     );
 
-    // the normal path's key set is the same, without `reason`
     add_check(&f, "ok", &script("ex", "0"));
     approve(&f, None);
     let v = verify(&f, &run_id, &[], true);
@@ -572,8 +487,6 @@ fn verify_reports_the_same_json_shape_when_there_are_no_approved_checks() {
     assert_eq!(keys(&v), expected);
 }
 
-/// P7-1b / AC1: a spec that lists only ids the catalogue does not hold has
-/// nothing to run either.
 #[test]
 fn verify_has_nothing_to_run_when_no_spec_check_is_in_the_catalogue() {
     let f = common::fixture();
@@ -587,8 +500,6 @@ fn verify_has_nothing_to_run_when_no_spec_check_is_in_the_catalogue() {
     assert_eq!(v["results"].as_array().unwrap().len(), 0);
 }
 
-/// P7-1b / AC1: the spec's ids run in spec order; one the catalogue does not
-/// hold is a refused row; a catalogue check the spec does not list is not run.
 #[test]
 fn verify_runs_the_spec_checks_in_spec_order_and_refuses_an_unknown_id() {
     let f = common::fixture();
@@ -620,7 +531,6 @@ fn verify_runs_the_spec_checks_in_spec_order_and_refuses_an_unknown_id() {
     assert!(human.contains("REFUSED"), "{human}");
 }
 
-/// P7-1b / AC6 (a): a check nobody approved is refused and never runs.
 #[test]
 fn verify_refuses_an_unapproved_check_without_running_it() {
     let f = common::fixture();
@@ -643,19 +553,13 @@ fn verify_refuses_an_unapproved_check_without_running_it() {
     assert!(verify_human(&f, &run_id, &[]).contains("REFUSED"));
 }
 
-/// P7-1b / AC6 (b) and AC3: one changed byte in an input refuses the check
-/// with `input=`, naming this run in the approve hint; approving from the
-/// run's worktree lets it run. `--at-base` does not compare inputs.
 #[test]
 fn verify_refuses_a_check_whose_input_changed_until_it_is_approved_from_the_run() {
     let f = common::fixture();
     let (task_id, run_id, _, worktree) = settled_run(&f, common::Fixture::SPEC);
-    // The fixture wrote a.txt raw, while git may have converted line endings
-    // when it checked the worktree out; start both trees from the same bytes.
     std::fs::copy(worktree.join("a.txt"), f.repo_path().join("a.txt")).unwrap();
     add_check_as(&f, "reads-a", &script("ex", "0"), SHELL, &["--input", "a.txt"]);
     approve(&f, None);
-    // untouched: it runs
     verify(&f, &run_id, &[], true);
 
     let a = worktree.join("a.txt");
@@ -684,8 +588,6 @@ fn verify_refuses_a_check_whose_input_changed_until_it_is_approved_from_the_run(
     let v = verify(&f, &run_id, &[], true);
     assert_eq!(v["results"][0]["exit_code"], 0);
 
-    // the approval now pins the edited a.txt, which the base checkout does not
-    // have; --at-base compares only shell/cmd/cwd/exe, so it still runs
     let v = verify(&f, &run_id, &["--at-base"], true);
     assert_eq!(v["results"][0]["exit_code"], 0);
     let row = verify_rows(&f, &task_id, "verify@base: ").pop().unwrap();
@@ -693,7 +595,6 @@ fn verify_refuses_a_check_whose_input_changed_until_it_is_approved_from_the_run(
     assert_eq!(row["detail"]["fingerprint_ok"], true);
 }
 
-/// P7-1b / AC2: a check in a shell this platform lacks is refused.
 #[test]
 fn verify_refuses_a_shell_this_platform_does_not_have() {
     let f = common::fixture();
@@ -709,10 +610,6 @@ fn verify_refuses_a_shell_this_platform_does_not_have() {
     assert!(v["results"][0]["exit_code"].is_null());
 }
 
-/// P7-1b / AC6 (c): a powershell check's exit code is `$LASTEXITCODE`/`exit`,
-/// sent as `-EncodedCommand`, with the script on the record. AC14 (g)(10): the
-/// PowerShell test (`if (Test-Path Cargo.toml) { exit 0 } else { exit 7 }`)
-/// lives in the committed `pscargo.ps1`, and the script calls it by path.
 #[cfg(windows)]
 #[test]
 fn verify_runs_a_powershell_check_with_its_exit_code() {
@@ -741,8 +638,6 @@ fn verify_runs_a_powershell_check_with_its_exit_code() {
     assert_eq!(v["results"][0]["exit_code"], 0);
 }
 
-/// P7-1b / AC6 (c), as AC14 (g)(10) rewrote it: a `cmd` check's two
-/// arguments reach its script as written (raw_arg, no re-quoting).
 #[cfg(windows)]
 #[test]
 fn verify_passes_a_cmd_checks_arguments_through_unchanged() {
@@ -760,8 +655,6 @@ fn verify_passes_a_cmd_checks_arguments_through_unchanged() {
     assert!(out.contains("[alpha] [omega]"), "got {out:?}");
 }
 
-/// P7-1b / AC6 (d): a bash check (bash-only syntax, `[[ -f Cargo.toml ]]`,
-/// in the committed `bashy.sh` since AC14 (g)(10)) on Linux.
 #[cfg(target_os = "linux")]
 #[test]
 fn verify_runs_a_bash_check() {
@@ -780,7 +673,6 @@ fn verify_runs_a_bash_check() {
     assert_eq!(v["results"][0]["exit_code"], 0);
 }
 
-/// P7-1b / AC6 (e): an argv check runs with no shell on either platform.
 #[test]
 fn verify_runs_an_argv_check_without_a_shell() {
     let f = common::fixture();
@@ -791,8 +683,6 @@ fn verify_runs_an_argv_check_without_a_shell() {
     assert_eq!(v["results"][0]["exit_code"], 0, "{v:#}");
     assert_eq!(v["results"][0]["shell"], "argv");
     let row = verify_rows(&f, &task_id, "verify: ").pop().unwrap();
-    // AC10 (2): the program is sent as the absolute path the fingerprint
-    // resolved on PATH
     let argv = row["detail"]["argv"].as_array().unwrap();
     assert_eq!(argv.len(), 2);
     let program = std::path::Path::new(argv[0].as_str().unwrap());
@@ -800,7 +690,6 @@ fn verify_runs_an_argv_check_without_a_shell() {
     let stem = program.file_stem().unwrap().to_string_lossy().to_lowercase();
     assert_eq!(stem, "git", "got {program:?}");
     assert_eq!(argv[1], "--version");
-    // AC14 (b): detail.program is that same absolute path
     let detail_program = row["detail"]["program"].as_str().unwrap_or_else(|| panic!("{row:#}"));
     assert!(std::path::Path::new(detail_program).is_absolute(), "got {detail_program:?}");
     assert_eq!(detail_program, argv[0].as_str().unwrap());
@@ -808,7 +697,6 @@ fn verify_runs_an_argv_check_without_a_shell() {
     assert!(out.contains("git version"), "got {out:?}");
 }
 
-/// P7-1b / AC4, AC6 (f): what the worker declared is listed and never run.
 #[test]
 fn verify_lists_the_worker_declared_commands_without_running_them() {
     let f = common::fixture();
@@ -844,15 +732,10 @@ fn verify_lists_the_worker_declared_commands_without_running_them() {
     assert!(!worktree.join("marker.txt").exists());
 }
 
-/// Fix round 2 / N1.6b: a check whose shell exits but leaves a detached
-/// descendant holding its output pipe must be recorded as a failed row with
-/// `output_incomplete`'s error text, and the next check must still run.
 #[test]
 fn verify_records_an_incomplete_output_check_as_a_failure_and_still_runs_the_next_one() {
     let f = common::fixture();
     let (_task_id, run_id, _, _) = settled_run(&f, common::Fixture::SPEC);
-    // the shell returns almost instantly; the detached child (short enough to
-    // self-heal, per fix round 2 / R1) keeps the pipe open past the grace.
     add_check(&f, "a-detached", &script("detached", ""));
     add_check(&f, "b-ok", &script("ex", "0"));
     approve(&f, None);
@@ -872,8 +755,6 @@ fn verify_records_an_incomplete_output_check_as_a_failure_and_still_runs_the_nex
     assert_eq!(results[1]["exit_code"], 0);
 }
 
-/// Fix round 2 / R5: `--dry-run` marks a check it would refuse, leaves a
-/// normal one unmarked, and executes or records nothing either way.
 #[test]
 fn verify_dry_run_marks_would_refuse_without_executing_or_recording_anything() {
     let f = common::fixture();
@@ -902,15 +783,11 @@ fn verify_dry_run_marks_would_refuse_without_executing_or_recording_anything() {
     assert!(verify_ran_details(&f).is_empty());
 }
 
-/// `verify --at-base` runs the approved checks in a temporary detached
-/// worktree at the task's base_commit and records them as `verify@base: `
-/// evidence; plain `verify` is unaffected.
 #[test]
 fn verify_at_base_reruns_in_a_temporary_worktree_at_the_base_commit() {
     let f = common::fixture();
     let (task_id, run_id, base, worktree) = settled_run(&f, common::Fixture::SPEC);
 
-    // A file only the candidate has, and an approved check that needs it.
     std::fs::write(worktree.join("cand.txt"), "x").unwrap();
     let needs_cand = script("needscand", "");
     add_check(&f, "needs-cand", &needs_cand);
@@ -918,13 +795,11 @@ fn verify_at_base_reruns_in_a_temporary_worktree_at_the_base_commit() {
     let before = f.evidence_rows(&task_id).len();
     let wt_list_before = common::git(&f.repo_path(), &["worktree", "list", "--porcelain"]);
 
-    // plain verify: passes at the candidate
     let plain = verify(&f, &run_id, &[], true);
     assert!(plain.get("at_commit").is_none());
     assert_eq!(plain["failures"], 0);
     assert_eq!(f.evidence_rows(&task_id).len(), before + 1);
 
-    // --at-base --dry-run: lists, runs and records nothing
     let dry = verify(&f, &run_id, &["--at-base", "--dry-run"], true);
     assert_eq!(dry["dry_run"], true);
     assert_eq!(dry["at_commit"], base.as_str());
@@ -941,7 +816,6 @@ fn verify_at_base_reruns_in_a_temporary_worktree_at_the_base_commit() {
         wt_list_before
     );
 
-    // the real baseline run: the same check now fails, and is recorded
     let v = verify(&f, &run_id, &["--at-base"], false);
     assert_eq!(v["ok"], false);
     assert_eq!(v["failures"], 1);
@@ -958,12 +832,10 @@ fn verify_at_base_reruns_in_a_temporary_worktree_at_the_base_commit() {
     assert_ne!(row["detail"]["exit_code"], 0);
     assert_eq!(row["detail"]["inputs_checked"], false);
 
-    // the temporary worktree is gone again
     assert_eq!(
         common::git(&f.repo_path(), &["worktree", "list", "--porcelain"]),
         wt_list_before
     );
-    // and the plain rows carry no at_commit
     assert!(rows[rows.len() - 2]["detail"].get("at_commit").is_none());
 }
 
@@ -983,8 +855,6 @@ fn verify_at_base_is_refused_on_a_run_that_is_not_terminal() {
     f.cmd().args(["cancel", &run_id]).assert().success();
 }
 
-/// A failing (here: timing-out) check or a refused cwd must not leave the
-/// baseline checkout or its registration behind.
 #[test]
 fn verify_at_base_cleans_up_after_a_timeout_and_after_a_refused_cwd() {
     let f = common::fixture();
@@ -1014,7 +884,6 @@ fn verify_at_base_cleans_up_after_a_timeout_and_after_a_refused_cwd() {
     assert_eq!(common::git(&f.repo_path(), &["worktree", "list", "--porcelain"]), wt_list_before);
     assert!(baseline_dir(&f).is_empty(), "left behind: {:?}", baseline_dir(&f));
 
-    // replacing the check clears its approval; point it outside, approve again
     add_check(&f, "only", "exit 0");
     set_check_cwd(&f, "only", "../escape");
     approve(&f, None);
@@ -1024,8 +893,6 @@ fn verify_at_base_cleans_up_after_a_timeout_and_after_a_refused_cwd() {
     assert!(baseline_dir(&f).is_empty(), "left behind: {:?}", baseline_dir(&f));
 }
 
-/// A checkout an interrupted `--at-base` left registered (its directory gone)
-/// is pruned before the next baseline is made.
 #[test]
 fn verify_at_base_prunes_a_stale_baseline_registration() {
     let f = common::fixture();
@@ -1052,9 +919,6 @@ fn verify_at_base_prunes_a_stale_baseline_registration() {
     assert_eq!(common::git(&f.repo_path(), &["worktree", "list", "--porcelain"]), wt_list_before);
 }
 
-/// AC10 (1): every refused row - including the ones refused before any
-/// fingerprint was compared - carries `fingerprint_ok` and `inputs_checked` as
-/// booleans (false when nothing was compared), never null. Dry runs likewise.
 #[test]
 fn verify_writes_boolean_fingerprint_fields_on_every_kind_of_refused_row() {
     let f = common::fixture();
@@ -1092,9 +956,7 @@ fn verify_writes_boolean_fingerprint_fields_on_every_kind_of_refused_row() {
         }
     }
 
-    // the dry runs, including a baseline one whose checkout does not exist yet
     for args in [&["--dry-run"][..], &["--dry-run", "--at-base"][..]] {
-        // a dry run executes nothing, so it counts no failures
         let v = verify(&f, &run_id, args, true);
         for r in v["results"].as_array().unwrap() {
             assert!(r["fingerprint_ok"].is_boolean(), "{args:?}: {r:#}");
@@ -1102,10 +964,6 @@ fn verify_writes_boolean_fingerprint_fields_on_every_kind_of_refused_row() {
     }
 }
 
-/// AC10 (2): an argv check whose program is a relative path inside the tree
-/// runs that file - the one the fingerprint pinned - even though thoth itself
-/// was started in another directory (the main repo) holding a different file
-/// under the same relative path.
 #[test]
 fn verify_runs_the_in_tree_argv_program_when_thoth_starts_in_another_directory() {
     let f = common::fixture();
@@ -1114,9 +972,6 @@ fn verify_runs_the_in_tree_argv_program_when_thoth_starts_in_another_directory()
     let cmd = format!("./bin/{name} {args}");
     add_check_as(&f, "local-tool", &cmd, "argv", &[]);
 
-    // The run's worktree holds a working program; the directory thoth is
-    // started in (the main repo) holds a decoy under the same relative path
-    // that fails if it is ever run.
     std::fs::create_dir_all(worktree.join("bin")).unwrap();
     std::fs::create_dir_all(f.repo_path().join("bin")).unwrap();
     let real = worktree.join("bin").join(name);
@@ -1155,13 +1010,6 @@ fn verify_runs_the_in_tree_argv_program_when_thoth_starts_in_another_directory()
     }
 }
 
-/// FLAKY-1: rewrites a program file the previous `verify` just ran. No Thoth
-/// process holds it once `verify` has returned, but on Windows a holder
-/// outside Thoth can still have it open without write sharing for a moment,
-/// and the write fails with ERROR_SHARING_VIOLATION (os error 32). So on
-/// Windows only that error is retried, every 100 ms for up to 30 s; any other
-/// error, or 32 still after 30 s, panics with the error. Elsewhere it is one
-/// plain write.
 #[cfg(any(windows, target_os = "linux"))]
 fn write_program_after_it_ran(path: &std::path::Path, bytes: &[u8]) {
     #[cfg(windows)]
@@ -1181,9 +1029,6 @@ fn write_program_after_it_ran(path: &std::path::Path, bytes: &[u8]) {
     std::fs::write(path, bytes).unwrap_or_else(|e| panic!("rewriting {} failed: {e}", path.display()));
 }
 
-/// AC13 (b): an argv check whose in-tree program path holds a space, written
-/// in double quotes, runs that file with its fingerprint matching; one byte
-/// changed in the file is then refused as an `exe=` change.
 #[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn verify_runs_a_quoted_argv_program_whose_path_has_a_space() {
@@ -1215,7 +1060,6 @@ fn verify_runs_a_quoted_argv_program_whose_path_has_a_space() {
         std::fs::canonicalize(&real).unwrap()
     );
 
-    // one byte changed in the program: refused as an exe= change
     let mut bytes = std::fs::read(&real).unwrap();
     bytes.push(b'\n');
     write_program_after_it_ran(&real, &bytes);
@@ -1224,9 +1068,6 @@ fn verify_runs_a_quoted_argv_program_whose_path_has_a_space() {
     assert!(err.contains("exe="), "{v:#}");
 }
 
-/// AC13: an `argv` line whose double quote is never closed is refused by
-/// `checks add` (exit 1, nothing written) and, for a row that got into
-/// state.db some other way, by `verify`.
 #[test]
 fn an_argv_check_with_an_unclosed_quote_is_refused_by_add_and_verify() {
     let f = common::fixture();
@@ -1260,10 +1101,6 @@ fn an_argv_check_with_an_unclosed_quote_is_refused_by_add_and_verify() {
     assert_eq!(row["detail"]["inputs_checked"], false);
 }
 
-/// AC10 (3): a `cmd` check naming a program on PATH must never run a
-/// same-named batch file a worker left in the check's cwd - cmd.exe would
-/// otherwise look there first while the fingerprint pinned the PATH program.
-/// Control: without the decoy the check runs normally.
 #[cfg(windows)]
 #[test]
 fn verify_never_runs_a_same_named_batch_file_from_a_cmd_checks_cwd() {
@@ -1271,8 +1108,6 @@ fn verify_never_runs_a_same_named_batch_file_from_a_cmd_checks_cwd() {
     let (task_id, run_id, _, worktree) = settled_run(&f, common::Fixture::SPEC);
     add_check_as(&f, "host", "hostname", "cmd", &[]);
     approve(&f, None);
-    // Some hosts (Claude Code among them) already export the variable that
-    // stops cmd.exe searching its cwd; thoth must not rely on that.
     let verify_clean_env = || {
         let a = f
             .cmd()
@@ -1283,11 +1118,9 @@ fn verify_never_runs_a_same_named_batch_file_from_a_cmd_checks_cwd() {
         json_of(a.get_output().stdout.clone())
     };
 
-    // control: no decoy, the real hostname.exe runs
     let v = verify_clean_env();
     assert_eq!(v["results"][0]["exit_code"], 0, "{v:#}");
 
-    // the decoy: an untracked hostname.bat in the check's cwd
     std::fs::write(worktree.join("hostname.bat"), "@echo x> marker.txt\r\n@exit /b 0\r\n").unwrap();
     let v = verify_clean_env();
     assert!(
@@ -1299,10 +1132,6 @@ fn verify_never_runs_a_same_named_batch_file_from_a_cmd_checks_cwd() {
     assert_eq!(row["detail"]["fingerprint_ok"], true);
 }
 
-/// AC10 (3), the other shells: none of them searches the check's cwd by
-/// itself, but a relative PATH entry (`.`) would make every one of them do so.
-/// With `.` first on thoth's PATH and a same-named decoy in the cwd, each
-/// shell this platform has still runs the approved PATH program.
 #[test]
 fn verify_ignores_a_relative_path_entry_for_every_shell() {
     let f = common::fixture();
@@ -1346,16 +1175,12 @@ fn verify_ignores_a_relative_path_entry_for_every_shell() {
     assert!(!worktree.join("marker.txt").exists(), "a decoy in the cwd ran: {v:#}");
 }
 
-/// AC10 (4): `--at-base` compares against the approval's own hex (current
-/// shell/cmd/cwd + current exe + the approved input lines), so an approval
-/// whose stored fingerprint no longer matches is refused there too.
 #[test]
 fn verify_at_base_refuses_when_the_approved_fingerprint_does_not_match() {
     let f = common::fixture();
     let (task_id, run_id, _, _) = settled_run(&f, common::Fixture::SPEC);
     add_check(&f, "ok", &script("ex", "0"));
     approve(&f, None);
-    // untampered: the baseline run goes ahead
     verify(&f, &run_id, &["--at-base"], true);
 
     let hex: String = f
@@ -1390,14 +1215,6 @@ fn verify_at_base_refuses_when_the_approved_fingerprint_does_not_match() {
     assert_eq!(row["detail"]["inputs_checked"], false);
 }
 
-// ---------------------------------------------------------------------------
-// AC11: what runs is the file that was fingerprinted. Every test here plants a
-// file that writes a marker if it ever runs, next to (or ahead of) the file the
-// approval pinned, and asserts after `verify` that the marker does not exist.
-
-/// `verify RUN --json` with extra environment, never inheriting the variable
-/// that stops cmd.exe searching its cwd (thoth must not rely on the host
-/// having set it).
 fn verify_env(
     f: &common::Fixture,
     run_id: &str,
@@ -1415,7 +1232,6 @@ fn verify_env(
     json_of(a.get_output().stdout.clone())
 }
 
-/// `checks approve --json [--run RUN]` with extra environment.
 fn approve_env(f: &common::Fixture, run: Option<&str>, envs: &[(&str, &std::ffi::OsStr)]) {
     let mut c = f.cmd();
     for (k, v) in envs {
@@ -1428,7 +1244,6 @@ fn approve_env(f: &common::Fixture, run: Option<&str>, envs: &[(&str, &std::ffi:
     c.assert().success();
 }
 
-/// The `exe.path` a check's approval pinned.
 fn approved_exe_path(f: &common::Fixture, id: &str) -> String {
     let detail: String = f
         .state_conn()
@@ -1438,29 +1253,21 @@ fn approved_exe_path(f: &common::Fixture, id: &str) -> String {
     v["exe"]["path"].as_str().unwrap().to_string()
 }
 
-/// A batch file that writes `marker` (absolute) when it runs.
 #[cfg(windows)]
 fn marker_batch(marker: &std::path::Path) -> String {
     format!("@echo x> \"{}\"\r\n@exit /b 0\r\n", marker.display())
 }
 
-/// A PowerShell script that writes `marker` (absolute) when it runs.
 #[cfg(windows)]
 fn marker_ps1(marker: &std::path::Path) -> String {
     format!("Set-Content -LiteralPath '{}' -Value x\r\nexit 0\r\n", marker.display())
 }
 
-/// A real PE (`fake-codex`) that appends to `$FAKE_CODEX_ARGS_LOG` as soon as
-/// it runs, whatever its arguments; the marker is that log file.
 #[cfg(windows)]
 fn place_marker_pe(dest: &std::path::Path) {
     std::fs::copy(env!("CARGO_BIN_EXE_fake-codex"), dest).unwrap();
 }
 
-/// AC11 (a): Rust's `Command` on Windows tries `<path>.exe` first for a path
-/// that does not end in `.exe`, so an argv program that resolves to anything
-/// but an `.exe` is refused - otherwise a `tool.exe` (or `tool.cmd.exe`) the
-/// worker adds next to it would run while `fingerprint_ok` stays true.
 #[cfg(windows)]
 #[test]
 fn verify_exe_argv_refuses_a_program_windows_would_swap_for_a_dot_exe() {
@@ -1468,14 +1275,12 @@ fn verify_exe_argv_refuses_a_program_windows_would_swap_for_a_dot_exe() {
     let (task_id, run_id, _, worktree) = settled_run(&f, common::Fixture::SPEC);
     let bin = worktree.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    // pinned: an extensionless program and a batch file named in full
     std::fs::copy(env!("CARGO_BIN_EXE_thoth"), bin.join("tool")).unwrap();
     std::fs::write(bin.join("tool2.cmd"), "@exit /b 0\r\n").unwrap();
     add_check_as(&f, "bare", "./bin/tool --help", "argv", &[]);
     add_check_as(&f, "named-cmd", "./bin/tool2.cmd", "argv", &[]);
     approve(&f, Some(&run_id));
 
-    // the worker's additions, each of which Windows would run instead
     place_marker_pe(&bin.join("tool.exe"));
     place_marker_pe(&bin.join("tool2.cmd.exe"));
     let marker = f.home_path().join("argv-hijack.log");
@@ -1491,10 +1296,6 @@ fn verify_exe_argv_refuses_a_program_windows_would_swap_for_a_dot_exe() {
     assert_eq!(verify_rows(&f, &task_id, "verify: ").len(), 2);
 }
 
-/// AC11 (b)(i): a `cmd` check naming an in-tree program must write its
-/// extension. cmd.exe never runs an extensionless file and tries PATHEXT in
-/// order (`.COM`, `.EXE`, `.BAT`, `.CMD`, ...), so `.\tool` approved while only
-/// `tool.cmd` existed would run a `tool.bat` added later.
 #[cfg(windows)]
 #[test]
 fn verify_exe_cmd_refuses_an_in_tree_program_without_its_extension() {
@@ -1513,9 +1314,6 @@ fn verify_exe_cmd_refuses_an_in_tree_program_without_its_extension() {
     assert!(v["results"][0]["exit_code"].is_null());
 }
 
-/// AC11 (b)(ii): with the extension written, cmd.exe runs exactly that file
-/// (probed on Windows 11: `.\tool.cmd` beside `tool.com`, `tool.cmd.bat` and
-/// `tool.cmd.com` still runs `tool.cmd`), so none of those planted files runs.
 #[cfg(windows)]
 #[test]
 fn verify_exe_cmd_runs_exactly_the_named_in_tree_file() {
@@ -1534,9 +1332,6 @@ fn verify_exe_cmd_runs_exactly_the_named_in_tree_file() {
     assert!(!marker.exists(), "a planted file ran instead of tool.cmd: {v:#}");
 }
 
-/// AC11 (b)(iii): for a bare name, the `exe=` line pins what cmd.exe runs -
-/// in one PATH directory holding `tool.com` and `tool.exe`, that is the
-/// `.com` - and verify runs exactly that file.
 #[cfg(windows)]
 #[test]
 fn verify_exe_cmd_pins_and_runs_the_com_before_the_exe_on_path() {
@@ -1571,9 +1366,6 @@ fn verify_exe_cmd_pins_and_runs_the_com_before_the_exe_on_path() {
     assert_eq!(row["detail"]["fingerprint_ok"], true);
 }
 
-/// AC11 (c): a powershell check naming a program on PATH never runs a
-/// same-named `.bat`, `.cmd`, `.ps1`, `.exe` or `.com` from its cwd
-/// (PowerShell does not search the current directory for commands).
 #[cfg(windows)]
 #[test]
 fn verify_exe_powershell_never_runs_a_same_named_file_from_the_cwd() {
@@ -1593,8 +1385,6 @@ fn verify_exe_powershell_never_runs_a_same_named_file_from_the_cwd() {
     assert!(!marker.exists(), "powershell ran a file from the check's cwd: {v:#}");
 }
 
-/// AC11 (c), as (b)(i): an in-tree powershell program must be named with its
-/// extension; PowerShell resolves `.\tool` to `tool.ps1` before `tool.exe`.
 #[cfg(windows)]
 #[test]
 fn verify_exe_powershell_refuses_an_in_tree_program_without_its_extension() {
@@ -1612,9 +1402,6 @@ fn verify_exe_powershell_refuses_an_in_tree_program_without_its_extension() {
     assert!(err.contains("extension"), "{err}");
 }
 
-/// AC11 (c), as (b)(iii): for a bare name the `exe=` line pins what
-/// PowerShell runs - `tool.ps1` ahead of `tool.exe` in the same PATH
-/// directory - and verify runs exactly that file.
 #[cfg(windows)]
 #[test]
 fn verify_exe_powershell_pins_and_runs_the_ps1_before_the_exe_on_path() {
@@ -1642,13 +1429,9 @@ fn verify_exe_powershell_pins_and_runs_the_ps1_before_the_exe_on_path() {
     assert!(ran.exists(), "verify did not run the pinned ac11pstool.ps1: {v:#}");
     let row = verify_rows(&f, &task_id, "verify: ").pop().unwrap();
     assert_eq!(row["detail"]["fingerprint_ok"], true);
-    // AC14 (g)(10): the file handed to PowerShell is the one pinned
     assert_program_is(&row, &dir.path().join("ac11pstool.ps1"));
 }
 
-/// AC11 (d), Linux: `sh`, `bash` and `argv` run an in-tree `./tool` as the
-/// named file - no extension is ever appended, and a `.` on PATH is dropped -
-/// so a planted `tool.sh`, `tool.exe` or same-named PATH decoy never runs.
 #[cfg(target_os = "linux")]
 #[test]
 fn verify_exe_sh_bash_and_argv_run_the_in_tree_program_that_was_pinned() {
@@ -1682,14 +1465,6 @@ fn verify_exe_sh_bash_and_argv_run_the_in_tree_program_that_was_pinned() {
     assert!(!marker.exists(), "a planted file ran: {v:#}");
 }
 
-// ---------------------------------------------------------------------------
-// AC12 (b): a shell check's program is a plain word. The fingerprint takes the
-// first whitespace-separated word as the program; a shell would read quotes in
-// it and run another file. `checks add` refuses such a command, and a row that
-// got into state.db some other way is refused by verify.
-
-/// `checks add` with `cmd` in `shell`: expects exit 1 with the plain-word
-/// message, and no row written.
 fn add_refused_as_not_plain(f: &common::Fixture, cmd: &str, shell: &str) {
     let a = f
         .cmd()
@@ -1710,8 +1485,6 @@ fn add_refused_as_not_plain(f: &common::Fixture, cmd: &str, shell: &str) {
     assert_eq!(n, 0, "checks add wrote a row it refused");
 }
 
-/// Approves check `quoted` with `cmd` in `shell`, written straight into
-/// state.db (as only a direct write could), with `envs` for the approval.
 fn approve_quoted_row(
     f: &common::Fixture,
     cmd: &str,
@@ -1725,7 +1498,6 @@ fn approve_quoted_row(
     approve_env(f, None, envs);
 }
 
-/// Runs `verify RUN --json` with `envs` and asserts the plain-word refusal.
 fn assert_verify_refuses_not_plain(
     f: &common::Fixture,
     task_id: &str,
@@ -1758,8 +1530,6 @@ fn verify_exe_cmd_refuses_a_quoted_program_word() {
     let (task_id, run_id, _, _) = settled_run(&f, common::Fixture::SPEC);
     add_refused_as_not_plain(&f, r#""my tool" arg"#, "cmd");
 
-    // `my tool.bat` on PATH: what cmd.exe runs for `"my tool" arg`, while the
-    // fingerprint looked for a program named `my`.
     let dir = tempfile::tempdir().unwrap();
     let marker = f.home_path().join("quoted-cmd.marker");
     std::fs::write(dir.path().join("my tool.bat"), marker_batch(&marker)).unwrap();
@@ -1786,18 +1556,8 @@ fn verify_exe_sh_refuses_a_quoted_program_word() {
     assert_verify_refuses_not_plain(&f, &task_id, &run_id, &[], &marker);
 }
 
-// ---------------------------------------------------------------------------
-// AC14: a shell check is one program and plain arguments, and the program is
-// the absolute path the fingerprint resolved, handed to the shell by thoth.
-// The shell never looks the program's word up itself, so no splitting,
-// escaping, built-in, alias or PATHEXT rule of its own can pick another file.
-
-/// The fixed part of AC14 (a)'s refusal.
 const NOT_PLAIN: &str = "a shell check must be one program and plain arguments";
 
-/// Puts check `id` (`cmd` in `shell`, cwd `.`) straight into state.db - the
-/// way only a direct write can, for a command `checks add` refuses - and
-/// approves it from the run's worktree with `envs`.
 #[cfg(windows)]
 fn put_approved_row(
     f: &common::Fixture,
@@ -1817,14 +1577,12 @@ fn put_approved_row(
     approve_env(f, Some(run_id), envs);
 }
 
-/// `dirs` ahead of this process's own PATH.
 fn path_with_first(dirs: &[&std::path::Path]) -> std::ffi::OsString {
     let mut entries: Vec<std::path::PathBuf> = dirs.iter().map(|d| d.to_path_buf()).collect();
     entries.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
     std::env::join_paths(entries).unwrap()
 }
 
-/// The newest `verify: ` evidence row for check `id`.
 fn newest_row_for(f: &common::Fixture, task_id: &str, id: &str) -> serde_json::Value {
     verify_rows(f, task_id, "verify: ")
         .into_iter()
@@ -1833,7 +1591,6 @@ fn newest_row_for(f: &common::Fixture, task_id: &str, id: &str) -> serde_json::V
         .unwrap_or_else(|| panic!("no verify row for {id}"))
 }
 
-/// Asserts that a row's `detail.program` is an absolute path naming `want`.
 fn assert_program_is(row: &serde_json::Value, want: &std::path::Path) {
     let program = row["detail"]["program"]
         .as_str()
@@ -1846,9 +1603,6 @@ fn assert_program_is(row: &serde_json::Value, want: &std::path::Path) {
     );
 }
 
-/// AC14 (g)(2): cmd drops `^` from `.\to^ol.cmd` and would run `tool.cmd`;
-/// the grammar refuses `^` before anything resolves or runs, in `verify` (a
-/// row already in state.db) and in `checks add`.
 #[cfg(windows)]
 #[test]
 fn ac14_a_caret_in_a_cmd_check_is_refused_by_verify_and_by_add() {
@@ -1892,8 +1646,6 @@ fn ac14_a_caret_in_a_cmd_check_is_refused_by_verify_and_by_add() {
     assert_eq!(count_checks(), rows_before, "checks add changed the number of checks rows");
 }
 
-/// AC14 (g)(3): cmd would split `.\x/tool.cmd` at the `/` and run `x.bat`;
-/// thoth hands it the pinned `x\tool.cmd` instead.
 #[cfg(windows)]
 #[test]
 fn ac14_cmd_runs_the_pinned_program_not_a_split_of_its_path() {
@@ -1918,8 +1670,6 @@ fn ac14_cmd_runs_the_pinned_program_not_a_split_of_its_path() {
     assert_program_is(&row, &real);
 }
 
-/// AC14 (g)(4): `call` is a cmd built-in, not a program; a check naming it
-/// is refused rather than handed to cmd with the program it would call.
 #[cfg(windows)]
 #[test]
 fn ac14_a_cmd_built_in_carrying_another_program_is_refused() {
@@ -1940,8 +1690,6 @@ fn ac14_a_cmd_built_in_carrying_another_program_is_refused() {
     assert_eq!(row["detail"]["inputs_checked"], false, "{row:#}");
 }
 
-/// AC14 (g)(5): cmd reads a word starting `echo.` as its built-in echo; the
-/// pinned `echo.cmd` on PATH is what must run.
 #[cfg(windows)]
 #[test]
 fn ac14_a_cmd_program_named_like_a_built_in_runs_the_pinned_file() {
@@ -1961,8 +1709,6 @@ fn ac14_a_cmd_program_named_like_a_built_in_runs_the_pinned_file() {
     assert_program_is(&newest_row_for(&f, &task_id, "echo-file"), &real);
 }
 
-/// AC14 (g)(6): PowerShell resolves `sort` to its alias Sort-Object; the
-/// pinned `sort.ps1` on PATH is what must run.
 #[cfg(windows)]
 #[test]
 fn ac14_a_powershell_program_named_like_an_alias_runs_the_pinned_file() {
@@ -1986,8 +1732,6 @@ fn ac14_a_powershell_program_named_like_an_alias_runs_the_pinned_file() {
     assert_program_is(&newest_row_for(&f, &task_id, "sort-file"), &real);
 }
 
-/// AC14 (g)(7): absolute paths with a space, `&`, `^`, `'`, parentheses and
-/// a literal `%PATH%` all run, through cmd and through PowerShell.
 #[cfg(windows)]
 #[test]
 fn ac14_programs_whose_paths_hold_special_characters_run() {
@@ -2041,10 +1785,6 @@ fn ac14_programs_whose_paths_hold_special_characters_run() {
     }
 }
 
-/// AC14 (g)(8): what Windows would not run as the pinned file itself is
-/// refused: a `.vbs` (cmd), an extensionless file (powershell), a batch file
-/// (powershell: use shell cmd), and a path PowerShell's `&` would read as a
-/// wildcard. Control: an in-tree `.ps1` runs.
 #[cfg(windows)]
 #[test]
 fn ac14_files_windows_would_not_run_as_themselves_are_refused() {
@@ -2104,8 +1844,6 @@ fn ac14_files_windows_would_not_run_as_themselves_are_refused() {
     assert!(control_marker.exists(), "check.ps1 did not write its marker: {v:#}");
 }
 
-/// AC14 (g)(9), Linux: `test` is an sh/bash built-in; the pinned `test`
-/// script first on PATH is what must run. And `exit` is no program at all.
 #[cfg(target_os = "linux")]
 #[test]
 fn ac14_sh_and_bash_run_the_pinned_program_not_a_built_in() {
@@ -2144,15 +1882,10 @@ fn ac14_sh_and_bash_run_the_pinned_program_not_a_built_in() {
     assert_eq!(row["detail"]["inputs_checked"], false, "{row:#}");
 }
 
-/// AC15 (1): a blank `--cmd` for cmd, powershell, sh or bash gets AC14 (a)'s
-/// refusal from `checks add`, exactly as `verify` words it for a stored row;
-/// only argv keeps `--cmd must not be blank`. Nothing is written either way.
 #[test]
 fn ac15_checks_add_with_a_blank_cmd_is_refused_in_the_shell_grammar_wording() {
     let f = common::fixture();
     f.cmd().arg("init").assert().success();
-    // `checks add` has no platform check, so all four shells reach the grammar
-    // refusal on both platforms.
     let list_checks = || {
         let list = f.cmd().args(["checks", "list", "--json"]).assert().success();
         let v: serde_json::Value = serde_json::from_slice(&list.get_output().stdout).unwrap();
@@ -2185,7 +1918,6 @@ fn ac15_checks_add_with_a_blank_cmd_is_refused_in_the_shell_grammar_wording() {
     let text = String::from_utf8_lossy(&a.get_output().stderr).to_string();
     assert!(text.contains("--cmd must not be blank"), "{text}");
 
-    // the real `checks list --json` shows nothing was added
     let after = list_checks();
     assert_eq!(after.0, before, "{:#}", after.1);
     assert!(!after.1.to_string().contains("\"blank\""), "{:#}", after.1);
@@ -2197,8 +1929,6 @@ fn ac15_checks_add_with_a_blank_cmd_is_refused_in_the_shell_grammar_wording() {
     assert_eq!(n, 0, "checks add wrote a row it refused");
 }
 
-/// A folder under the fixture's home (outside the repo and every worktree)
-/// holding the program `pinme`, a copy of the stand-in binary `src`.
 fn pinme_dir(f: &common::Fixture, src: &str) -> std::path::PathBuf {
     let dir = f.home_path().join("bin");
     std::fs::create_dir_all(&dir).unwrap();
@@ -2212,18 +1942,14 @@ fn pinme_dir(f: &common::Fixture, src: &str) -> std::path::PathBuf {
     dir
 }
 
-/// `--exe-pin path`: verify still runs a check whose program's bytes changed
-/// (the hash-pinned twin is refused) and says how it was pinned.
 #[test]
 fn verify_runs_a_path_only_check_after_its_program_changed_and_says_so() {
     let f = common::fixture();
-    // 1.
     let (task_id, run_id, _, _) = settled_run(&f, common::Fixture::SPEC);
     let bin = pinme_dir(&f, env!("CARGO_BIN_EXE_fake-claude"));
     let mut dirs = vec![bin.clone()];
     dirs.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
     let path = std::env::join_paths(dirs).unwrap();
-    // 2.
     f.cmd()
         .env("PATH", &path)
         .args(["checks", "add", "byhash", "--cmd", "pinme --version", "--shell", "argv"])
@@ -2235,9 +1961,7 @@ fn verify_runs_a_path_only_check_after_its_program_changed_and_says_so() {
         .assert()
         .success();
     f.cmd().env("PATH", &path).args(["checks", "approve", "--reason", "test approval", "--json"]).assert().success();
-    // 3.
     pinme_dir(&f, env!("CARGO_BIN_EXE_fake-codex"));
-    // 4.
     let out = f
         .cmd()
         .env("PATH", &path)
@@ -2261,7 +1985,6 @@ fn verify_runs_a_path_only_check_after_its_program_changed_and_says_so() {
     assert_eq!(results[1]["exit_code"], 0, "{v:#}");
     assert!(results[1]["error"].is_null(), "{v:#}");
     assert_eq!(results[1]["exe_pin"], "path", "{v:#}");
-    // 5.
     let rows = verify_rows(&f, &task_id, "verify: ");
     assert_eq!(rows.len(), 2, "{rows:#?}");
     let by = |id: &str| rows.iter().find(|r| r["detail"]["check_id"] == id).unwrap().clone();
@@ -2273,7 +1996,6 @@ fn verify_runs_a_path_only_check_after_its_program_changed_and_says_so() {
     let h = by("byhash");
     assert_eq!(h["detail"]["fingerprint_ok"], false, "{h:#}");
     assert_eq!(h["detail"]["exe_pin"], "hash", "{h:#}");
-    // 6.
     let out = f
         .cmd()
         .env("PATH", &path)
@@ -2288,7 +2010,6 @@ fn verify_runs_a_path_only_check_after_its_program_changed_and_says_so() {
     assert_eq!(dry("bypath")["fingerprint_ok"], true, "{v:#}");
     assert_eq!(dry("bypath")["exe_pin"], "path", "{v:#}");
     assert_eq!(dry("byhash")["would_refuse"], true, "{v:#}");
-    // 7.
     let out = f.cmd().env("PATH", &path).args(["verify", &run_id]).assert().get_output().stdout.clone();
     let human = String::from_utf8(out).unwrap();
     let line = human.lines().find(|l| l.contains("bypath: pinme --version")).expect(&human);

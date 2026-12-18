@@ -4,7 +4,6 @@ fn default_cwd() -> String {
     ".".to_string()
 }
 
-/// v6 section 10.4 `.agent/result.json`, the worker's only reporting channel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerResult {
     #[serde(default)]
@@ -25,14 +24,10 @@ pub struct WorkerClaim {
     pub text: String,
     #[serde(default)]
     pub evidence: Vec<String>,
-    /// RES-1a: where a `research` claim comes from. Required (non-empty) on a
-    /// `research` claim and forbidden (must be empty) on every other kind.
     #[serde(default)]
     pub sources: Vec<ClaimSource>,
 }
 
-/// One source of a `research` claim: a page the worker actually opened and a
-/// verbatim excerpt of it that supports the claim.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimSource {
     pub url: String,
@@ -46,10 +41,6 @@ pub struct VerificationRequest {
     pub cwd: String,
 }
 
-/// v6 section 10.5 comments the claims.kind vocabulary. `protected_change`
-/// (P7-2) declares one modified or deleted protected file; optional since
-/// LEAN-1 (the diff evidence lists them; ingest rule 6 is retired).
-/// `research` (RES-1a) is a sourced factual claim; see `RESEARCH_CLAIM_KIND`.
 pub const CLAIM_KINDS: [&str; 6] = [
     "test_result",
     "doc_reference",
@@ -58,12 +49,8 @@ pub const CLAIM_KINDS: [&str; 6] = [
     crate::protected::CLAIM_KIND,
     RESEARCH_CLAIM_KIND,
 ];
-/// The claim kind that carries `sources`; a research task's completed delivery
-/// needs at least one (ingest rule 7).
 pub const RESEARCH_CLAIM_KIND: &str = "research";
-/// URL schemes a research source may use, compared case-insensitively.
 const SOURCE_URL_SCHEMES: [&str; 3] = ["http://", "https://", "file://"];
-/// The worker may only declare these outcomes; anything else is UNVERIFIED.
 pub const RESULT_STATUSES: [&str; 2] = ["completed", "blocked"];
 
 #[derive(Debug, thiserror::Error)]
@@ -76,14 +63,8 @@ pub enum ResultError {
     TaskIdMismatch { expected: String, got: String },
     #[error("result.json status must be completed or blocked, got '{0}'")]
     BadStatus(String),
-    /// CLAIMKIND-1: the second sentence tells the worker which kind a note, a
-    /// decision or a finding takes, so a re-dispatch quoting this reason does
-    /// not move the claim to `research`.
     #[error("result.json claim kind must be one of test_result/doc_reference/completion/behavior/protected_change/research, got '{0}'. For a note, a decision or a finding use the kind behavior or completion; research is only for a research task and needs sources.")]
     BadClaimKind(String),
-    /// `claim` is 1-based, like every other per-claim message in ingest.
-    /// CLAIMKIND-1: the second sentence is for a worker of a code task that
-    /// reached for `research`.
     #[error("result.json claim {claim} is kind research but its 'sources' is empty. On a task that is not a research task, use the kind behavior or completion instead.")]
     ResearchWithoutSources { claim: usize },
     #[error("result.json claim {claim} source {source_no}: 'url' must start with http://, https:// or file:// and contain no whitespace, got '{url}'")]
@@ -98,9 +79,6 @@ pub enum ResultError {
     SourcesOnNonResearchClaim { claim: usize, kind: String },
 }
 
-/// Whether `url` is acceptable as a research source: after trimming, it
-/// starts with `http://`, `https://` or `file://` (any case), has at least one
-/// character after that, and contains no whitespace or control characters.
 pub fn is_valid_source_url(url: &str) -> bool {
     let url = url.trim();
     let lower = url.to_ascii_lowercase();
@@ -210,7 +188,6 @@ mod tests {
 
     #[test]
     fn a_missing_task_id_field_is_rejected() {
-        // brief section 4 FAKE_SCENARIO=bad_result drops exactly this field
         let j = r#"{"status":"completed","summary":"s","claims":[]}"#;
         assert!(matches!(
             parse_result(j, TASK),
@@ -220,8 +197,6 @@ mod tests {
 
     #[test]
     fn a_wrong_task_id_is_rejected_and_reports_both_values() {
-        // no interpolation here, so a plain literal - `format!` with no
-        // arguments would trip clippy::useless_format under -D warnings
         let j = r#"{"task_id":"OTHER","status":"completed","summary":"s"}"#;
         match parse_result(j, TASK) {
             Err(ResultError::TaskIdMismatch { expected, got }) => {
@@ -234,8 +209,6 @@ mod tests {
 
     #[test]
     fn a_blank_status_is_rejected() {
-        // #9 (final review): the branch exists but only had a blank-summary
-        // twin; a blank status must be rejected the same way.
         let j = format!(r#"{{"task_id":"{TASK}","status":"   ","summary":"s"}}"#);
         assert!(matches!(
             parse_result(&j, TASK),
@@ -273,7 +246,6 @@ mod tests {
         }
     }
 
-    /// P7-2 / AC4: `protected_change` is a claim kind.
     #[test]
     fn a_protected_change_claim_parses() {
         let j = format!(
@@ -290,8 +262,6 @@ mod tests {
     fn malformed_json_is_rejected() {
         assert!(matches!(parse_result("nope", TASK), Err(ResultError::Json(_))));
     }
-
-    // RES-1a AC6: research claims and their sources.
 
     fn with_claims(claims: &str) -> String {
         format!(r#"{{"task_id":"{TASK}","status":"completed","summary":"s","claims":{claims}}}"#)
@@ -403,7 +373,6 @@ mod tests {
             other => panic!("expected SourcesOnNonResearchClaim, got {other:?}"),
         }
         assert!(e.to_string().contains("'sources'"), "{e}");
-        // an explicitly empty list on another kind is fine
         let ok = with_claims(r#"[{"kind":"completion","text":"done","sources":[]}]"#);
         assert!(parse_result(&ok, TASK).is_ok());
     }

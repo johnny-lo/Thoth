@@ -1,13 +1,3 @@
-//! What is left of S3-8 after RJ-1 removed the automatic pick: `auto` stays a
-//! reserved profile id, a recovered profile that a dispatch names keeps its
-//! status when the dispatch fails before the run row, and the optional
-//! `task_type` / `difficulty` labels. Always the fakes (`fake-claude`,
-//! `fake-codex`); nothing here reaches a network or a real harness.
-//!
-//! The quota readings are written straight into the databases the way
-//! tests/usage_recommend.rs does it; the small helpers below are copies of its
-//! (`at`, `epoch`), because that file is not a module.
-
 mod common;
 
 use common::Fixture;
@@ -19,8 +9,6 @@ use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
 
 const CODEX_MODEL: &str = "gpt-5.6-luna";
 
-// --- copied from tests/usage_recommend.rs ----------------------------------
-
 fn at(delta: Duration) -> String {
     (OffsetDateTime::now_utc() + delta)
         .format(&Rfc3339)
@@ -31,10 +19,6 @@ fn epoch(delta: Duration) -> i64 {
     (OffsetDateTime::now_utc() + delta).unix_timestamp()
 }
 
-// --- fixtures ----------------------------------------------------------------
-
-/// The `models_cache.json` shape tests/usage_recommend.rs writes, with one
-/// model whose slug is exactly `CODEX_MODEL`.
 fn write_codex_cache(cfg: &Path) {
     fs::write(
         cfg.join("models_cache.json"),
@@ -44,9 +28,6 @@ fn write_codex_cache(cfg: &Path) {
     .unwrap();
 }
 
-/// Parks `profile` the way tests/usage_recommend.rs's `parked_fixture` does
-/// for its recovered case: `rate_limited` two hours ago, then a 99% reading
-/// whose window reset half an hour ago.
 fn park_and_reset(f: &Fixture, profile: &str) {
     let g = f.global_conn();
     g.execute(
@@ -115,8 +96,6 @@ fn create_task_with(f: &Fixture, spec: &Value) -> String {
     f.create_task(&spec.to_string()).0
 }
 
-// (d) -------------------------------------------------------------------------
-
 #[test]
 fn a_recovered_profile_keeps_its_status_when_the_dispatch_fails_before_the_run_row() {
     let f = init();
@@ -134,8 +113,6 @@ fn a_recovered_profile_keeps_its_status_when_the_dispatch_fails_before_the_run_r
     let runs = count(&f, "runs");
     let events = count(&f, "events");
 
-    // the codex login check fails after the model and effort checks, before
-    // any write
     let out = envd(&f, "ok", &task_id)
         .env("FAKE_CODEX_LOGGED_OUT", "1")
         .args([
@@ -151,8 +128,6 @@ fn a_recovered_profile_keeps_its_status_when_the_dispatch_fails_before_the_run_r
     assert_eq!(count(&f, "runs"), runs);
     assert_eq!(count(&f, "events"), events);
 }
-
-// (f) -------------------------------------------------------------------------
 
 #[test]
 fn f_profile_add_auto_is_refused() {
@@ -197,8 +172,6 @@ fn profile_add_refuses_auto_in_any_letter_case() {
         .unwrap();
     assert_eq!(profiles, 0);
 }
-
-// (g) -------------------------------------------------------------------------
 
 #[test]
 fn g_a_task_type_of_coding_is_refused_by_task_create_and_null_is_accepted() {
@@ -249,7 +222,6 @@ fn update_spec_refuses_a_bad_difficulty_and_events_carry_the_labels() {
     assert_eq!(created["task_type"], "docs", "{created}");
     assert_eq!(created["difficulty"], "low", "{created}");
 
-    // update-spec is allowed from `unverified`; put the task there directly
     f.state_conn()
         .execute("UPDATE tasks SET status = 'unverified' WHERE task_id = ?1", [&task_id])
         .unwrap();

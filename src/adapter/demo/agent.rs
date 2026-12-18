@@ -1,25 +1,3 @@
-//! `thoth demo-agent`: the scripted worker and reviewer of `thoth demo`'s
-//! round, started by the runner for a run of the `demo` harness. It reads the
-//! prompt on stdin, as Claude Code does, and plays the role the prompt names:
-//!
-//! - the worker writes stream-json on stdout, runs each command itself and
-//!   reports it through `thoth hook` (the hook command of the run's
-//!   `--settings` file) before and after, waits until the runner has listed
-//!   them in `.agent/evidence-index.json`, then writes `.agent/result.json`
-//!   citing those codes. Attempt 1 gets the line wrong; a rework (the
-//!   prompt's `## Previous attempt was rejected`) runs the exact-line check
-//!   first, fixes the line and runs it again.
-//! - the reviewer reads the evidence only through `thoth evidence show`
-//!   (which records each open) and the file in its checkout, and writes
-//!   `.agent/review.json`. It decides from what it reads, never from the
-//!   attempt number: AC1 is met only when greeting.txt is exactly the line
-//!   and a command row of the run under review shows the exact-line check
-//!   exiting 0.
-//!
-//! It is a worker: it opens no database and never writes one. By hand (no
-//! THOTH_RUN_ID, or a state directory thoth demo did not make) it refuses
-//! before it reads or writes anything.
-
 use crate::process;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
@@ -35,19 +13,14 @@ pub struct Args {
     pub settings: Option<PathBuf>,
 }
 
-/// AC3: the refusal of a start by hand.
 pub const BY_HAND: &str = "demo-agent is started only by the runs of thoth demo; run thoth demo";
 
-/// The file, the line attempt 1 writes and the line AC1 asks for.
 pub const GREETING: &str = "greeting.txt";
 pub const WRONG_LINE: &str = "Hello Thoth!";
 pub const RIGHT_LINE: &str = "Hello, Thoth!";
 
-/// The note of attempt 1's unmet AC1.
 pub const NOTE: &str = "greeting.txt says Hello Thoth! without the comma that AC1 asks for (Hello, Thoth!)";
 
-/// One shell command of the script: the text the worker reports (and the
-/// evidence label) and the argv it runs.
 pub struct Step {
     pub label: &'static str,
     pub argv: &'static [&'static str],
@@ -58,10 +31,6 @@ pub const GREP: Step =
     Step { label: "git grep -n Hello -- greeting.txt", argv: &["git", "grep", "-n", "Hello", "--", "greeting.txt"] };
 pub const COMMIT_FIRST: Step =
     Step { label: "git commit -m \"Add greeting.txt\"", argv: &["git", "commit", "-m", "Add greeting.txt"] };
-/// The exact-line check: exit 0 only when greeting.txt holds the line itself.
-/// (Implementation change: the spec names `git grep -q -F -x "Hello, Thoth!"`,
-/// but git grep has no `-x` switch and exits 129 on it; the anchored pattern
-/// matches the whole line, so it exits 1 before the fix and 0 after it.)
 pub const EXACT: Step = Step {
     label: "git grep -q \"^Hello, Thoth!$\" -- greeting.txt",
     argv: &["git", "grep", "-q", "^Hello, Thoth!$", "--", "greeting.txt"],
@@ -69,12 +38,9 @@ pub const EXACT: Step = Step {
 pub const COMMIT_FIX: Step =
     Step { label: "git commit -m \"Add the missing comma\"", argv: &["git", "commit", "-m", "Add the missing comma"] };
 
-/// How the two prompts begin (`claude_code::build_prompt`,
-/// `claude_code::build_review_prompt`).
 const WORKER_HEAD: &str = "You are an implementer";
 const REVIEWER_HEAD: &str = "You are an independent reviewer";
 
-/// How long the worker waits for the runner to list its commands.
 const INDEX_WAIT: Duration = Duration::from_secs(60);
 
 pub fn run(args: Args) -> Result<i32> {
@@ -111,9 +77,6 @@ pub fn run(args: Args) -> Result<i32> {
     }
 }
 
-// ---------------------------------------------------------------- stream
-
-/// Claude Code's stream-json, the lines the runner reads.
 struct Stream {
     session: String,
     cwd: String,
@@ -145,7 +108,6 @@ impl Stream {
         self.assistant(json!({"type": "text", "text": text}));
     }
 
-    /// A tool call; returns its id.
     fn tool_use(&mut self, name: &str, input: Value) -> String {
         self.tools += 1;
         let id = format!("toolu_demo_{:03}", self.tools);
@@ -169,9 +131,6 @@ impl Stream {
     }
 }
 
-// ---------------------------------------------------------------- hooks
-
-/// The `command` hooks of one run's hook settings that match `Bash`, per event.
 struct Hooks {
     events: Vec<(String, Vec<String>)>,
 }
@@ -199,8 +158,6 @@ impl Hooks {
         Ok(Hooks { events })
     }
 
-    /// Runs every hook of `event` with `payload` on stdin, as Claude Code
-    /// does, and waits for each.
     fn fire(&self, event: &str, mut payload: Value) {
         payload["hook_event_name"] = json!(event);
         let body = payload.to_string();
@@ -222,15 +179,11 @@ impl Hooks {
     }
 }
 
-/// Whether a hook group's matcher selects the Bash tool: empty, `*`, `Bash`,
-/// or `Bash` among `|`-separated names.
 fn matches_bash(matcher: &str) -> bool {
     let m = matcher.trim();
     m.is_empty() || m == "*" || m.split('|').any(|t| t.trim() == "Bash")
 }
 
-/// A hook command split into words: blanks separate words, double quotes
-/// group (a Windows path keeps its backslashes).
 fn split_words(command: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut word = String::new();
@@ -259,15 +212,11 @@ fn split_words(command: &str) -> Vec<String> {
     words
 }
 
-// ---------------------------------------------------------------- worker
-
-/// One command the worker ran and its exit code.
 struct Ran {
     label: &'static str,
     exit_code: i64,
 }
 
-/// One row of `.agent/evidence-index.json`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 struct IndexRow {
     code: String,
@@ -283,8 +232,6 @@ fn read_index(cwd: &Path) -> Vec<IndexRow> {
         .unwrap_or_default()
 }
 
-/// The finding a rework folds into the worker's prompt: the first line under
-/// `Unmet acceptance criteria:` of `## Previous attempt was rejected`.
 fn folded_finding(prompt: &str) -> Option<String> {
     let section = prompt.split("\n## Previous attempt was rejected\n").nth(1)?;
     let section = section.split("\n## ").next().unwrap_or(section);
@@ -297,7 +244,6 @@ fn folded_finding(prompt: &str) -> Option<String> {
         .next()
 }
 
-/// The task id the prompt's result.json shape names.
 fn worker_task_id(prompt: &str) -> Option<String> {
     let at = prompt.find("{\"task_id\":\"")? + "{\"task_id\":\"".len();
     prompt[at..].split('"').next().map(str::to_string).filter(|t| !t.is_empty())
@@ -375,9 +321,6 @@ fn write_greeting(out: &mut Stream, cwd: &Path, line: &str) -> Result<()> {
     Ok(())
 }
 
-/// One Bash call as Claude Code makes it: the tool call on the stream, the
-/// `PreToolUse` hook, the command, then `PostToolUse` (exit 0) or
-/// `PostToolUseFailure` with `Exit code N` (anything else).
 fn bash(out: &mut Stream, hooks: &Hooks, cwd: &Path, step: &Step) -> Ran {
     let id = out.tool_use("Bash", json!({"command": step.label}));
     let base = json!({
@@ -413,9 +356,6 @@ fn bash(out: &mut Stream, hooks: &Hooks, cwd: &Path, step: &Step) -> Ran {
     Ran { label: step.label, exit_code }
 }
 
-/// The codes the runner gave the commands in `ran`, in order, once
-/// `.agent/evidence-index.json` lists every one of them (new rows only);
-/// `None` for a command still unlisted after `INDEX_WAIT`.
 fn wait_for_codes(cwd: &Path, before: &HashSet<String>, ran: &[Ran]) -> Vec<Option<String>> {
     let deadline = Instant::now() + INDEX_WAIT;
     loop {
@@ -440,14 +380,10 @@ fn wait_for_codes(cwd: &Path, before: &HashSet<String>, ran: &[Ran]) -> Vec<Opti
     }
 }
 
-// ---------------------------------------------------------------- reviewer
-
-/// What the reviewer read from its prompt.
 struct ReviewPrompt {
     task_id: String,
     thoth: String,
     criteria: Vec<String>,
-    /// The previous REJECT to mark: its id and the references of its findings.
     previous: Option<(String, Vec<String>)>,
 }
 
@@ -488,8 +424,6 @@ fn read_review_prompt(prompt: &str) -> Result<ReviewPrompt> {
     Ok(ReviewPrompt { task_id, thoth, criteria, previous })
 }
 
-/// `thoth evidence show CODE --json`, run as a Bash call: the run the code
-/// belongs to. Thoth records the open.
 fn open_code(out: &mut Stream, p: &ReviewPrompt, cwd: &Path, code: &str) -> Option<String> {
     let shown_as = format!("\"{}\" evidence show {code} --task {} --json", p.thoth, p.task_id);
     let id = out.tool_use("Bash", json!({"command": shown_as}));
@@ -506,7 +440,6 @@ fn open_code(out: &mut Stream, p: &ReviewPrompt, cwd: &Path, code: &str) -> Opti
     doc.and_then(|d| d["run_id"].as_str().map(str::to_string))
 }
 
-/// The commit the checkout is at.
 fn checkout_head(out: &mut Stream, cwd: &Path) -> Option<String> {
     let id = out.tool_use("Bash", json!({"command": "git rev-parse HEAD"}));
     let mut cmd = Command::new("git");
@@ -521,7 +454,6 @@ fn checkout_head(out: &mut Stream, cwd: &Path) -> Option<String> {
     head
 }
 
-/// greeting.txt holds exactly one line, `RIGHT_LINE`.
 fn holds_exactly(content: &str, line: &str) -> bool {
     let body = content.strip_suffix('\n').map(|b| b.strip_suffix('\r').unwrap_or(b)).unwrap_or(content);
     body == line
@@ -530,7 +462,6 @@ fn holds_exactly(content: &str, line: &str) -> bool {
 fn review(prompt: &str, cwd: &Path, out: &mut Stream) -> Result<String> {
     let p = read_review_prompt(prompt)?;
     let rows = read_index(cwd);
-    // The candidate is the checkout: its own diff row names the run under review.
     let head = checkout_head(out, cwd).unwrap_or_default();
     let is_head = |sha: &str| !sha.is_empty() && !head.is_empty() && head.starts_with(sha);
     let diff = rows
@@ -542,7 +473,6 @@ fn review(prompt: &str, cwd: &Path, out: &mut Stream) -> Result<String> {
     let of_this_run = |out: &mut Stream, row: &IndexRow| -> bool {
         under_review.is_some() && open_code(out, &p, cwd, &row.code) == under_review
     };
-    // The newest exact-line check of this run that exited 0, then any grep of it.
     let mut green = None;
     for row in rows.iter().rev().filter(|r| r.kind == "command" && r.label == EXACT.label && r.exit_code == Some(0)) {
         if of_this_run(out, row) {
@@ -663,6 +593,7 @@ mod tests {
             unmet: vec![format!("AC1: {NOTE} (evidence E002)")],
             extra_findings: vec![],
             advisory: vec![],
+            spec_rewrite: false,
         };
         let second =
             crate::adapter::claude_code::build_prompt("T1", &spec, Some(&rework), None, None, &[], &catalogue, false);

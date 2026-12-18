@@ -17,7 +17,6 @@ pub(super) fn run_worker_inner(
     let inputs = review_inputs::prepare_review_inputs(conn, repo_root, run, &prep)?;
     let built = prompt::build_run_prompt(conn, run, &prep, addenda, &inputs)?;
     let Some(launched) = attempts::launch_and_watch(paths, conn, repo_id, run, &prep, &inputs, built)? else {
-        // already settled by the DB poll give-up or the kill-wait deadline
         return Ok(());
     };
     let candidate = candidate::record_candidate(paths, conn, repo_id, repo_root, run, &prep, &launched);

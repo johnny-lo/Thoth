@@ -1,19 +1,10 @@
 use clap::{Parser, Subcommand};
 
-/// `dispatch --allowed-tools`'s default: Claude Code's tool names. An adapter
-/// with its own tool names may map exactly this string to its own list
-/// (`HarnessAdapter::implementer_allowed_tools`).
 pub const DEFAULT_ALLOWED_TOOLS: &str = "Bash,Read,Write,Edit,Glob,Grep";
 
-/// The closing paragraph of the top-level help (CLI-1): the four commands the
-/// main flow does not use are hidden from the Commands list but still work.
-/// Two lines, no indentation, so it cannot be read as part of the list.
 const HIDDEN_COMMANDS_NOTE: &str = "Not listed above, but they still work: submit, decision, transcript, records.\n\
 Run `thoth help COMMAND` for each one's help; they are documented in docs/adapter-usage.md.";
 
-// No Debug here, on `Command` or on `ConfigAction`: the parsed command line
-// can hold an API key pasted after (or instead of) KEY in `config set-secret`,
-// and no `{:?}` may print it.
 #[derive(Parser)]
 #[command(
     name = "thoth",
@@ -26,7 +17,6 @@ pub struct Cli {
     pub command: Command,
 }
 
-// No Debug: see `Cli`.
 #[derive(Subcommand)]
 pub enum Command {
     /// Read or change user settings.
@@ -157,7 +147,7 @@ pub enum Command {
         /// Open the page in the default browser afterwards.
         #[arg(long)]
         open: bool,
-        /// With --open: open the page at this section (today only `decision-table`).
+        /// With --open: open the page at this section (`decision-table` or `task-cost`).
         #[arg(long, requires = "open")]
         section: Option<String>,
         #[arg(long)]
@@ -181,9 +171,6 @@ pub enum Command {
     #[command(hide = true, name = "run-worker")]
     RunWorker {
         run: String,
-        /// Internal: set only by `process::ensure_supervised` on the copy it
-        /// re-runs inside a systemd unit (Linux), so that copy refuses rather
-        /// than re-running itself again if it still is not in one.
         #[arg(long, hide = true)]
         supervised: bool,
     },
@@ -260,6 +247,31 @@ pub enum Command {
         run: Option<String>,
         #[arg(long, value_parser = parse_duration_secs, default_value = "30m")]
         timeout: u64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Wait in the background until a watched pipeline stops or a notice opens; run it as a background command and act when it exits.
+    ///
+    /// Read-only. It looks at the events once a second and returns, exit 0, at
+    /// the first look that finds a `pipeline_stopped` or `notice_opened` event
+    /// after `--since` for the watched tasks (every task of the repository
+    /// without `--task`), or a running pipeline that stopped answering. With
+    /// nothing running and nothing found it returns at once with `idle` true.
+    /// At `--timeout` it exits 3 with `timed_out` true. Start it with the
+    /// `watch_since` of `pipeline start --json`, so a pipeline that stops
+    /// before the watch begins is still returned; the next watch starts from
+    /// this one's `last_seq`.
+    #[command(hide = true)]
+    Watch {
+        /// Task id or unique prefix; repeat for several. Without it, every task of the repository.
+        #[arg(long = "task", value_name = "TASK")]
+        tasks: Vec<String>,
+        /// Return events after this seq (a whole number, 0 or more); without it, the newest event when the watch starts.
+        #[arg(long, value_name = "SEQ", value_parser = clap::value_parser!(i64).range(0..))]
+        since: Option<i64>,
+        /// Give up after D (default 110m) and exit 3.
+        #[arg(long, value_name = "D", allow_hyphen_values = true)]
+        timeout: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -352,18 +364,43 @@ pub enum Command {
         #[command(subcommand)]
         action: PipelineAction,
     },
+    /// List the open notices of every registered repository: each pipeline stop that waits on the commander or the human, with what to decide and the commands to run.
+    ///
+    /// A notice opens when a pipeline stops waiting on someone and closes when a
+    /// new pipeline starts for its task, when the task is closed, or with
+    /// `thoth notices close NOTICE --reason TEXT`. Each open notice is also a
+    /// file THOTH_HOME/notices/NOTICE.json for other tools; the databases are
+    /// the record, and the folder is repaired at the next notice change of the
+    /// repository.
+    #[command(args_conflicts_with_subcommands = true)]
+    Notices {
+        #[command(subcommand)]
+        action: Option<NoticesAction>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Internal: the background process of one pipeline. Not part of the public surface.
     #[command(hide = true, name = "pipeline-run")]
     PipelineRun {
         pipeline: String,
-        /// Internal: set only on the copy `process::ensure_supervised` re-runs
-        /// inside a systemd unit (Linux).
         #[arg(long, hide = true)]
         supervised: bool,
     },
 }
 
-// No Debug: the reason may hold text the masker has not seen yet.
+#[derive(Subcommand)]
+pub enum NoticesAction {
+    /// Close one open notice (its id is the pipeline id), with the reason recorded in its notice_closed event.
+    Close {
+        notice: String,
+        /// Why nobody needs to act on it any more; required.
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 #[derive(Subcommand)]
 pub enum PipelineAction {
     /// Start the background pipeline for a code task that is queued, in_review, reject, unverified, interrupted or failed. Every choice is yours: Thoth walks your --implementer and --reviewer lists forward in order (never ranking, reordering or wrapping), reworks a REJECT on the next implementer entry and moves on from an entry that is ineligible, out of quota or interrupted. A list flag left out uses your stored default list (`thoth pipeline defaults set`) on a low or normal risk task.
@@ -375,6 +412,12 @@ pub enum PipelineAction {
         /// PROFILE:MODEL[:EFFORT]; repeatable, order and duplicates kept. Used in order from the first usable entry; one with the implementer run's model and effort is skipped. Left out: the stored default reviewer list (low or normal risk only).
         #[arg(long = "reviewer", value_name = "PROFILE:MODEL[:EFFORT]", allow_hyphen_values = true)]
         reviewers: Vec<String>,
+        /// PROFILE:MODEL[:EFFORT]; repeatable, order kept. When an important or high risk task has no implementer run and its current spec no APPROVE, the pipeline first runs `spec review start TASK --edit` on the first usable entry and waits; a quota or auth stop moves to the next entry. Left out: no spec review step.
+        #[arg(long = "spec-reviewer", value_name = "PROFILE:MODEL[:EFFORT]", allow_hyphen_values = true)]
+        spec_reviewers: Vec<String>,
+        /// PROFILE:MODEL[:EFFORT]; repeatable, order kept. When the spec review is a REVISE with edits, the pipeline runs `spec review confirm TASK` on the first usable entry; an APPROVE replaces the spec and the pipeline dispatches.
+        #[arg(long = "spec-author", value_name = "PROFILE:MODEL[:EFFORT]", allow_hyphen_values = true)]
+        spec_authors: Vec<String>,
         /// Skip an entry whose deciding quota window is at least N percent used (1 to 100; read from `thoth profile usage`, no refresh). Left out: only recommend's eligibility decides.
         #[arg(long = "quota-threshold", value_name = "N", allow_hyphen_values = true)]
         quota_threshold: Option<String>,
@@ -402,7 +445,7 @@ pub enum PipelineAction {
         #[arg(long)]
         json: bool,
     },
-    /// Create a code task from a spec file and start its pipeline in one command (the light path). Every input `task create` or `pipeline start` would refuse is refused before anything is created; an important or high risk spec is refused with the heavy-path commands (task create, spec review, pipeline start). Returns at once unless --wait is given.
+    /// Create a code task from a spec file and start its pipeline in one command (the light path). Every input `task create` or `pipeline start` would refuse is refused before anything is created; an important or high risk spec needs --spec-reviewer with --implementer and --reviewer as flags (the pipeline then runs the spec review first), and without --spec-reviewer it is refused with the heavy-path commands (task create, spec review, pipeline start). Returns at once unless --wait is given.
     New {
         /// The spec file, as for `task create -f`.
         #[arg(short = 'f', long = "file")]
@@ -419,6 +462,12 @@ pub enum PipelineAction {
         /// PROFILE:MODEL[:EFFORT]; repeatable, order and duplicates kept, as for `pipeline start`. Left out: the stored default reviewer list (low or normal risk only).
         #[arg(long = "reviewer", value_name = "PROFILE:MODEL[:EFFORT]", allow_hyphen_values = true)]
         reviewers: Vec<String>,
+        /// As for `pipeline start`. With it, an important or high risk spec is accepted when --implementer and --reviewer are given as flags; the pipeline runs the spec review before its first dispatch.
+        #[arg(long = "spec-reviewer", value_name = "PROFILE:MODEL[:EFFORT]", allow_hyphen_values = true)]
+        spec_reviewers: Vec<String>,
+        /// As for `pipeline start`.
+        #[arg(long = "spec-author", value_name = "PROFILE:MODEL[:EFFORT]", allow_hyphen_values = true)]
+        spec_authors: Vec<String>,
         /// As for `pipeline start`.
         #[arg(long = "quota-threshold", value_name = "N", allow_hyphen_values = true)]
         quota_threshold: Option<String>,
@@ -471,7 +520,6 @@ pub enum PipelineAction {
     },
 }
 
-// No Debug: the reason may hold text the masker has not seen yet.
 #[derive(Subcommand)]
 pub enum PipelineDefaultsAction {
     /// Store a default list: a list whose flag is given replaces that stored list whole (order and duplicates kept); one left out stays as stored.
@@ -511,7 +559,6 @@ pub enum WorktreesAction {
     },
 }
 
-// No Debug: see `Cli`.
 #[derive(Subcommand)]
 pub enum ConfigAction {
     /// List all settings.
@@ -525,8 +572,6 @@ pub enum ConfigAction {
     /// Store an API key read from stdin or a hidden prompt (never from the command line).
     SetSecret {
         key: String,
-        /// Anything typed after KEY is collected and refused by `set_secret`,
-        /// so clap never echoes a key that was pasted here by mistake.
         #[arg(hide = true, num_args = 0.., allow_hyphen_values = true)]
         value: Vec<String>,
         #[arg(long)]
@@ -687,6 +732,8 @@ pub enum SpecReviewAction {
         /// confirm with `spec review confirm`.
         #[arg(long)]
         edit: bool,
+        #[arg(long, conflicts_with = "edit", help = "Consistency mode: a cheap check that looks only for acceptance criteria that contradict each other and non-goals that conflict with a criterion; it does not count as the spec review the first dispatch may require")]
+        consistency: bool,
         #[arg(long)]
         json: bool,
     },
@@ -776,7 +823,7 @@ pub enum ReviewAction {
         #[arg(long)]
         json: bool,
     },
-    /// Launch the confirmer of the pending fix (an edit review's applied fix, after `thoth verify RUN` on it): it judges only the fix's edits, ok or revise each. APPROVE with a green verify passes the task on the fix branch; anything else rejects it, to be redone from the original candidate.
+    /// Launch the confirmer of the pending fix (an edit review's applied fix, after `thoth verify RUN` on it): it judges only the fix's edits, ok or revise each. APPROVE passes the task on the fix branch when the fix's verify is green or red only with failures the task's base commit has too (fix_verify.no_new_failures) and no required check is missing; anything else rejects it, to be redone from the original candidate.
     Confirm {
         task: String,
         /// A profile id.
@@ -796,6 +843,20 @@ pub enum ReviewAction {
         effort: Option<String>,
         /// Why this profile, model and effort were chosen; recorded in the
         /// launch_choice event; required when require-reason is on.
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Put a rejected task back to in_review so its newest candidate is
+    /// reviewed again without a new implementer run: only for a REJECT of
+    /// route process_only (process, format or evidence findings only), or of
+    /// route spec_error with no behaviour finding once the spec's content was
+    /// rewritten (see `review show --json`'s triage). Then run `review start`.
+    Reopen {
+        task: String,
+        /// Why the same candidate is reviewed again; required, recorded in
+        /// the review_reopened event.
         #[arg(long)]
         reason: Option<String>,
         #[arg(long)]
@@ -941,6 +1002,16 @@ pub enum TaskAction {
         #[arg(long)]
         json: bool,
     },
+    /// Mark a queued code task of low or normal risk that gets no review of its own: after an accepted verify it waits for a later batch review. Work that writes data keeps its own review.
+    #[command(name = "batch-review")]
+    BatchReview {
+        task: String,
+        /// Why the task can wait for a batch review; recorded in the batch_review_marked event.
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Abandon a task: queued, failed, interrupted, unverified or reject -> cancelled;
     /// in_review too for a docs, research or review task.
     /// Removes the clean worktrees of finished tasks; one with uncommitted changes is kept and reported.
@@ -949,6 +1020,9 @@ pub enum TaskAction {
         /// Why the task is abandoned; recorded in the task_closed event.
         #[arg(long)]
         reason: String,
+        /// The task's work was merged outside Thoth, in this commit of its recorded base branch: the task becomes merged_outside, not cancelled; --reason goes into the task_merged_outside event. No verdict is written or changed.
+        #[arg(long, value_name = "COMMIT")]
+        merged: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -998,16 +1072,8 @@ pub enum EvidenceAction {
     },
 }
 
-/// M9 (fix round 1): a `--timeout`/`--wait` value this large would let
-/// `Instant::now() + Duration::from_secs(n)` (in `wait::run`) overflow, and
-/// would let `runs.timeout_seconds` (stored as an `i64`, computed as
-/// `args.timeout_seconds as i64` in `dispatch::run`) wrap negative for any
-/// value near `u64::MAX`. Nothing in Phase 1 legitimately waits or times out
-/// longer than a week, so anything past that is almost certainly a typo
-/// (an extra digit, a wrong unit) rather than an intentional value.
 pub(crate) const MAX_DURATION_SECS: u64 = 7 * 24 * 3600;
 
-/// Accept `45`, `5s`, `30m`, `2h`. A bare number means seconds.
 pub fn parse_duration_secs(s: &str) -> Result<u64, String> {
     if s.is_empty() {
         return Err("duration is empty".to_string());
@@ -1078,7 +1144,6 @@ mod tests {
 
     #[test]
     fn durations_reject_more_than_seven_days_but_accept_exactly_seven() {
-        // 604800s (168h) is the maximum; 168h is exactly it, 169h is past it.
         assert_eq!(parse_duration_secs("168h"), Ok(604_800));
         assert!(parse_duration_secs("169h").is_err());
         assert!(parse_duration_secs("604801s").is_err());

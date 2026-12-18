@@ -1,9 +1,3 @@
-//! SMALL-13: shell scripts keep LF line endings in a clone made with
-//! `core.autocrlf=true` (a Windows clone), because `sh` cannot read CRLF. The
-//! rule is in this repository's `.gitattributes`; the test copies that file and
-//! the repository's `.sh` files into a temporary repository and clones it the
-//! way a Windows machine would.
-
 mod common;
 
 use std::path::Path;
@@ -18,8 +12,6 @@ fn git_with(dir: &Path, prefix: &[&str], args: &[&str]) -> String {
 #[test]
 fn shell_scripts_check_out_with_lf_even_with_autocrlf() {
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
-    // `.gitattributes` is left out of the public tree (scripts/public_tree.exclude);
-    // a checkout of that tree has no rule to test.
     if !here.join(".gitattributes").is_file() {
         eprintln!("no .gitattributes in this tree (the public tree leaves it out): nothing to check");
         return;
@@ -45,8 +37,6 @@ fn shell_scripts_check_out_with_lf_even_with_autocrlf() {
     common::git(parent.path(), &["-c", "core.autocrlf=true", "clone", s.to_str().unwrap(), "clone"]);
     let clone = parent.path().join("clone");
 
-    // The conversion is active: a plain text file comes out with CRLF. Without
-    // this the .sh assertion below would pass for any reason.
     assert_eq!(std::fs::read(clone.join("notes.txt")).unwrap(), b"one\r\ntwo\r\n", "autocrlf=true did not convert notes.txt");
     for rel in &scripts {
         let got = std::fs::read(clone.join(rel)).unwrap();

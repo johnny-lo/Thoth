@@ -1,8 +1,3 @@
-//! SMALL-17 (e): a research task's PASS `review record` does its git work
-//! (the candidate's diff and commit evidence) before it takes the write lock,
-//! and inserts those rows inside its transaction. Through the CLI and the
-//! fakes, in a temporary THOTH_HOME.
-
 mod common;
 
 use common::Fixture;
@@ -25,8 +20,6 @@ fn json_ok(f: &Fixture, args: &[&str]) -> Value {
     serde_json::from_slice(&f.run_ok(c, &args.join(" "))).unwrap()
 }
 
-// ---- built as tests/source_check.rs builds them
-
 fn file_url(path: &Path) -> String {
     let s = path.display().to_string().replace('\\', "/");
     let s = s.replace('%', "%25").replace(' ', "%20").replace('#', "%23");
@@ -37,7 +30,6 @@ fn file_url(path: &Path) -> String {
     }
 }
 
-/// Two source pages under THOTH_HOME and the `sources` that quote them.
 fn pages(f: &Fixture) -> Value {
     let paths: Vec<PathBuf> = (1..=2).map(|i| f.home_path().join(format!("page {i}.txt"))).collect();
     for (i, p) in paths.iter().enumerate() {
@@ -50,15 +42,12 @@ fn pages(f: &Fixture) -> Value {
         .collect::<Vec<_>>())
 }
 
-/// The external PASS source check of every source.
 fn check_doc(sources: &Value) -> Value {
     json!({"verdict": "PASS", "findings": {"sources": sources.as_array().unwrap().iter().enumerate().map(|(i, s)|
         json!({"id": format!("S{}", i + 1), "url": s["url"], "verdict": "supported", "reason": ""})).collect::<Vec<_>>(),
         "extra_findings": []}})
 }
 
-/// A research_ok delivery of fake-claude, the task at in_review; `env` is
-/// added to the dispatch. Returns (task, implementer run).
 fn delivery(f: &Fixture, sources: &Value, env: &[(&str, &str)]) -> (String, String) {
     let (task, _) = f.create_task(SPEC);
     let mut c = f.cmd();
@@ -76,7 +65,6 @@ fn delivery(f: &Fixture, sources: &Value, env: &[(&str, &str)]) -> (String, Stri
     (task, run)
 }
 
-/// The (kind, run_id) of every diff and commit row of the task.
 fn candidate_rows(f: &Fixture, task: &str) -> Vec<(String, String)> {
     json_ok(f, &["evidence", "list", task, "--json"])["evidence"]
         .as_array()
@@ -87,14 +75,10 @@ fn candidate_rows(f: &Fixture, task: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// A `thoth` process to spawn, with the environment `Fixture::cmd` gives.
 fn spawned_thoth(f: &Fixture) -> std::process::Command {
     f.std_cmd_of(env!("CARGO_BIN_EXE_thoth"))
 }
 
-/// SMALL-18 T2: a folder holding an executable `git` that appends its
-/// arguments as one line to `log`, then runs the real git; and the PATH with
-/// that folder first.
 #[cfg(unix)]
 fn logging_git(f: &Fixture, log: &Path) -> std::ffi::OsString {
     use std::os::unix::fs::PermissionsExt;
@@ -132,7 +116,6 @@ fn wait_for_file(path: &Path, secs: u64) -> bool {
 fn a_research_pass_record_does_its_git_work_before_the_write_lock() {
     let f = setup();
     let sources = pages(&f);
-    // SMALL-18 T2: no candidate evidence yet, so the record must do git work
     let (task, run) = delivery(&f, &sources, &[("THOTH_TEST_SKIP_CANDIDATE_EVIDENCE", "1")]);
     assert_eq!(candidate_rows(&f, &task), Vec::<(String, String)>::new());
     let file = f.home_path().join("check.json");
@@ -169,7 +152,6 @@ fn a_research_pass_record_does_its_git_work_before_the_write_lock() {
         );
     }
 
-    // the record's git work (the candidate's diff) is done by the pause
     let git_done = std::fs::read_to_string(&git_log).unwrap_or_default();
     if cfg!(unix) && !git_done.lines().any(|l| l.split_whitespace().any(|w| w == "diff")) {
         std::fs::write(&go, "").unwrap();
@@ -177,7 +159,6 @@ fn a_research_pass_record_does_its_git_work_before_the_write_lock() {
         panic!("no git diff ran before the write lock; git ran:\n{git_done}");
     }
 
-    // while it is paused, another command takes the write lock at once
     let other = f.home_path().join("other-spec.json");
     std::fs::write(&other, common::Fixture::SPEC).unwrap();
     let started = Instant::now();

@@ -1,9 +1,3 @@
-//! BRIEF-1: the short conclusion `wait`, `task result`, `review show`,
-//! `spec review show`, `submit`, the run-settlement note and the MCP tools
-//! lead with, while the full delivery and judgement stay readable. Always the
-//! fakes, a temporary THOTH_HOME and the CLI or `thoth mcp`; nothing here
-//! opens the state store.
-
 mod common;
 
 use common::Fixture;
@@ -15,11 +9,8 @@ const NORMAL: &str = r#"{"goal":"say hello twice","acceptance_criteria":["AC1: p
 const REASON: &str = "brief test: the fake worker stands in for a real one";
 const SHORT_BRIEF: &str = "Delivered the greeting; both checks pass. No decision needed.";
 
-/// Whether an inherited variable must not reach thoth: its name contains
-/// KEY, TOKEN, SECRET or PASSWORD, in any case. Names only are read.
 fn secret_named(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
-    // GITENV-1: with GIT_CONFIG_KEY_n the count and values go too, so git never sees a count without its keys
     ["KEY", "TOKEN", "SECRET", "PASSWORD"].iter().any(|w| upper.contains(w)) || upper == "GIT_CONFIG_COUNT" || upper.starts_with("GIT_CONFIG_VALUE_")
 }
 
@@ -30,17 +21,14 @@ fn inherited_secret_names() -> Vec<std::ffi::OsString> {
         .collect()
 }
 
-/// A github-format token, joined so no whole one is in the source.
 fn token() -> String {
     format!("{}{}", ["gh", "p_"].concat(), "dummyDUMMY0123456789dummyDUMMY012345")
 }
 
-/// A piece of the token's body that no marker contains.
 fn token_piece() -> String {
     token()[4..16].to_string()
 }
 
-/// The value of the synthetic secret variable, joined likewise.
 fn exact_value() -> String {
     ["brief1", "-fixture-", "exact-", "value-77"].concat()
 }
@@ -49,8 +37,6 @@ const SECRET_VAR: &str = "BRIEF1_FIXTURE_SECRET";
 
 struct T {
     f: Fixture,
-    /// Variables every thoth started here gets, after the inherited secret
-    /// ones are dropped.
     env: Vec<(String, String)>,
 }
 
@@ -93,7 +79,6 @@ impl T {
         c
     }
 
-    /// (exit code, stdout, stderr).
     fn run(&self, args: &[&str], envs: &[(&str, &str)]) -> (i32, String, String) {
         let mut c = self.cmd(envs);
         c.args(args);
@@ -105,7 +90,6 @@ impl T {
         )
     }
 
-    /// stdout of a command that must exit 0.
     fn ok(&self, args: &[&str], envs: &[(&str, &str)]) -> String {
         let mut c = self.cmd(envs);
         c.args(args);
@@ -117,7 +101,6 @@ impl T {
         serde_json::from_str(text.trim()).unwrap_or_else(|e| panic!("{args:?}: {e}: {text}"))
     }
 
-    /// A `--json` command that must exit `code`.
     fn json_exit(&self, args: &[&str], code: i32) -> Value {
         let (got, out, err) = self.run(args, &[]);
         assert_eq!(got, code, "{args:?}\nstdout: {out}\nstderr: {err}");
@@ -160,7 +143,6 @@ impl T {
             .clone()
     }
 
-    /// The newest event of `ty` written on `run`.
     fn newest(&self, task: &str, run: &str, ty: &str) -> Value {
         self.events(task)
             .into_iter()
@@ -225,7 +207,6 @@ impl Server {
         serde_json::from_str(&s).unwrap()
     }
 
-    /// The structuredContent of a successful tools/call.
     fn call(&mut self, name: &str, arguments: Value) -> Value {
         let v = self.send(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
             "params":{"name":name,"arguments":arguments}}));
@@ -256,7 +237,6 @@ fn delivery(task: &str, summary: &str, brief: Option<Value>) -> Value {
 
 const BRIEF_KEYS: [&str; 3] = ["brief", "brief_source", "brief_truncated"];
 
-/// One delivery of the AC1 table: what is submitted and the brief it gets.
 struct Case {
     name: &'static str,
     summary: String,
@@ -278,9 +258,6 @@ fn assert_null_keys(v: &Value, keys: &[&str]) {
     }
 }
 
-/// AC1, AC4, AC7: an otherwise valid delivery's `brief` is its own when it
-/// is a non-blank string, otherwise its summary; trimmed, at most 1,000
-/// characters, and never a reason to refuse the delivery.
 #[test]
 fn a_delivery_brief_is_the_workers_or_the_summary_cut_at_1000_characters() {
     let t = T::new();
@@ -312,8 +289,6 @@ fn a_delivery_brief_is_the_workers_or_the_summary_cut_at_1000_characters() {
         assert_eq!(sub["task_status"], "in_review", "{name}");
         assert_eq!(sub["note"], format!("ingested 1 claim(s): {want}"), "{name}");
 
-        // SMALL-21: the --run form shows a cut brief whole; the form
-        // without --run, the stored keys and wait keep the cut one.
         let whole = if cut { doc[if source == "worker" { "brief" } else { "summary" }].as_str().unwrap().trim().to_string() } else { want.clone() };
         let r = t.json(&["task", "result", &task, "--run", &run, "--json"]);
         assert_eq!(r["brief"], whole.as_str(), "{name}");
@@ -344,7 +319,6 @@ fn a_delivery_brief_is_the_workers_or_the_summary_cut_at_1000_characters() {
         assert_same_brief(&w, &r, name);
     }
 
-    // The human forms: continuation lines indented, and where a cut one is.
     t.submit(&run, &delivery(&task, "sum", Some(json!("line one\nline two"))), &[]);
     let human = t.ok(&["wait", &task], &[]);
     assert!(human.starts_with(&format!("{task} in_review\nbrief: line one\n  line two")), "{human}");
@@ -370,8 +344,6 @@ fn a_delivery_brief_is_the_workers_or_the_summary_cut_at_1000_characters() {
         "{human}"
     );
 
-    // AC2: an event written without the brief keys (as before BRIEF-1) is
-    // read from its kept document; reading it rewrites nothing.
     let legacy = [("THOTH_TEST_RESULT_PRE_BRIEF", "1")];
     t.submit(&run, &delivery(&task, "the full summary", Some(json!(SHORT_BRIEF))), &legacy);
     let e = t.newest(&task, &run, "result_ingested");
@@ -391,7 +363,6 @@ fn a_delivery_brief_is_the_workers_or_the_summary_cut_at_1000_characters() {
     assert_eq!(t.count(&task, "result_ingested"), ingested_before + 1, "reading wrote no result_ingested");
     assert!(t.newest(&task, &run, "result_ingested")["detail"].get("brief").is_none());
 
-    // A delivery that breaks an existing rule is still refused for that rule.
     let mut bad = delivery(&task, "sum", Some(json!(SHORT_BRIEF)));
     bad["claims"] = json!([{"kind": "test_result", "text": "green", "evidence": []}]);
     let path = t.f.home_path().join("brief-bad.json");
@@ -401,9 +372,6 @@ fn a_delivery_brief_is_the_workers_or_the_summary_cut_at_1000_characters() {
     assert!(v["note"].as_str().unwrap().contains("cites no evidence"), "{v}");
 }
 
-/// SMALL-21 (AC1): `task result TASK --run RUN`, the command every cut hint
-/// names, shows that run's whole brief, masked; the form without --run and
-/// `wait` still cut it, and `wait`'s hint names the run its brief came from.
 #[test]
 fn task_result_with_run_shows_the_whole_brief_that_every_cut_hint_names() {
     let t = T::new();
@@ -413,7 +381,6 @@ fn task_result_with_run_shows_the_whole_brief_that_every_cut_hint_names() {
     let tok = token();
     let cut_hint = format!("\n  (cut at 1000 chars; full text: thoth task result {task} --run {run})");
 
-    // (whole brief wanted, its source, the cut brief, the delivery)
     let worker_whole = format!("{} [redacted:github-token] {}", "b".repeat(999), "z".repeat(480));
     assert_eq!(worker_whole.chars().count(), 1504);
     let cases = [
@@ -429,7 +396,6 @@ fn task_result_with_run_shows_the_whole_brief_that_every_cut_hint_names() {
         let sub = t.submit(&run, &doc, &[]);
         assert_eq!(sub["ok"], true, "{source}: {sub}");
 
-        // (a) --run: the whole brief, never cut
         let raw = t.ok(&["task", "result", &task, "--run", &run, "--json"], &[]);
         assert!(!raw.contains(&token_piece()), "{source}: the token is masked: {raw}");
         let r: Value = serde_json::from_str(raw.trim()).unwrap();
@@ -441,7 +407,6 @@ fn task_result_with_run_shows_the_whole_brief_that_every_cut_hint_names() {
         assert!(!human.contains("(cut at"), "{source}: {human}");
         assert!(!human.contains(&token_piece()), "{source}: {human}");
 
-        // (b) without --run: cut, and the hint names the --run form
         let c = t.json(&["task", "result", &task, "--json"]);
         assert_eq!(
             (c["brief"].as_str(), c["brief_source"].as_str(), &c["brief_truncated"]),
@@ -451,7 +416,6 @@ fn task_result_with_run_shows_the_whole_brief_that_every_cut_hint_names() {
         let human = t.ok(&["task", "result", &task], &[]);
         assert!(human.contains(&format!("\nbrief: {cut}{cut_hint}\n")), "{source}: {human}");
 
-        // (c) wait TASK: cut, and the hint names the run of its --json
         let w = t.json(&["wait", &task, "--json"]);
         assert_eq!(w["run_id"], run.as_str());
         assert_same_brief(&w, &c, "wait");
@@ -463,7 +427,6 @@ fn task_result_with_run_shows_the_whole_brief_that_every_cut_hint_names() {
         assert!(human.contains(&format!("brief: {cut}{wait_hint}")), "{source}: {human}");
         assert!(!human.contains(&token_piece()), "{source}: {human}");
 
-        // The MCP tool with task and run gives the same three keys.
         let mut s = t.mcp();
         let m = s.call("thoth_task_result", json!({"task": task, "run": run}));
         assert_same_brief(&m, &r, "thoth_task_result with run");
@@ -475,9 +438,6 @@ fn task_result_with_run_shows_the_whole_brief_that_every_cut_hint_names() {
     }
 }
 
-/// AC2, AC4, AC5, AC6, AC8: the run's settlement note, `wait` on the task
-/// and on each run, a fake reviewer's REJECT, `review show` with and
-/// without --full, and the same keys through MCP.
 #[test]
 fn settlement_notes_waits_and_a_reviewer_judgement_lead_with_the_brief() {
     let t = T::new();
@@ -516,7 +476,6 @@ fn settlement_notes_waits_and_a_reviewer_judgement_lead_with_the_brief() {
     assert_eq!(wr["claim_count"], 1);
     assert_same_brief(&wr, &r, "wait --run");
 
-    // AC8: the MCP tools carry the same keys.
     let mut s = t.mcp();
     let list = s.send(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}));
     let tools = list["result"]["tools"].as_array().unwrap();
@@ -526,7 +485,6 @@ fn settlement_notes_waits_and_a_reviewer_judgement_lead_with_the_brief() {
     let required = show_schema["required"].as_array().cloned().unwrap_or_default();
     assert!(!required.contains(&json!("full")), "{show_schema}");
     assert_eq!(tool("thoth_spec_review_start")["inputSchema"]["properties"]["edit"]["type"], "boolean");
-    // thoth_spec_review_confirm has no `edit`; its existing parameters stay.
     let confirm = tool("thoth_spec_review_confirm")["inputSchema"]["properties"].clone();
     for p in ["task", "profile", "model", "timeout", "effort", "reason", "repo"] {
         assert!(confirm.get(p).is_some(), "thoth_spec_review_confirm keeps {p}: {confirm}");
@@ -544,7 +502,6 @@ fn settlement_notes_waits_and_a_reviewer_judgement_lead_with_the_brief() {
     assert_same_brief(&m, &r, "thoth_task_result");
     assert_eq!(m["summary"], long.as_str());
 
-    // A fake reviewer rejects, with a long Unicode note on the unmet criterion.
     let note = "測".repeat(250);
     let started = t.json_with(
         &["review", "start", &task, "--profile", "claude-a", "--model", "opus", "--effort", "medium", "--reason", REASON, "--json"],
@@ -568,7 +525,6 @@ fn settlement_notes_waits_and_a_reviewer_judgement_lead_with_the_brief() {
     let human = t.ok(&["wait", "--run", &reviewer], &[]);
     assert!(human.contains("\nbrief: REJECT: 1/2 criteria met; AC1 unmet"), "{human}");
 
-    // AC6: review show leads with the same brief; claims only with --full.
     let shown = t.json(&["review", "show", &task, "--json"]);
     assert_eq!(shown["brief"], brief.as_str());
     assert!(shown["claims"].is_null(), "{shown}");
@@ -598,8 +554,6 @@ fn settlement_notes_waits_and_a_reviewer_judgement_lead_with_the_brief() {
     }
     drop(s);
 
-    // AC4: the newest implementer run has no delivery of its own, so the
-    // first run's result does not stand in for it.
     let second = t.dispatch(&task, "claude-b", "sonnet", "crash", &[]);
     assert_ne!(second, run);
     let w = t.json(&["wait", &task, "--timeout", "180s", "--json"]);
@@ -611,8 +565,6 @@ fn settlement_notes_waits_and_a_reviewer_judgement_lead_with_the_brief() {
     assert_null_keys(&t.wait_run(&second), &["result_status", "claim_count", "brief", "brief_source", "brief_truncated"]);
 }
 
-/// AC4, AC5: a timed-out wait reports every new key as null and still exits
-/// 3; a task that never ran has no run to name.
 #[test]
 fn timeouts_and_a_task_without_runs_report_null_keys() {
     let t = T::new();
@@ -635,15 +587,11 @@ fn timeouts_and_a_task_without_runs_report_null_keys() {
     assert_null_keys(&w, &["run_id", "result_status", "claim_count", "brief", "brief_source", "brief_truncated"]);
 }
 
-/// AC5, AC6, AC9: external reviews: two unmet criteria (one without a note),
-/// labels, extra findings, a PASS whose brief is cut at 1,000 characters,
-/// and secrets across the 200- and 1,000-character cuts.
 #[test]
 fn review_briefs_list_unmet_criteria_and_mask_notes_before_cutting() {
     let t = T::with_env(vec![(SECRET_VAR.to_string(), exact_value())]);
     let tok = token();
 
-    // No review yet: brief null, claims null, [] with --full.
     let fresh = t.create(NORMAL);
     let none = t.json(&["review", "show", &fresh, "--json"]);
     assert_null_keys(&none, &["brief", "claims", "verdict"]);
@@ -687,8 +635,6 @@ fn review_briefs_list_unmet_criteria_and_mask_notes_before_cutting() {
     drop(s);
     assert_eq!(t.count(&task, "secret_redacted"), secrets_before, "readouts record no secret_redacted");
 
-    // A PASS with five extra findings: the brief is cut at 1,000 characters,
-    // and a token right at that cut is a marker first.
     let pass_task = t.create(NORMAL);
     let pass_run = t.dispatch(&pass_task, "claude-b", "sonnet", "ok", &[]);
     t.wait_run(&pass_run);
@@ -709,8 +655,6 @@ fn review_briefs_list_unmet_criteria_and_mask_notes_before_cutting() {
     assert!(!brief.contains(&token_piece()));
 }
 
-/// AC5, AC6, AC8, AC9: spec reviewer runs (review, edit, the author's check)
-/// and an external spec review with secrets in a location and a note.
 #[test]
 fn spec_review_briefs_follow_each_mode() {
     let t = T::with_env(vec![(SECRET_VAR.to_string(), exact_value())]);
@@ -763,8 +707,6 @@ fn spec_review_briefs_follow_each_mode() {
     assert_eq!(m["brief"], "REVISE: 1 of 3 edits revise");
     drop(s);
 
-    // An external spec review: a token in a location and the exact value in
-    // a note, each across its 200-character preview.
     let location = format!("src/{} {}", "l".repeat(185), token());
     let note = format!("{}{} tail", "q".repeat(196), exact_value());
     let doc = json!({"verdict": "REVISE", "criteria": [
@@ -787,8 +729,6 @@ fn spec_review_briefs_follow_each_mode() {
     assert!(human.contains(&format!("\nbrief: {want}")), "{human}");
 }
 
-/// AC9: a worker brief and summary with a secret across the 1,000-character
-/// cut read the same, masked first, in every readout.
 #[test]
 fn a_secret_across_the_cut_is_masked_before_every_brief() {
     let t = T::with_env(vec![(SECRET_VAR.to_string(), exact_value())]);
@@ -798,7 +738,6 @@ fn a_secret_across_the_cut_is_masked_before_every_brief() {
     let secrets_before = t.count(&task, "secret_redacted");
 
     let cases = [
-        // (brief, summary, wanted brief, source)
         (
             Some(json!(format!("{} {} end", "b".repeat(990), token()))),
             "the summary".to_string(),
@@ -847,7 +786,6 @@ fn a_secret_across_the_cut_is_masked_before_every_brief() {
                 assert!(out.contains(&format!("brief: {want}\n")), "{args:?}: {out}");
             }
         }
-        // The full sources are shown whole, masked.
         let r = &readouts[2];
         let full = format!("{}{}", r["summary"], t.newest(&task, &run, "result_ingested")["detail"]["result_json"]);
         assert!(full.contains("[redacted:github-token]") || full.contains(&format!("[redacted:env:{SECRET_VAR}]")), "{full}");
@@ -855,8 +793,6 @@ fn a_secret_across_the_cut_is_masked_before_every_brief() {
     assert_eq!(t.count(&task, "secret_redacted"), secrets_before, "readouts record no secret_redacted");
 }
 
-/// AC3: every worker prompt asks for a brief before the summary and says
-/// what goes in it.
 #[test]
 fn worker_prompts_ask_for_a_brief_before_the_summary() {
     let t = T::new();
@@ -866,7 +802,6 @@ fn worker_prompts_ask_for_a_brief_before_the_summary() {
     let launches = vec![
         ("claude-b", "sonnet", vec!["--effort", "medium"], vec![]),
         ("codex-a", "gpt-5.6-luna", vec!["--effort", "medium"], vec![]),
-        // An agy model whose name ends in its level takes no --effort.
         ("agy-a", "gemini-3.8-flash-low", vec![], vec![("FAKE_AGY_DATA_DIR", agy_data.as_str())]),
     ];
     for (profile, model, effort, extra_env) in launches {
@@ -903,8 +838,6 @@ fn worker_prompts_ask_for_a_brief_before_the_summary() {
     }
 }
 
-/// AC7: a docs, research or review task's delivery stays readable, whole,
-/// after `task accept`; a task with no ingested result keeps its error.
 #[test]
 fn an_accepted_document_delivery_keeps_its_brief_and_full_result() {
     let t = T::new();
@@ -943,7 +876,6 @@ fn an_accepted_document_delivery_keeps_its_brief_and_full_result() {
 }
 
 impl T {
-    /// `json` with extra variables for this one command.
     fn json_with(&self, args: &[&str], envs: &[(&str, &str)]) -> Value {
         let text = self.ok(args, envs);
         serde_json::from_str(text.trim()).unwrap_or_else(|e| panic!("{args:?}: {e}: {text}"))
@@ -951,8 +883,6 @@ impl T {
 }
 
 impl T {
-    /// `review start TASK` (edit mode with `edit`) by claude-a with `envs`;
-    /// the run id.
     fn review_start(&self, task: &str, edit: bool, envs: &[(&str, &str)]) -> String {
         let mut args = vec!["review", "start", task, "--profile", "claude-a", "--model", "haiku", "--effort", "medium", "--reason", REASON, "--json"];
         if edit {
@@ -963,7 +893,6 @@ impl T {
         self.json_with(&args, &all)["run_id"].as_str().unwrap().to_string()
     }
 
-    /// `spec review start TASK` by claude-a with `envs`; the run id.
     fn spec_review_start(&self, task: &str, envs: &[(&str, &str)]) -> String {
         let mut all = vec![("FAKE_TASK_ID", task)];
         all.extend_from_slice(envs);
@@ -971,7 +900,6 @@ impl T {
         self.json_with(&args, &all)["run_id"].as_str().unwrap().to_string()
     }
 
-    /// A new file under THOTH_HOME holding `body`; its path.
     fn home_file(&self, name: &str, body: &str) -> String {
         let p = self.f.home_path().join(name);
         std::fs::write(&p, body).unwrap();
@@ -979,7 +907,6 @@ impl T {
     }
 }
 
-/// A task whose implementer run is done (`in_review`); its first evidence code.
 fn delivered(t: &T) -> (String, String) {
     let task = t.create(NORMAL);
     let run = t.dispatch(&task, "claude-b", "sonnet", "ok", &[]);
@@ -988,14 +915,10 @@ fn delivered(t: &T) -> (String, String) {
     (task, code)
 }
 
-/// BRIEF-1 (AC5, AC8): a reviewer run's and a spec reviewer run's brief, cut
-/// at 1,000 characters, names where the full text is; one whose document was
-/// refused has no brief at all.
 #[test]
 fn reviewer_and_spec_reviewer_runs_name_their_full_text_and_have_no_brief_when_invalid() {
     let t = T::new();
 
-    // (a) a reviewer run (edit mode) whose PASS has five long extra findings
     let (task, code) = delivered(&t);
     let extras: Vec<Value> = (0..5).map(|i| json!({"severity": "minor", "note": format!("{i}{}", "w".repeat(199)), "evidence": []})).collect();
     let doc = json!({"verdict": "PASS", "edits": [], "findings": {
@@ -1014,7 +937,6 @@ fn reviewer_and_spec_reviewer_runs_name_their_full_text_and_have_no_brief_when_i
     let human = t.ok(&["wait", "--run", &run, "--timeout", "180s"], &[]);
     assert!(human.contains(&format!("(cut at 1000 chars; full text: thoth review show {task})")), "{human}");
 
-    // (b) a spec reviewer run whose revise criteria hold long findings
     let spec_task = t.create(NORMAL);
     let finding = |i: usize| json!({"check": "verifiable", "location": format!("AC{i}"), "note": format!("{i}{}", "n".repeat(199))});
     let spec_doc = json!({"verdict": "REVISE", "criteria": [
@@ -1030,7 +952,6 @@ fn reviewer_and_spec_reviewer_runs_name_their_full_text_and_have_no_brief_when_i
     let human = t.ok(&["wait", "--run", &run, "--timeout", "180s"], &[]);
     assert!(human.contains(&format!("(cut at 1000 chars; full text: thoth spec review show {spec_task})")), "{human}");
 
-    // (c) a refused document leaves no brief
     let (bad_task, _) = delivered(&t);
     let run = t.review_start(&bad_task, false, &[("FAKE_SCENARIO", "review_bad")]);
     t.wait_run(&run);
@@ -1050,15 +971,10 @@ fn reviewer_and_spec_reviewer_runs_name_their_full_text_and_have_no_brief_when_i
     assert!(!human.lines().any(|l| l.starts_with("brief:")), "{human}");
 }
 
-/// BRIEF-1 (AC9): a reviewer run's `wait` masks a known secret value, and the
-/// MCP spec review readout a token and a known value, before the brief is cut.
 #[test]
 fn a_reviewer_wait_and_the_spec_review_show_tool_mask_secrets() {
     let t = T::with_env(vec![(SECRET_VAR.to_string(), exact_value())]);
 
-    // (a) a rejecting reviewer whose note holds the known value inside text.
-    // A token cannot go this way: the runner takes every variable that holds
-    // a key format out of the worker's environment, so the fake never sees it.
     let (task, _) = delivered(&t);
     let note = format!("see {} here and on", exact_value());
     let run = t.review_start(&task, false, &[("FAKE_SCENARIO", "review_reject"), ("FAKE_REVIEW_NOTE", &note)]);
@@ -1069,11 +985,8 @@ fn a_reviewer_wait_and_the_spec_review_show_tool_mask_secrets() {
     assert_eq!(w["verdict"], "REJECT", "{}", t.f.explain_run(&run));
     assert!(w["brief"].as_str().unwrap().contains("[redacted:"), "{w}");
 
-    // (a2) SMALL-16: the token format on the same path. The reviewer's note
-    // holds a token-shaped string (fake-claude builds it itself, since the
-    // runner takes key-shaped variables out of the worker's environment).
     let (task2, _) = delivered(&t);
-    let run2 = t.review_start(&task2, false, &[("FAKE_SCENARIO", "review_reject"), ("FAKE_REVIEW_NOTE_TOKEN", "1")]);
+    let run2 = t.review_start(&task2, false, &[("FAKE_SCENARIO", "review_reject"), ("FAKE_REVIEW_NOTE_GITHUB_SHAPE", "1")]);
     let (code, raw, err) = t.run(&["wait", "--run", &run2, "--timeout", "180s", "--json"], &[]);
     assert_eq!(code, 0, "{err}");
     assert!(!raw.contains(&token_piece()), "the token reached wait's output: {raw}");
@@ -1081,8 +994,6 @@ fn a_reviewer_wait_and_the_spec_review_show_tool_mask_secrets() {
     assert_eq!(w2["verdict"], "REJECT", "{}", t.f.explain_run(&run2));
     assert!(w2["brief"].as_str().unwrap().contains("[redacted:github-token]"), "{w2}");
 
-    // (b) an external spec review with a token in a location and the exact
-    // value in a note, read through the MCP tool
     let spec_task = t.create(NORMAL);
     let location = format!("src/{} {}", "l".repeat(185), token());
     let spec_note = format!("{}{} tail", "q".repeat(196), exact_value());

@@ -430,9 +430,6 @@ fn profile_usage_reads_newest_codex_rollout_file_and_names_windows_by_minutes() 
         &old,
         "{bad\n{\"timestamp\":\"2026-09-28T00:00:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"rate_limits\":{\"primary\":{\"used_percent\":12,\"window_minutes\":300},\"secondary\":null}}}\n",
     ).unwrap();
-    // Two files written back to back can get the same modification time on a
-    // coarse-grained file system, and then the reader's order is the
-    // directory listing's; an hour back makes "newest" unambiguous.
     fs::File::options()
         .write(true)
         .open(&old)
@@ -465,8 +462,6 @@ fn token_count_line(ts: &str, rate_limits: serde_json::Value) -> String {
         + "\n"
 }
 
-/// RJ-1: `recommend` has no `recommended` key; the first eligible candidate
-/// is what it used to name.
 fn first_eligible(value: &Value) -> &str {
     value["candidates"]
         .as_array()
@@ -639,8 +634,6 @@ fn rotation_fixture(config: Option<&str>) -> Fixture {
     f
 }
 
-/// RJ-1: a used-up claude-b no longer holds claude-c back; each profile is
-/// judged on its own facts (what rotation on gave before).
 #[test]
 fn a_blocked_sibling_does_not_hold_the_others() {
     let f = rotation_fixture(None);
@@ -708,8 +701,6 @@ fn profile_usage_reads_the_general_codex_bucket_not_a_newer_model_reserve() {
     let cfg = f.add_codex_profile("codex-a");
     let sessions = cfg.join("sessions");
     fs::create_dir_all(&sessions).unwrap();
-    // The shape codex-cli 0.154 wrote on 2026-09-28: the general `codex`
-    // bucket, then a per-model reserve bucket on later lines of the same run.
     let text = token_count_line(
         "2026-09-28T04:54:11Z",
         serde_json::json!({
@@ -751,7 +742,6 @@ fn profile_usage_looks_past_a_newer_file_that_holds_only_a_reserve_bucket() {
     let sessions = cfg.join("sessions");
     fs::create_dir_all(&sessions).unwrap();
     let older = sessions.join("older.jsonl");
-    // No limit_id at all: what codex wrote before it named its buckets.
     fs::write(
         &older,
         token_count_line(

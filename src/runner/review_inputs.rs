@@ -5,8 +5,6 @@ use anyhow::{anyhow, bail, Result};
 use rusqlite::Connection;
 use std::path::Path;
 
-/// What the second section of `run_worker_inner` worked out and wrote for a
-/// reviewer: the later sections read the modes and the reviewer's output files.
 pub(super) struct ReviewInputs {
     pub(super) spec_review_mode: crate::spec_edits::ReviewMode,
     pub(super) code_review_mode: crate::spec_edits::ReviewMode,
@@ -14,9 +12,6 @@ pub(super) struct ReviewInputs {
     pub(super) review_output: Option<crate::adapter::ReviewOutput>,
 }
 
-// The moved statements borrow `&masker`, `&run_dir` and the like as they did when these
-// were owned locals; here they are already references, so the `&` is redundant and kept
-// so the statements stay word for word the same.
 #[allow(clippy::needless_borrow, clippy::needless_borrows_for_generic_args)]
 pub(super) fn prepare_review_inputs(
     conn: &Connection,
@@ -30,24 +25,13 @@ pub(super) fn prepare_review_inputs(
     let adapter = &prep.adapter;
     let masker = &prep.masker;
     let run_dir = &prep.run_dir;
-    // Scope §2.4: a codex reviewer sits in a read-only sandbox where thoth
-    // cannot even open the database (E3a), so its input is handed over as
-    // files, and its verdict comes back as its schema-constrained final
-    // message, which codex itself writes to `.agent/review.json` (E3b). Any
-    // reviewer that reads the packet gets the same files; one whose harness
-    // cannot write the file has it written below (`write_review_output`).
-    // SR-3: how the spec reviewer run was started; `Review` for every other run.
     let mut spec_review_mode = crate::spec_edits::ReviewMode::Review;
-    // RFIX-1: how a code reviewer run was started (`review start`, `--edit`
-    // or `review confirm`); `Review` for every other run.
     let code_review_mode = if is_review && !is_spec_review {
         crate::commands::review_fix::run_mode(conn, &run.run_id)?
     } else {
         crate::spec_edits::ReviewMode::Review
     };
     let is_confirm = code_review_mode == crate::spec_edits::ReviewMode::Confirm;
-    // A confirmer launches only for the fix it was started for, with its
-    // input written fresh.
     let confirm_fix_commit = if is_confirm {
         let (counts, fix) = crate::commands::review_fix::prepare_confirm_launch(conn, repo_root, run, &masker)?;
         if let Err(e) = crate::redact::record(conn, &run.task_id, Some(&run.run_id), "review_fix_input", &counts, &[]) {
@@ -58,9 +42,6 @@ pub(super) fn prepare_review_inputs(
         None
     };
     let review_output = if is_spec_review {
-        // SR-2: the spec as it was when the review was started, and the
-        // spec-review schema; every harness gets them (Claude Code ignores
-        // `review_output`, codex gets its read-only sandbox from it).
         let task = state::get_task(conn, &run.task_id)?
             .ok_or_else(|| anyhow!("task {} disappeared", run.task_id))?;
         let started = crate::commands::spec_review::started_detail_for(conn, &run.run_id)?
@@ -86,9 +67,8 @@ pub(super) fn prepare_review_inputs(
         let schema_value = match spec_review_mode {
             crate::spec_edits::ReviewMode::Review => crate::spec_review_json::output_schema(),
             crate::spec_edits::ReviewMode::Edit => crate::spec_edits::edit_output_schema(),
+            crate::spec_edits::ReviewMode::Consistency => crate::spec_review_json::consistency_output_schema(),
             crate::spec_edits::ReviewMode::Confirm => {
-                // SR-3: the author judges the edit review `confirm` named,
-                // which has to be the newest word on the spec still.
                 let Some(confirms) = started["confirms_spec_review_id"].as_str() else {
                     bail!(
                         "run {} names no confirms_spec_review_id; refusing to launch an author check without the edits it judges",
@@ -141,8 +121,6 @@ pub(super) fn prepare_review_inputs(
             output: Path::new(&run.worktree).join(".agent").join("review.json"),
         })
     } else if is_review && adapter.reads_review_packet() {
-        // RVI-1: a code reviewer also gets the delivery of the run its
-        // `review_started` event names; a source check's input stays as it was.
         let target = if research {
             None
         } else {

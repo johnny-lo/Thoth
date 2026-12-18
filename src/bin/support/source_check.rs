@@ -1,11 +1,3 @@
-//! Offline source checking shared by the three fake harnesses. Never fetches
-//! the network: non-file URLs produce unreachable.
-//!
-//! FAKE_SOURCE_CHECK_CITES=E001,E002 adds one extra finding (severity minor,
-//! category other, which does not block) citing those codes, so a test can
-//! make a source check cite evidence; unset, the document has no extra
-//! findings.
-
 pub fn wait_gate() {
     if let Some(gate) = std::env::var_os("FAKE_REVIEW_GATE") {
         let gate = std::path::PathBuf::from(gate);
@@ -18,7 +10,6 @@ pub fn wait_gate() {
 
 fn read_page(url: &str) -> Result<String, String> {
     let path = url.strip_prefix("file://").ok_or("not a file URL")?;
-    // Decode bytes, including UTF-8 filenames; '+' stays literal in a URL path.
     let mut bytes = Vec::new();
     let mut input = path.as_bytes().iter().copied();
     while let Some(b) = input.next() {

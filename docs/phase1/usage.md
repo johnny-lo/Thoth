@@ -394,6 +394,20 @@ with `thoth init`, under a line naming each repository's root (`--json` adds
 `outside_repo: true` and each task's `repo`). Every other command that needs a
 repository still refuses there.
 
+Under each task line, `thoth status` prints one plain line saying what the task
+is doing now and whom it waits for, for example
+`claude-b (sonnet) is implementing attempt 1; waits for the worker` or
+`protected changes wait for approval: read thoth review packet TASK, then run thoth checks approve --run; waits for the commander`;
+`thoth status <task>` prints the same line as `  now: ...` as its second line,
+right under the first line of its header. WHOM is the commander, the human (a profile is logged out), the worker,
+the reviewer, or nothing (the task is cancelled, accepted, passed or a pipeline
+is moving it on). A cancelled or accepted task decides first, then a live run,
+then a running pipeline, then the stop reason of a stopped pipeline that ended
+no earlier than the task last changed, then the task status. A line that sends the commander somewhere names the command;
+no line holds a run id. `--json` carries the line as `plain_line` and the
+person as `waits_for` (`commander`, `human`, `worker`, `reviewer` or
+`nothing`); see `docs/adapter-usage.md` for the full rules.
+
 `dispatch` accepts a task in `queued`, `interrupted`, `in_review`, `unverified`,
 `failed` or `reject`, and moves it to `running` before it returns. It refuses
 `draft`, `running`, `pass`, `cancelled` and `accepted`. A dispatch out of `reject` is a
@@ -764,6 +778,7 @@ What it checks, in order:
 - **Profiles** (`profiles`, then one `profile:<id>` per profile): that `global.db` has at least one profile, and that each profile is logged in. A logged-out profile gets `thoth profile login <id>`; with no profile at all, the fix is `thoth profile login --harness claude-code|codex|antigravity`. Each profile's heading shows its stored tier (`Profile claude-a (Max)`, in Traditional Chinese `帳號 claude-a（Max）`); the detail is still what this check just saw. New (PANEL-3): the heading also names the login, the part of the login email before `@`: `Profile claude-a (alice, Max)`, `帳號 claude-a（alice，Max）`, from this check's email, else the stored one; without a name it is as before. `--json` does not change.
 - **This repository** (`repo`): that the current directory is in a git repository and that `thoth init` has been run for it.
 - **Checks** (`checks`): the approved checks of this repository. A check whose program is not on `PATH` right now fails, even when `thoth checks list` shows it as `approved` (an approval made while the program was missing still matches): `verify` could not run it. The fix names the program and shows how to put its folder on `PATH`; when the missing program is in `~/.cargo/bin` or `~/.local/bin`, the fix names that folder instead of a placeholder. A check whose pin changed since approval (`thoth checks list` calls it `stale`) is a warning, listed with what changed; approve it again in a terminal with `thoth checks approve` after looking at the change. Pending checks and an empty catalogue are warnings too. A check added with `--exe-pin path` is listed as `program pinned by path only`; that is information, not a warning.
+- **First model call** (`first_turn`, IMP-A5): for each profile, the newest run in this repository that recorded its first model call (the `first_turn` event), and whether that call carried more tokens of context than the setting `first-turn-warn-tokens` (default 60000). Over it is a warning naming the profile, its tokens and the prompt's size in bytes; the fix is to shrink the instruction files the harness loads from the repository before the prompt (CLAUDE.md for Claude Code, AGENTS.md for Codex, and what they import), or to raise the threshold with `thoth config set first-turn-warn-tokens N`. The figure is the whole first call, the prompt included. Codex reports no first-call figure, and a run whose first model call reports no usage records none, so neither is counted; with no such run at all the item is ok and says so. Like `checks`, it is `unknown` outside a git repository or before `thoth init`.
 - **Config file** (`config`): that `config.json`, when present, is a JSON object with only the known keys. A broken file is a warning: every setting stored in it is ignored (environment variables and defaults still apply). An unknown key is a warning and blocks nothing. `secrets.json` (the two API keys) is checked the same way, and on Linux it must be readable by you only.
 - **Claude Code plugin** (`plugin`): that `claude plugin list --json` shows an enabled `thoth@...` plugin of the same version as this thoth (a marketplace install's `-<hash>` suffix is fine). When claude itself cannot run, this item is `unknown`. Inside Thoth's own repository (the root's `.claude-plugin/marketplace.json` is named `thoth` and `plugins/thoth/.claude-plugin/plugin.json` exists) the install command points at that local folder; anywhere else it is `claude plugin marketplace add johnny-lo/Thoth`. (REVFIX-2) The local folder's path is quoted by the rule for word lines below (in double quotes when it holds white space and nothing a shell would act on).
 
@@ -812,9 +827,12 @@ and settles the row directly.
 
 (SMALL-11, behaviour change of `status`.) When the runner's recorded pid also
 no longer names its runner, `thoth status` (with or without a task, and the MCP
-`thoth_status`) settles the run itself before it prints: `interrupted`,
-`interrupted_reason` `crash`, an `error_text` naming the runner pid, and a
-`status_change` event with `detail.settled_by` `status`. For a runner pid
+`thoth_status`) settles the run itself before it prints, and (REVFIX-5) `thoth
+wait` (with a task or with `--run`, and the MCP `thoth_wait`) does the same at
+every poll: `interrupted`, `interrupted_reason` `crash`, an `error_text` naming
+the runner pid and the command that looked, and a `status_change` and a
+`run_interrupted` event with `detail.settled_by` `status` or `wait`, naming
+the command that settled it. For a runner pid
 recorded with its start (see "Cancelling" above) that means no process has the
 pid, or the process holding it now has another start (another process took the
 pid; the `error_text` then ends `pid PID now belongs to another process` and
@@ -825,10 +843,18 @@ start cannot be read, it means today's rule: no process has the pid, or it now
 runs a program that is not thoth (a process that cannot be asked about at all
 counts as alive). An implementer run's task becomes `interrupted`; a reviewer or
 spec reviewer run leaves its task as it is, so the review can be started again.
+(REVFIX-6) The judgement uses one read of the run's status, runner pid,
+recorded runner start and heartbeat, and the settlement is written only while
+the run is still `running` with that same pid, start and heartbeat: a
+settlement whose judgement is out of date (the run was settled, resumed or
+beat again in between) writes nothing, no run, task or event, and the command
+shows the state as it then reads it. Of two commands that judged the same run,
+only one settles it.
 A run whose runner is alive, or that has no recorded `runner_pid`, is never
 settled this way; `cancel` stays the way to stop it. `profile usage`'s
 `live_runs`, `recommend`'s live-run count and the live quota refresh no longer
-count such a run, even before `status` has settled it. `status` kills nothing.
+count such a run, even before `status` or `wait` has settled it. Neither
+command kills anything.
 
 **`runner-error.log`.** A detached runner has no stderr a human will ever see,
 so anything it cannot otherwise report (a DB write that failed, a kill that did

@@ -1,10 +1,3 @@
-//! `thoth transcript RUN [--offset N]` - what a run's worker did, read from
-//! its `stream.jsonl` and translated into a fixed-shape list of steps.
-//!
-//! Read-only: no events, no database writes, nothing in the run directory is
-//! touched. The caller pages through the file by byte offset, so a panel that
-//! polls does not re-read (or re-translate) what it already has.
-
 use crate::config::Paths;
 use crate::db::{global, state};
 use crate::ids;
@@ -17,7 +10,6 @@ use std::path::Path;
 
 const BRIEF_CHARS: usize = 300;
 
-/// Collapses runs of whitespace, trims, and caps at 300 characters.
 pub fn brief(s: &str) -> String {
     let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.chars().count() > BRIEF_CHARS {
@@ -97,7 +89,6 @@ fn s<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str)
 }
 
-/// Claude Code's tool name to (action, key of the input that names the target).
 fn claude_tool(name: &str) -> (&'static str, Option<&'static str>) {
     match name {
         "Read" => ("read", Some("file_path")),
@@ -120,7 +111,6 @@ fn is_codex(v: &Value, ty: &str) -> bool {
         || (ty == "error" && v.get("message").is_some())
 }
 
-/// Translates one parsed line. Each line is judged on its own shape.
 pub fn translate(at: u64, v: &Value) -> Vec<Step> {
     if v.get("event").is_some() {
         return Vec::new();
@@ -283,7 +273,6 @@ fn translate_codex(at: u64, ty: &str, v: &Value) -> Vec<Step> {
     out
 }
 
-/// What one pass over the file produced.
 struct Pass {
     next_offset: u64,
     lines: u64,
@@ -291,9 +280,6 @@ struct Pass {
     steps: Vec<Step>,
 }
 
-/// Consumes only complete lines (ending in `\n`) of `bytes`, which starts at
-/// file position `base`. Each line is masked before it is translated, so the
-/// 300-character cut never lands inside a secret that is still whole.
 fn consume(base: u64, bytes: &[u8], masker: &Masker) -> Pass {
     let mut pass = Pass {
         next_offset: base,
@@ -361,7 +347,25 @@ pub fn run(paths: &Paths, cwd: &Path, needle: &str, offset: u64, json: bool) -> 
     }
 
     let steps: Vec<Value> = pass.steps.iter().map(Step::to_json).collect();
-    let v = json!({
+    let ended = crate::model::RunStatus::parse(&run.status).is_ok_and(|s| s.is_terminal());
+    let (headline, next) = if ended {
+        (
+            format!(
+                "Run {} of task {} is {} and its transcript is read to offset {}; nothing more will be written.",
+                run.run_id, run.task_id, run.status, pass.next_offset
+            ),
+            Vec::new(),
+        )
+    } else {
+        (
+            format!(
+                "Run {} of task {} is {}; the commander reads more of its transcript from offset {}.",
+                run.run_id, run.task_id, run.status, pass.next_offset
+            ),
+            vec![format!("thoth transcript {} --offset {} --json", run.run_id, pass.next_offset)],
+        )
+    };
+    let mut v = json!({
         "run_id": run.run_id,
         "task_id": run.task_id,
         "role": run.role,
@@ -379,6 +383,7 @@ pub fn run(paths: &Paths, cwd: &Path, needle: &str, offset: u64, json: bool) -> 
         "skipped": pass.skipped,
         "steps": steps,
     });
+    crate::commands::hints::attach(&mut v, &headline, next);
 
     let mut human = format!(
         "{}  {}  {}  {}  {}  harness={}",

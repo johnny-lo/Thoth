@@ -10,17 +10,12 @@ use crate::spec::TaskSpec;
 use anyhow::{anyhow, Result};
 use rusqlite::Connection;
 
-/// What the third section of `run_worker_inner` settled about the session and
-/// the prompt it wrote to `prompt.txt`.
 pub(super) struct BuiltPrompt {
     pub(super) is_resume: bool,
     pub(super) session_id: String,
     pub(super) prompt: String,
 }
 
-// The moved statements borrow `&masker`, `&run_dir` and the like as they did when these
-// were owned locals; here they are already references, so the `&` is redundant and kept
-// so the statements stay word for word the same.
 #[allow(clippy::needless_borrow, clippy::needless_borrows_for_generic_args)]
 pub(super) fn build_run_prompt(
     conn: &Connection,
@@ -44,16 +39,11 @@ pub(super) fn build_run_prompt(
     let spec_review_mode = inputs.spec_review_mode;
     let code_review_mode = inputs.code_review_mode;
     let confirm_fix_commit = &inputs.confirm_fix_commit;
-    // A run that already has a started_at has had a session, so this is a resume.
     let is_resume = run.started_at.is_some() && run.harness_session_id.is_some();
     let session_id = run
         .harness_session_id
         .clone()
         .unwrap_or_else(ids::new_session_uuid);
-    // RD-1: each value the prompt embeds is masked on its own first, so an
-    // unterminated key block eats at most the rest of its own value and the
-    // prompt's later sections stay. Criterion ids, the checks and the
-    // research decision still come from the spec as stored.
     let mut prompt_redactions = crate::redact::Counts::default();
     let mask_into = |counts: &mut crate::redact::Counts, text: &str| -> String {
         let (masked, c) = masker.mask_text(text);
@@ -86,8 +76,6 @@ pub(super) fn build_run_prompt(
             spec_review_mode,
         )
     } else if let Some(fix) = &confirm_fix_commit {
-        // RFIX-1: the confirmer's prompt is the same for every harness but
-        // the line saying how the answer comes back.
         let how = if is_codex {
             crate::review_fix_edits::How::FinalMessage
         } else if profile.harness == crate::adapter::antigravity::HARNESS_NAME {
@@ -95,14 +83,12 @@ pub(super) fn build_run_prompt(
         } else {
             crate::review_fix_edits::How::ShellRedirect
         };
-        crate::review_fix_edits::confirm_prompt(&run.task_id, fix, how)
+        let mut prompt = crate::review_fix_edits::confirm_prompt(&run.task_id, fix, how);
+        if let Some(text) = crate::review_standard::for_run(conn, run)? {
+            prompt.push_str(&crate::review_standard::confirm_section(&text));
+        }
+        prompt
     } else if is_review {
-        // Fix round 1 (R1): the empty fallback tells the reviewer "the control
-        // plane captured no evidence for this task", which is a sentence it may
-        // reasonably PASS or UNVERIFY on - so a read failure here must not be
-        // indistinguishable from a task that genuinely has no evidence. The
-        // fallback stays (a reviewer with a thin prompt still beats a runner
-        // that refuses to start); the silence does not.
         let rows = state::list_evidence_for_task(conn, &run.task_id).unwrap_or_else(|e| {
             log_runner_error(
                 &run_dir,
@@ -114,10 +100,6 @@ pub(super) fn build_run_prompt(
             );
             Vec::new()
         });
-        // P7-2: every diff evidence's protected changes, one line each, as
-        // the review packet lists them. LESS-5: a line whose (run, path,
-        // status) a `protected_change_approved` event of that run covers says
-        // who approved it and why.
         let approvals: Vec<(String, String, String, String)> =
             state::events_since(conn, 0, Some(&run.task_id))
                 .unwrap_or_default()
@@ -220,9 +202,6 @@ pub(super) fn build_run_prompt(
             &protected_changes,
             sources.as_deref(),
         );
-        // REV-3 (AC2): a code review is told which required checks did not
-        // run on the run under review, as Thoth works them out now from the
-        // task's current spec and that run's verify rows.
         if !research {
             let not_run = (|| -> Result<Vec<crate::required_checks::NotRun>> {
                 let task = state::get_task(conn, &run.task_id)?
@@ -230,7 +209,7 @@ pub(super) fn build_run_prompt(
                 let target = crate::commands::review::target_run_id_for(conn, &run.run_id)?;
                 crate::required_checks::for_run(conn, &run.task_id, &task.spec, target.as_deref())
             })();
-            let required = match not_run {
+            let mut required = match not_run {
                 Ok(list) => crate::review_json::required_checks_prompt_section(
                     &crate::required_checks::lines(&list),
                 ),
@@ -242,8 +221,31 @@ pub(super) fn build_run_prompt(
                     "\n## Required checks not run\nThoth could not work out this list; judge from the evidence index which checks the spec's checks field lists did not run. Thoth still checks your report against the list when it receives it.\n".to_string()
                 }
             };
-            // MEAS-1 (AC3): the previous REJECT's findings to mark, by the
-            // rule Thoth checks the report with when it arrives.
+            let compared = (|| -> Result<Option<serde_json::Value>> {
+                let target = crate::commands::review::target_run_id_for(conn, &run.run_id)?
+                    .ok_or_else(|| anyhow!("the review has no target run"))?;
+                let comparison = match crate::commands::review_packet::newest_candidate_verify(conn, &run.task_id, &target)? {
+                    None => serde_json::Value::Null,
+                    Some(d) if d.is_null() => return Err(anyhow!("the newest verify_ran of run {target} could not be read")),
+                    Some(d) => d.get("base_comparison").cloned().unwrap_or(serde_json::Value::Null),
+                };
+                match comparison {
+                    serde_json::Value::Null => Ok(Some(serde_json::Value::Null)),
+                    c if c["checks"].is_array() => Ok(Some(c)),
+                    _ => Err(anyhow!("the base_comparison of the newest verify_ran of run {target} could not be read")),
+                }
+            })();
+            let compared = match compared {
+                Ok(c) => c,
+                Err(e) => {
+                    log_runner_error(
+                        &run_dir,
+                        &format!("working out the failures compared with the base for the review prompt failed: {e:#}"),
+                    );
+                    None
+                }
+            };
+            required.push_str(&crate::base_compare::prompt_section(compared.as_ref(), &mut |text| mask_into(counts, text)));
             let prior = (|| -> Result<crate::prior_rejection::Target> {
                 let target = crate::commands::review::target_run_id_for(conn, &run.run_id)?
                     .ok_or_else(|| anyhow!("the review has no target run"))?;
@@ -259,15 +261,37 @@ pub(super) fn build_run_prompt(
                     None
                 }
             };
-            // REV-3, MEAS-1 and, in edit mode, RFIX-1's section on how to
-            // attach a fix.
-            prompt.push_str(&crate::adapter::code_review_sections(
+            let round = (|| -> Result<String> {
+                let target = crate::commands::review::target_run_id_for(conn, &run.run_id)?;
+                crate::review_round::section(
+                    conn,
+                    &crate::review_round::Inputs {
+                        task_id: &run.task_id,
+                        target_run_id: target.as_deref(),
+                        git_dir: std::path::Path::new(&run.worktree),
+                        prior: prior.as_ref(),
+                    },
+                    &mut |text| mask_into(counts, text),
+                )
+            })();
+            let round = round.unwrap_or_else(|e| {
+                log_runner_error(
+                    &run_dir,
+                    &format!("working out the review round for the review prompt failed: {e:#}"),
+                );
+                crate::review_round::fallback_section()
+            });
+            prompt.push_str(&crate::adapter::code_review_sections_with_round(
                 &profile.harness,
                 &required,
                 prior.as_ref(),
+                Some(&round),
                 code_review_mode,
                 &mut |text| mask_into(counts, text),
             ));
+            if let Some(text) = crate::review_standard::for_run(conn, run)? {
+                prompt.push_str(&crate::review_standard::review_section(&text));
+            }
         } else if code_review_mode == crate::spec_edits::ReviewMode::Edit {
             prompt.push_str(&crate::review_fix_edits::edit_prompt_section(
                 profile.harness == crate::adapter::HARNESS_CLAUDE_CODE,
@@ -289,36 +313,24 @@ pub(super) fn build_run_prompt(
         let handoff = handoff.map(|h| crate::handoff::HandoffRef { reason: mask_into(counts, &h.reason), ..h });
         let checks = crate::checks::applicable_approved(conn, &spec.checks)?;
         let protected = crate::protected::Catalogue::load(conn)?;
-        if is_codex {
-            // scope §2.6: codex's sandbox cannot write a linked worktree's own
-            // gitdir, so unlike Claude Code its worker must not try to commit;
-            // thoth commits on its behalf below, once the run exits cleanly.
-            claude_code::build_codex_prompt(
-                &run.task_id,
-                &masked,
-                rework.as_ref(),
-                reroute.as_ref(),
-                handoff.as_ref(),
-                &checks,
-                &protected,
-                research,
-            )
-        } else {
-            claude_code::build_prompt(
-                &run.task_id,
-                &masked,
-                rework.as_ref(),
-                reroute.as_ref(),
-                handoff.as_ref(),
-                &checks,
-                &protected,
-                research,
-            )
-        }
+        let read_first: Vec<String> =
+            crate::read_first::of_spec(&run.spec).iter().map(|p| mask_into(counts, p)).collect();
+        let batch = crate::batch_review::prompt_section(conn, run, &mut |text| mask_into(counts, text))?;
+        let mut prompt = claude_code::build_implementer_prompt(
+            &run.task_id,
+            &masked,
+            &read_first,
+            rework.as_ref(),
+            reroute.as_ref(),
+            handoff.as_ref(),
+            &checks,
+            &protected,
+            !is_codex,
+            research,
+        );
+        prompt.push_str(&batch);
+        prompt
     };
-    // The whole prompt once more, for what was not masked value by value
-    // (the checks' commands, the protected files); markers are not counted
-    // again. `RESUME_PROMPT` is fixed text and is sent as it is.
     let prompt = if resume_prompt {
         prompt
     } else {

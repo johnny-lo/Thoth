@@ -1,15 +1,3 @@
-//! `thoth retro`: which kinds of review finding keep coming back.
-//!
-//! Every finding a reviewer reported in the last N days - each unmet
-//! criterion and each extra finding - is grouped by the `category` the
-//! reviewer picked from `review_json::CATEGORIES`. Grouping is plain counting,
-//! so the same reviews always give the same answer. A category seen twice or
-//! more, even in the same task's reworks, is worth turning into a lint rule or
-//! a check.
-//!
-//! Reads every registered repo on this machine through `usage::read_only`, the
-//! way `thoth report` does, and writes nothing.
-
 use crate::commands::usage;
 use crate::config::Paths;
 use crate::db::{reports, state};
@@ -21,23 +9,18 @@ use serde_json::{json, Value};
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 
-/// The group of findings with no category, or one not in `CATEGORIES`.
 pub const UNCLASSIFIED: &str = "unclassified";
 
-/// One stored review, as read from a repo's state.db.
 #[derive(Debug, Clone)]
 pub struct ReviewRow {
-    /// The repo's root path, from global.db's `repos` table.
     pub repo: String,
     pub task_id: String,
     pub title: String,
     pub review_id: String,
     pub created_at: String,
-    /// `reviews.findings` as stored.
     pub findings: String,
 }
 
-/// How many findings of each fix size; `unsized` counts those without one.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Sizes {
     pub s: usize,
@@ -78,11 +61,8 @@ pub struct Item {
     pub task_id: String,
     pub review_id: String,
     pub created_at: String,
-    /// `criterion` or `extra`.
     pub source: &'static str,
-    /// The criterion id; `None` for an extra finding.
     pub id: Option<String>,
-    /// An extra finding's severity; `None` for a criterion.
     pub severity: Option<String>,
     pub fix_size: Option<String>,
     pub note: String,
@@ -91,7 +71,6 @@ pub struct Item {
 #[derive(Debug, Clone)]
 pub struct Group {
     pub category: String,
-    /// In the order each task first appears.
     pub tasks: Vec<TaskRef>,
     pub sizes: Sizes,
     pub suggest_check: bool,
@@ -102,15 +81,12 @@ pub struct Group {
 pub struct Retro {
     pub days: u32,
     pub since: OffsetDateTime,
-    /// Reviews created inside the window.
     pub reviews: usize,
     pub sizes: Sizes,
     pub categories: Vec<Group>,
 }
 
 impl Group {
-    /// REV-2 (AC6): whether this category blocks, by REV-1's definition
-    /// (`review_json::category_blocks`); `unclassified` blocks.
     pub fn blocking(&self) -> bool {
         category_blocks(Some(&self.category))
     }
@@ -121,23 +97,17 @@ impl Retro {
         self.categories.iter().map(|g| g.findings.len()).sum()
     }
 
-    /// REV-2 (AC6): the findings in blocking categories.
     pub fn blocking_count(&self) -> usize {
         self.categories.iter().filter(|g| g.blocking()).map(|g| g.findings.len()).sum()
     }
 
-    /// REV-2 (AC6): the findings in advisory categories.
     pub fn advisory_count(&self) -> usize {
         self.finding_count() - self.blocking_count()
     }
 }
 
-/// Groups the findings of the reviews created no earlier than `days` × 24
-/// hours before `now`. A review whose `created_at` is not RFC 3339 is skipped.
 pub fn summarise(rows: &[ReviewRow], days: u32, now: OffsetDateTime) -> Retro {
     let since = now - Duration::days(i64::from(days));
-    // Oldest first, so each group lists its tasks in the order they first
-    // appeared.
     let mut in_window: Vec<(OffsetDateTime, &ReviewRow)> = rows
         .iter()
         .filter_map(|r| OffsetDateTime::parse(&r.created_at, &Rfc3339).ok().map(|t| (t, r)))
@@ -182,28 +152,36 @@ pub fn summarise(rows: &[ReviewRow], days: u32, now: OffsetDateTime) -> Retro {
     groups.sort_by(|a, b| {
         b.findings.len().cmp(&a.findings.len()).then_with(|| a.category.cmp(&b.category))
     });
-    // RFIX-1: an author check's record repeats the edit review it confirms,
-    // which is counted already; it is one review with it, not two.
     let reviews = in_window.iter().filter(|(_, r)| author_check_copied(r).is_none()).count();
     Retro { days, since, reviews, sizes, categories: groups }
 }
 
-/// RFIX-1: how many leading extra findings of an author check's record were
-/// copied from the edit review it confirms (`findings.author_check`), or
-/// `None` for any other review.
 fn author_check_copied(review: &ReviewRow) -> Option<usize> {
-    let stored: Value = serde_json::from_str(&review.findings).ok()?;
+    copied_extras(&serde_json::from_str(&review.findings).ok()?)
+}
+
+pub fn copied_extras(stored: &Value) -> Option<usize> {
     let marker = stored.get("author_check")?;
     Some(marker.get("copied_extra_findings").and_then(Value::as_u64).unwrap_or(0) as usize)
 }
 
-/// A review's findings with the group each belongs to: every unmet criterion
-/// and every extra finding. Stored findings are already normalised by
-/// `review_json::parse_review`; anything else is unclassified or unsized. An
-/// author check's record gives only the extra findings it added: its
-/// criteria and its first extras are the edit review's, counted there.
+pub fn is_source_check(stored: &Value) -> bool {
+    stored.get("sources").and_then(Value::as_array).is_some_and(|s| !s.is_empty())
+}
+
+pub fn raised_findings(stored: &Value) -> Vec<(&'static str, &Value)> {
+    let copied = copied_extras(stored);
+    let list = |key: &str| stored.get(key).and_then(Value::as_array).into_iter().flatten();
+    let unmet = |c: &&Value| c.get("verdict").and_then(Value::as_str).map(str::trim) == Some("unmet");
+    list("criteria")
+        .filter(|_| copied.is_none())
+        .filter(unmet)
+        .map(|c| ("criterion", c))
+        .chain(list("extra_findings").skip(copied.unwrap_or(0)).map(|e| ("extra", e)))
+        .collect()
+}
+
 fn findings_of(review: &ReviewRow) -> Vec<(String, Item)> {
-    let copied = author_check_copied(review);
     let stored: Value = serde_json::from_str(&review.findings).unwrap_or(Value::Null);
     let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).map(str::to_string);
     let category = |v: &Value| {
@@ -223,20 +201,16 @@ fn findings_of(review: &ReviewRow) -> Vec<(String, Item)> {
         fix_size: fix_size(v),
         note: text(v, "note").unwrap_or_default(),
     };
-    let list = |key: &str| stored.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
-
-    let mut out = Vec::new();
-    if copied.is_none() {
-        for c in list("criteria") {
-            if text(&c, "verdict").as_deref().map(str::trim) == Some("unmet") {
-                out.push((category(&c), item(&c, "criterion", text(&c, "id"), None)));
-            }
-        }
-    }
-    for e in list("extra_findings").into_iter().skip(copied.unwrap_or(0)) {
-        out.push((category(&e), item(&e, "extra", None, Some(text(&e, "severity").unwrap_or_default()))));
-    }
-    out
+    raised_findings(&stored)
+        .into_iter()
+        .map(|(source, v)| {
+            let (id, severity) = match source {
+                "criterion" => (text(v, "id"), None),
+                _ => (None, Some(text(v, "severity").unwrap_or_default())),
+            };
+            (category(v), item(v, source, id, severity))
+        })
+        .collect()
 }
 
 pub fn run(paths: &Paths, days: u32, json_output: bool) -> Result<i32> {
@@ -250,6 +224,17 @@ pub fn run(paths: &Paths, days: u32, json_output: bool) -> Result<i32> {
         o.insert("provider_split".to_string(), split.to_json());
         o.insert("fixed_by_behaviour".to_string(), fbb.to_json());
     }
+    crate::commands::hints::attach(
+        &mut v,
+        &format!(
+            "Retro of the last {} days: {} reviews with {} findings in {} categories; nothing is to be done.",
+            retro.days,
+            retro.reviews,
+            retro.finding_count(),
+            retro.categories.len()
+        ),
+        Vec::new(),
+    );
     let mut text = human(&retro);
     if retro.reviews > 0 {
         text.push('\n');
@@ -261,7 +246,6 @@ pub fn run(paths: &Paths, days: u32, json_output: bool) -> Result<i32> {
     Ok(0)
 }
 
-/// MEAS-0: which side of the same-/cross-provider split a review falls on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Side {
     Same,
@@ -280,8 +264,6 @@ impl Side {
         }
     }
 
-    /// Same or cross only when both runs exist and both stored a non-blank
-    /// provider; an external review (no reviewer run) is unknown.
     fn of(p: Option<&state::ReviewProviders>) -> Side {
         let known = |s: &Option<String>| s.as_deref().filter(|s| !s.is_empty()).map(str::to_string);
         match p.map(|p| (known(&p.implementer_provider), known(&p.reviewer_provider))) {
@@ -292,7 +274,6 @@ impl Side {
     }
 }
 
-/// MEAS-0: one side's counts, by the same rules as the top level.
 #[derive(Debug, Clone, Default)]
 struct SideCounts {
     reviews: usize,
@@ -344,10 +325,6 @@ impl ProviderSplit {
     }
 }
 
-/// MEAS-0: the reviews `summarise` counts, split by whether the reviewer run
-/// and the implementer run stored the same provider. The window, the skipped
-/// unreadable `created_at`, the author-check rule and the categories are
-/// `summarise`'s, so each side's counts add up to the top level's.
 fn provider_split(
     rows: &[ReviewRow],
     providers: &Providers,
@@ -389,8 +366,6 @@ fn provider_split(
 
 type Providers = std::collections::HashMap<(String, String), state::ReviewProviders>;
 
-/// MEAS-1: one review with its task and its target run's attempt; a repo's
-/// rows in age order.
 #[derive(Debug, Clone)]
 pub struct AttemptRow {
     pub repo: String,
@@ -400,7 +375,6 @@ pub struct AttemptRow {
     pub verdict: String,
 }
 
-/// MEAS-1: the four answers' counts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Marked {
     yes: usize,
@@ -429,22 +403,18 @@ impl Marked {
         format!("yes {} no {} not_fixed {} unmarked {}", self.yes, self.no, self.not_fixed, self.unmarked)
     }
 
-    /// A stored check's `counts`.
     fn of_counts(c: &Value) -> Marked {
         let n = |k: &str| c[k].as_u64().unwrap_or(0) as usize;
         Marked { yes: n("yes"), no: n("no"), not_fixed: n("not_fixed"), unmarked: n("unmarked") }
     }
 }
 
-/// MEAS-1 (AC7): `fixed_by_behaviour`, the marks on previous rejections.
 #[derive(Debug, Clone, Default)]
 pub struct FixedByBehaviour {
     reviews: usize,
     not_recorded: usize,
     total: Marked,
-    /// By the rejected finding's category, in output order.
     categories: Vec<(String, Marked)>,
-    /// `Side::ALL` order.
     sides: [Marked; 3],
 }
 
@@ -494,14 +464,6 @@ impl FixedByBehaviour {
     }
 }
 
-/// MEAS-1 (AC7): the marks of the reviews `summarise` counts (same window,
-/// unreadable `created_at` skipped, an author check's record left out so an
-/// edit-then-confirm chain counts once). A review counts when its record
-/// stores a check with status `checked`; a code review that had a REJECT to
-/// mark by `prior_rejection`'s rule but stores no check (written before
-/// MEAS-1) is `not_recorded` and counts in no bucket. `attempts` holds each
-/// repo's reviews in age order; `providers` gives the rejecting review's
-/// side (unknown when it is not found).
 pub fn fixed_by_behaviour(
     rows: &[ReviewRow],
     attempts: &[AttemptRow],
@@ -520,7 +482,7 @@ pub fn fixed_by_behaviour(
             continue;
         }
         let stored: Value = serde_json::from_str(&review.findings).unwrap_or(Value::Null);
-        if stored.get("sources").and_then(Value::as_array).is_some_and(|s| !s.is_empty()) {
+        if is_source_check(&stored) {
             continue;
         }
         let check = stored.get(crate::prior_rejection::CHECK_KEY).filter(|c| c.is_object());
@@ -563,8 +525,6 @@ pub fn fixed_by_behaviour(
     out
 }
 
-/// MEAS-1: whether `review` had a REJECT to mark by `prior_rejection`'s
-/// rule: the newest earlier record of its task with a lower attempt.
 fn had_reject_to_mark(review: &ReviewRow, attempts: &[AttemptRow]) -> bool {
     let Some(at) = attempts.iter().position(|a| a.repo == review.repo && a.review_id == review.review_id) else {
         return false;
@@ -580,10 +540,6 @@ fn had_reject_to_mark(review: &ReviewRow, attempts: &[AttemptRow]) -> bool {
         .is_some_and(|i| earlier[i].verdict.trim() == crate::review_json::Verdict::Reject.as_str())
 }
 
-/// Every review of every registered repo whose state.db exists, (MEAS-0)
-/// each review's verdict and run providers keyed by (repo root, review id),
-/// and (MEAS-1) each review's target attempt. No global.db means nothing has
-/// been reviewed on this machine yet.
 fn load(paths: &Paths) -> Result<(Vec<ReviewRow>, Providers, Vec<AttemptRow>)> {
     if !paths.global_db().is_file() {
         return Ok((Vec::new(), Providers::new(), Vec::new()));
@@ -837,8 +793,6 @@ mod tests {
         assert_eq!(r.reviews, 4);
     }
 
-    /// REV-2 (AC6): each group says whether it blocks, by REV-1's
-    /// definition, and the totals split into blocking and advisory.
     #[test]
     fn retro_splits_findings_into_blocking_and_advisory() {
         let no_label = r#"{"criteria":[{"id":"AC1","verdict":"unmet","evidence":[],"note":"n"}],"extra_findings":[]}"#;
@@ -864,11 +818,6 @@ mod tests {
         assert!(text.lines().any(|l| l.starts_with("test_missing ") && l.ends_with("(blocking)")), "{text}");
     }
 
-    /// MEAS-1 (AC7): a rework record whose previous attempt was rejected but
-    /// that has no stored check (written before MEAS-1) counts in
-    /// `not_recorded` and in no bucket; a record with a check counts its
-    /// marks by category and by the rejecting review's provider relation; a
-    /// rework after a PASS has nothing to mark.
     #[test]
     fn retro_counts_a_rework_record_without_a_check_as_not_recorded_only() {
         let reject = |task: &str, at: &str| row(task, at, &unmet("docs", "S"));
@@ -930,7 +879,6 @@ mod tests {
         assert_eq!(v["by_rejecting_review"]["cross_provider"], zero, "{v}");
         assert_eq!(v["by_rejecting_review"]["unknown"], zero, "{v}");
 
-        // Nothing at all: every key, zeros and [].
         let empty = fixed_by_behaviour(&[], &[], &Providers::new(), 7, now()).to_json();
         assert_eq!(
             empty,

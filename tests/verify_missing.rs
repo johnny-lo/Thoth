@@ -1,13 +1,8 @@
 mod common;
 
-// CK-1: a verify lists the approved checks the previous verify had and this
-// one does not (removed from the catalogue, or replaced and not re-approved),
-// and `checks remove` says whether the check was approved.
-
 use common::Fixture;
 use serde_json::{json, Value};
 
-/// `init`, a profile, a settled run. Returns (task_id, run_id).
 fn setup(f: &Fixture) -> (String, String) {
     f.cmd().arg("init").assert().success();
     f.add_profile("claude-b");
@@ -34,7 +29,6 @@ fn remove(f: &Fixture, id: &str) -> Value {
     serde_json::from_slice(&out.get_output().stdout).unwrap()
 }
 
-/// `verify RUN --json`: (exit code, parsed stdout).
 fn verify_json(f: &Fixture, run: &str, extra: &[&str]) -> (i32, Value) {
     let out = f
         .cmd()
@@ -47,7 +41,6 @@ fn verify_json(f: &Fixture, run: &str, extra: &[&str]) -> (i32, Value) {
     (out.status.code().unwrap(), v)
 }
 
-/// `verify RUN` without --json: (exit code, stdout).
 fn verify_human(f: &Fixture, run: &str) -> (i32, String) {
     verify_human_args(f, run, &[])
 }
@@ -57,7 +50,6 @@ fn verify_human_args(f: &Fixture, run: &str, extra: &[&str]) -> (i32, String) {
     (out.status.code().unwrap(), String::from_utf8(out.stdout).unwrap())
 }
 
-/// (seq, detail) of every verify_ran event, oldest first.
 fn verify_events(f: &Fixture) -> Vec<(i64, Value)> {
     let conn = f.state_conn();
     let mut stmt = conn
@@ -73,7 +65,6 @@ fn verify_events(f: &Fixture) -> Vec<(i64, Value)> {
         .collect()
 }
 
-/// t1's steps up to and including the second verify; returns (task, run).
 fn removed_then_verified_twice(f: &Fixture) -> (String, String) {
     let (task, run) = setup(f);
     add_check(f, "c-git");
@@ -107,8 +98,6 @@ fn a_removed_approved_check_is_listed_by_the_next_verify_and_recorded_in_its_eve
 
     remove(&f, "c-git2");
 
-    // The human text, before the next verify becomes the "previous" one: a
-    // dry run writes no event, so it still compares against the first verify.
     let (_, h2) = verify_human_args(&f, &run, &["--dry-run"]);
     assert!(
         h2.contains("approved checks missing since the previous verify (run "),
@@ -438,8 +427,6 @@ fn the_report_page_names_the_missing_checks_under_the_repo_and_stays_quiet_other
         ),
         "{page1}"
     );
-    // The page shows the verify time in the machine's local zone; `TZ` only
-    // pins it on Unix, so read the zone label back.
     let head = "（驗證 R-MISS-0，";
     let shown = &page1[page1.find(head).expect("the note names the verify run") + head.len()..];
     let len = common::shown_time_len(shown);

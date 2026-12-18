@@ -1,8 +1,3 @@
-//! LESS-1: a check keeps every approval the human gave it (H1), and a change
-//! that touches only package information in Cargo.toml / Cargo.lock is
-//! accepted against one of them (H2). Everything asserted here comes from the
-//! CLI's output and exit code; SQL only arranges the scene.
-
 mod common;
 
 use serde_json::{json, Value};
@@ -39,7 +34,6 @@ checksum = \"0000000000000000000000000000000000000000000000000000000000000000\"\
 const AUTO: &str = "auto-accepted (only package info changed): ";
 const NOTE: &str = "package-info auto-accept needs the approved copy of";
 
-/// The 1-based number of the first line of `text` that is exactly `line`.
 fn line_of(text: &str, line: &str) -> usize {
     text.split('\n').position(|l| l == line).unwrap_or_else(|| panic!("{line:?}")) + 1
 }
@@ -49,14 +43,10 @@ fn json_of(out: &[u8]) -> Value {
     serde_json::from_str(text.trim()).unwrap_or_else(|e| panic!("not JSON ({e}): {text}"))
 }
 
-/// Runs `args`, expects exit `code`, returns stdout.
 fn run(f: &common::Fixture, args: &[&str], code: i32) -> Vec<u8> {
     f.cmd().args(args).assert().code(code).get_output().stdout.clone()
 }
 
-/// init, one profile, one settled run. The fixture wrote a.txt raw, while git
-/// may have converted line endings when it checked the worktree out; both
-/// trees start from the worktree's bytes.
 fn settled(f: &common::Fixture) -> (String, String, PathBuf) {
     f.cmd().arg("init").assert().success();
     f.add_profile("claude-b");
@@ -68,7 +58,6 @@ fn settled(f: &common::Fixture) -> (String, String, PathBuf) {
     (task, run_id, wt)
 }
 
-/// `checks add ID --cmd "git --version" --input ...`.
 fn add(f: &common::Fixture, id: &str, inputs: &[&str]) {
     let mut c = f.cmd();
     c.args(["checks", "add", id, "--cmd", "git --version"]);
@@ -78,9 +67,6 @@ fn add(f: &common::Fixture, id: &str, inputs: &[&str]) {
     c.assert().success();
 }
 
-/// Commits the fixture's Cargo.toml and Cargo.lock and checks them out again,
-/// so the main tree and a later worktree went through the same line-ending
-/// conversion. Called before `settled`.
 fn commit_cargo(f: &common::Fixture) {
     let repo = f.repo_path();
     std::fs::write(repo.join("Cargo.toml"), CARGO_TOML).unwrap();
@@ -92,14 +78,12 @@ fn commit_cargo(f: &common::Fixture) {
     common::git(&repo, &["checkout", "HEAD", "--", "Cargo.toml", "Cargo.lock"]);
 }
 
-/// Replaces the first `from` in the file with `to`, keeping its line endings.
 fn edit(path: &Path, from: &str, to: &str) {
     let text = String::from_utf8(std::fs::read(path).unwrap()).unwrap();
     assert!(text.contains(from), "{} lacks {from:?}", path.display());
     std::fs::write(path, text.replacen(from, to, 1)).unwrap();
 }
 
-/// The line ending the file uses.
 fn newline(path: &Path) -> &'static str {
     if std::fs::read(path).unwrap().windows(2).any(|w| w == b"\r\n") {
         "\r\n"
@@ -108,7 +92,6 @@ fn newline(path: &Path) -> &'static str {
     }
 }
 
-/// The worktree's Cargo files set back to the main tree's bytes.
 fn restore_cargo(f: &common::Fixture, wt: &Path) {
     for name in ["Cargo.toml", "Cargo.lock"] {
         std::fs::copy(f.repo_path().join(name), wt.join(name)).unwrap();
@@ -140,7 +123,6 @@ fn list_human(f: &common::Fixture) -> String {
     String::from_utf8(run(f, &["checks", "list"], 0)).unwrap()
 }
 
-/// `verify RUN --json`, expecting exit 0 when `ok`, else 1.
 fn verify(f: &common::Fixture, run_id: &str, ok: bool) -> Value {
     json_of(&run(f, &["verify", run_id, "--json"], if ok { 0 } else { 1 }))
 }
@@ -153,8 +135,6 @@ fn evidence_detail(f: &common::Fixture, task: &str, code: &str) -> Value {
     json_of(&run(f, &["evidence", "show", code, "--task", task, "--json"], 0))["detail"].clone()
 }
 
-/// `doctor --json`'s `checks` item (doctor's exit code depends on items this
-/// file does not set up, so only this item is read).
 fn doctor_checks(f: &common::Fixture) -> Value {
     let out = f.cmd().args(["doctor", "--json"]).output().unwrap();
     let v = json_of(&out.stdout);
@@ -171,7 +151,6 @@ fn error_of(v: &Value) -> String {
     v["results"][0]["error"].as_str().unwrap_or_else(|| panic!("no error: {v:#}")).to_string()
 }
 
-/// The line of the human `checks list` output that starts with `id  `.
 fn list_line(human: &str, id: &str) -> String {
     human
         .lines()
@@ -196,7 +175,6 @@ fn check_approvals_main_and_run_approvals_both_count() {
     assert_eq!(a["approved"][0]["source"], "run", "{a:#}");
     let f2 = a["approved"][0]["fingerprint"].as_str().unwrap().to_string();
 
-    // the main tree still matches its own approval; the run's is the newest
     let l = list(&f);
     let c1 = row(&l, "c1");
     assert_eq!(c1["status"], "approved", "{l:#}");
@@ -221,18 +199,15 @@ fn check_approvals_main_and_run_approvals_both_count() {
     assert_eq!(d["fingerprint_ok"], true, "{d:#}");
     assert!(d.get("auto_accepted").is_none(), "{d:#}");
 
-    // approving the main tree again adds nothing
     let a = approve(&f, None);
     assert_eq!(a["approved"], json!([]), "{a:#}");
     assert!(a["unchanged"].as_array().unwrap().contains(&json!("c1")), "{a:#}");
     assert_eq!(row(&list(&f), "c1")["other_approvals"], 1);
 
-    // the worktree back at the main tree's bytes: the main approval
     std::fs::copy(f.repo_path().join("a.txt"), wt.join("a.txt")).unwrap();
     let v = verify(&f, &run_id, true);
     assert_eq!(v["results"][0]["approval"]["source"], "main", "{v:#}");
 
-    // a third content matches neither
     std::fs::write(wt.join("a.txt"), "third\n").unwrap();
     let v = verify(&f, &run_id, false);
     assert!(error_of(&v).starts_with("fingerprint mismatch for check c1: input=a.txt"), "{v:#}");
@@ -249,7 +224,6 @@ fn check_approvals_replacing_or_removing_a_check_forgets_every_approval() {
     approve(&f, Some(&run_id));
     assert_eq!(row(&list(&f), "c1")["other_approvals"], 1);
 
-    // the very same definition, added again
     add(&f, "c1", &["a.txt"]);
     let l = list(&f);
     let c1 = row(&l, "c1");
@@ -278,16 +252,13 @@ fn check_approvals_an_existing_approval_survives_the_upgrade() {
     let before = row(&list(&f), "c1").clone();
     assert!(before["approved_fingerprint"].is_string(), "{before:#}");
 
-    // back to a v5 state.db, as an older thoth left it
     f.state_conn()
         .execute_batch("DROP TABLE check_approvals; DELETE FROM schema_version WHERE version >= 6;")
         .unwrap();
 
-    // doctor reads it without upgrading it
     let ch = doctor_checks(&f);
     assert_eq!(ch["data"]["stale"], json!([]), "{ch:#}");
     assert_eq!(ch["data"]["approved"], 1, "{ch:#}");
-    // a broken fallback would list the check here instead
     assert_eq!(ch["data"]["unreadable"], json!([]), "{ch:#}");
 
     let l = list(&f);
@@ -317,7 +288,6 @@ fn check_approvals_only_package_info_changes_are_auto_accepted() {
     edit(&toml, "version = \"0.1.0\"", "version = \"0.1.1\"");
     edit(&toml, "description = \"demo\"", "description = \"demo two\"");
     edit(&lock, "version = \"0.1.0\"", "version = \"0.1.1\"");
-    // and Cargo.lock in the other line ending, as cargo rewrites it
     let text = String::from_utf8(std::fs::read(&lock).unwrap()).unwrap();
     let swapped = if text.contains("\r\n") { text.replace("\r\n", "\n") } else { text.replace('\n', "\r\n") };
     std::fs::write(&lock, swapped).unwrap();
@@ -348,10 +318,8 @@ fn check_approvals_only_package_info_changes_are_auto_accepted() {
     let human = verify_human(&f, &run_id, true);
     assert!(human.contains(&shown), "{human}");
 
-    // the main tree is untouched: an exact match
     assert_eq!(row(&list(&f), "c2")["match"], "exact");
 
-    // the same change merged into the main tree
     restore_cargo_into_main(&f, &wt);
     let l = list(&f);
     let c2 = row(&l, "c2");
@@ -363,7 +331,6 @@ fn check_approvals_only_package_info_changes_are_auto_accepted() {
     let ch = doctor_checks(&f);
     assert_eq!(ch["data"]["stale"], json!([]), "{ch:#}");
 
-    // approving it gives it an exact approval of its own
     let a = approve(&f, None);
     assert!(a["approved"].as_array().unwrap().iter().any(|x| x["check_id"] == "c2"), "{a:#}");
     let l = list(&f);
@@ -371,7 +338,6 @@ fn check_approvals_only_package_info_changes_are_auto_accepted() {
     assert_eq!(row(&l, "c2")["other_approvals"], 1, "{l:#}");
 }
 
-/// The worktree's Cargo files copied into the main tree.
 fn restore_cargo_into_main(f: &common::Fixture, wt: &Path) {
     for name in ["Cargo.toml", "Cargo.lock"] {
         std::fs::copy(wt.join(name), f.repo_path().join(name)).unwrap();
@@ -388,7 +354,6 @@ fn check_approvals_any_other_cargo_change_still_needs_the_human() {
     let (toml_path, lock_path) = (wt.join("Cargo.toml"), wt.join("Cargo.lock"));
     let (toml, lock): (&Path, &Path) = (&toml_path, &lock_path);
 
-    // (which file, from, to); several edits for one case apply in order
     type Edit<'a> = (&'a Path, &'a str, &'a str);
     let cases: &[(&str, &[Edit])] = &[
         ("a: a dependency's version", &[(toml, "serde = \"1.0.1\"", "serde = \"1.0.2\"")]),
@@ -441,7 +406,6 @@ fn check_approvals_without_the_approved_copy_the_human_is_asked() {
     assert!(err.contains(&format!("{NOTE} Cargo.toml")), "{err}");
     assert!(err.ends_with(&format!("approve it with: thoth checks approve --run {run_id} --reason \"WHY\"")), "{err}");
 
-    // an exact match keeps the copy again
     std::fs::write(&toml, &main_toml).unwrap();
     let v = verify(&f, &run_id, true);
     assert_eq!(v["results"][0]["approval"]["match"], "exact", "{v:#}");
@@ -449,7 +413,6 @@ fn check_approvals_without_the_approved_copy_the_human_is_asked() {
     let v = verify(&f, &run_id, true);
     assert_eq!(v["results"][0]["approval"]["match"], "package_info_only", "{v:#}");
 
-    // a copy whose bytes no longer hash to its name is not used
     std::fs::write(&copy, b"something else").unwrap();
     let v = verify(&f, &run_id, false);
     let err = error_of(&v);

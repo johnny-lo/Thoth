@@ -1,6 +1,5 @@
 export type Lang = 'en' | 'zh-TW'
 
-/** The `language` option as a table name; anything but `zh-TW` reads as English. */
 export function langOf(value: unknown): Lang {
   return value === 'zh-TW' ? 'zh-TW' : 'en'
 }
@@ -23,7 +22,7 @@ const EN = {
   aTask: 'a task',
   ask: 'Ask the commander',
   report: 'Open report',
-  open: 'Open',
+  open: 'Open panel',
   askText: 'Thoth task "{title}" is now {status}. Please take a look and tell me the next step.',
   reportFailed: 'Could not open the Thoth report; run `thoth doctor`',
   watch: 'Watch worker',
@@ -123,7 +122,7 @@ const ZH_TW: Record<Key, string> = {
   aTask: '一件任務',
   ask: '問指揮官',
   report: '打開報告',
-  open: '打開',
+  open: '打開面板',
   askText: 'Thoth 任務「{title}」目前是{status}，請看一下並告訴我下一步。',
   reportFailed: '打不開 Thoth 報告：請跑 `thoth doctor`',
   watch: '看 worker',
@@ -202,14 +201,12 @@ const ZH_TW: Record<Key, string> = {
 
 const TABLES: Record<Lang, Record<Key, string>> = { en: EN, 'zh-TW': ZH_TW }
 
-/** The label for `key` in `lang`, its `{name}` slots filled from `vars`. */
 export function t(lang: Lang, key: Key, vars: Record<string, string | number> = {}): string {
   return TABLES[lang][key].replace(/\{(\w+)\}/g, (slot, name: string) =>
     name in vars ? String(vars[name]) : slot,
   )
 }
 
-/** Whether `key` names a label, for keys built from thoth's own words (a status, a window name). */
 export function hasKey(key: string): key is Key {
   return key in EN
 }

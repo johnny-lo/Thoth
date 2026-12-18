@@ -1,15 +1,3 @@
-//! `thoth profile login` (setup scope SETUP-2): open a CLI's own login
-//! screen in this terminal, with the profile's directory and environment
-//! already set, then register the profile once the CLI itself says it is
-//! logged in.
-//!
-//! Thoth never reads, lists or copies anything in the profile directory or
-//! the CLIs' own directories: whether the login worked comes only from
-//! `profile::probe_auth_profile` (the CLI's own status command). Nothing is
-//! written for a profile that is not logged in, so running it again is safe.
-//! Only a person at a terminal may run it: it refuses inside a run
-//! (`THOTH_RUN_ID`) and without a terminal on stdin and stdout.
-
 use crate::adapter::{antigravity, HARNESS_CODEX};
 use crate::commands::profile;
 use crate::config::Paths;
@@ -21,9 +9,6 @@ use crate::plan_label;
 use anyhow::{anyhow, Context, Result};
 use std::path::PathBuf;
 
-/// Test-only switch: `1` skips the terminal check (the tests' stdio is
-/// piped). It never skips the `THOTH_RUN_ID` refusal. `thoth setup` reads the
-/// same variable the same way.
 pub(crate) const SKIP_TTY_CHECK_VAR: &str = "THOTH_LOGIN_SKIP_TTY_CHECK";
 
 pub struct LoginArgs<'a> {
@@ -34,13 +19,10 @@ pub struct LoginArgs<'a> {
     pub json: bool,
 }
 
-/// The first of `<prefix>-a` ... `<prefix>-z` that `taken` says is free.
 pub fn next_free_id(prefix: &str, taken: &dyn Fn(&str) -> bool) -> Option<String> {
     ('a'..='z').map(|c| format!("{prefix}-{c}")).find(|id| !taken(id))
 }
 
-/// An id `login` may create: 1-64 ASCII letters, digits, `-`, `_` or `.`,
-/// not starting with `.`.
 pub fn valid_login_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
@@ -56,9 +38,6 @@ fn id_prefix(harness: &str) -> &'static str {
     }
 }
 
-/// The harness a new id names by its prefix: `claude-` is claude-code,
-/// `codex-` codex, `agy-` antigravity, with at least one character after the
-/// prefix. The prefixes are lower case and matched as written.
 fn infer_harness(id: &str) -> Option<&'static str> {
     [
         ("claude-", crate::adapter::HARNESS_CLAUDE_CODE),
@@ -78,13 +57,11 @@ fn default_provider(harness: &str) -> &'static str {
     }
 }
 
-/// A message from the table: English for `--json`, else `THOTH_LANG`'s.
 fn msg(json: bool, key: &str, args: &[&str]) -> String {
     let lang = if json { Lang::En } else { Lang::from_env() };
     lang::fill(lang::text(lang, key), args)
 }
 
-/// The one way this command refuses: an error on stderr, nothing on stdout, exit 1.
 fn refuse(json: bool, key: &str, args: &[&str]) -> Result<i32> {
     output::emit_err(json, &msg(json, key, args));
     Ok(1)
@@ -95,19 +72,16 @@ pub(crate) fn stdio_is_terminal() -> bool {
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
-/// What `login` is about to log in to.
 struct Target {
     id: String,
     harness: String,
     provider: String,
-    /// The registered row, for a profile that already exists.
     existing: Option<Profile>,
 }
 
 pub fn run(paths: &Paths, args: LoginArgs<'_>) -> Result<i32> {
     let json = args.json;
 
-    // Two gates, before any database or directory is touched.
     if std::env::var_os("THOTH_RUN_ID").is_some() {
         return refuse(json, "login.refuse.in_run", &[]);
     }
@@ -130,8 +104,6 @@ pub fn run(paths: &Paths, args: LoginArgs<'_>) -> Result<i32> {
     let new = target.existing.is_none();
     let is_agy = target.harness == antigravity::HARNESS_NAME;
 
-    // The directory the CLI keeps this account in, and the string the probe
-    // (and, for claude and codex, the registration) uses.
     let (dir, probe_dir) = match &target.existing {
         Some(row) => {
             let dir = PathBuf::from(&row.config_dir);
@@ -142,7 +114,6 @@ pub fn run(paths: &Paths, args: LoginArgs<'_>) -> Result<i32> {
             (dir, row.config_dir.clone())
         }
         None if is_agy => {
-            // agy's own data directory: agy creates it, not thoth.
             let dir = antigravity::fixed_config_dir()?;
             let shown = dir.display().to_string();
             (dir, shown)
@@ -161,7 +132,6 @@ pub fn run(paths: &Paths, args: LoginArgs<'_>) -> Result<i32> {
         h if h == antigravity::HARNESS_NAME => msg(false, "login.open.agy", &[&target.id]),
         _ => msg(false, "login.open.claude", &[&target.id, &probe_dir]),
     };
-    // stdout carries only the result object under --json.
     if json {
         masked_eprintln!("{open}");
     } else {
@@ -213,8 +183,6 @@ pub fn run(paths: &Paths, args: LoginArgs<'_>) -> Result<i32> {
 
     if new {
         if is_agy {
-            // `profile add` requires the directory to exist; an empty one is
-            // harmless to agy, and the adapter only looks in it for transcripts.
             if !dir.is_dir() {
                 std::fs::create_dir_all(&dir)
                     .with_context(|| format!("cannot create {}", dir.display()))?;
@@ -230,14 +198,9 @@ pub fn run(paths: &Paths, args: LoginArgs<'_>) -> Result<i32> {
         global::set_profile_account_label(&conn, &profile.profile_id, label)?;
         profile.account_label = Some(label.to_string());
     }
-    // TIER-1: the tier the CLI just reported; a failed write only warns.
     plan_label::remember_or_warn(&conn, &profile.profile_id, status.subscription_type.as_deref());
-    // PANEL-3: the login name of the email it reported, the same way.
     crate::login_name::remember_or_warn(&conn, &profile.profile_id, status.email.as_deref());
-    // MODELS-1: the model list the CLI just reported, the same way.
     crate::model_list::remember_or_warn(&conn, &profile.profile_id, &status);
-    // FC-1: the runner marked this profile `logged_out`; the CLI now says it
-    // is logged in, so it is active again.
     if target.existing.as_ref().is_some_and(|row| row.status == "logged_out") {
         profile::restore_login(paths, &profile.profile_id, "profile login")?;
     }
@@ -270,8 +233,6 @@ pub fn run(paths: &Paths, args: LoginArgs<'_>) -> Result<i32> {
     Ok(0)
 }
 
-/// The profile to log in to, by the rules in order; `Err(code)` once a
-/// refusal has been printed.
 fn decide_target(conn: &rusqlite::Connection, args: &LoginArgs<'_>) -> Result<std::result::Result<Target, i32>> {
     let json = args.json;
     let existing_target = |row: Profile| -> Result<std::result::Result<Target, i32>> {
@@ -312,7 +273,6 @@ fn decide_target(conn: &rusqlite::Connection, args: &LoginArgs<'_>) -> Result<st
             if !valid_login_id(id) {
                 return refuse(json, "login.refuse.bad_id", &[id]).map(Err);
             }
-            // PANEL-3: a new `claude-x`, `codex-x` or `agy-x` names its CLI.
             let Some(harness) = args.harness.or_else(|| infer_harness(id)) else {
                 return refuse(json, "login.refuse.need_harness", &[id]).map(Err);
             };
@@ -346,9 +306,6 @@ fn decide_target(conn: &rusqlite::Connection, args: &LoginArgs<'_>) -> Result<st
     Ok(Ok(Target { id, harness: harness.to_string(), provider, existing: None }))
 }
 
-/// Runs the harness's login command in this terminal (inherited stdio) and
-/// waits for it, ignoring Ctrl+C meanwhile. Returns its exit code, which
-/// does not decide anything: only the probe afterwards does.
 fn launch(harness: &str, config_dir: &str) -> Result<Option<i32>> {
     let adapter = crate::adapter::for_harness(harness);
     let cwd = std::env::current_dir()?;

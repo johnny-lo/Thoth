@@ -1,17 +1,3 @@
-//! S3-9: the handoff file a re-dispatch writes when the task's previous run
-//! stopped before it finished (quota, timeout, crash).
-//!
-//! The file holds only what Thoth can work out itself - the run rows, their
-//! events and evidence rows, and git's output in the worktree - never the
-//! previous worker's stream, stderr, result.json or summary: a worker's own
-//! account of its work is not evidence. The new worker's prompt carries only
-//! the path (`PATH`), and dispatch records a `handoff_written` event with the
-//! file's hash.
-//!
-//! Neither `gather`/`render_facts` nor `write` looks at the task's status: deciding whether a
-//! dispatch is a handoff is the caller's job (`commands::dispatch`, and later
-//! the runner's automatic takeover, S3-10).
-
 use crate::db::global;
 use crate::db::state::{self, Run};
 use crate::redact::{Counts, Masker};
@@ -21,10 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-/// Where the file sits in the worktree, relative to its root. Also the value
-/// of the run spec's `handoff.path` and of the event's `path`.
 pub const PATH: &str = ".agent/handoff.md";
-/// The run directory's copy.
 pub const RUN_DIR_FILE: &str = "handoff.md";
 
 const LOG_LINES: usize = 50;
@@ -32,15 +15,12 @@ const STATUS_LINES: usize = 200;
 const DIFF_STAT_LINES: usize = 200;
 const EVIDENCE_ROWS: usize = 100;
 
-/// The run this handoff is for: where it goes and what it runs with.
 pub struct Target<'a> {
     pub profile: &'a str,
     pub harness: &'a str,
     pub model: &'a str,
 }
 
-/// The `handoff` object in a run's spec. `TaskSpec` ignores the key; only
-/// `parse_handoff` reads it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoffRef {
     pub previous_run: String,
@@ -50,14 +30,11 @@ pub struct HandoffRef {
     pub path: String,
 }
 
-/// Reads the `handoff` key back out of a run's spec. Never fails: a missing
-/// key, an unparseable spec and a value of the wrong shape are all "none".
 pub fn parse_handoff(spec_json: &str) -> Option<HandoffRef> {
     let v: serde_json::Value = serde_json::from_str(spec_json).ok()?;
     serde_json::from_value(v.get("handoff")?.clone()).ok()
 }
 
-/// Why the previous run stopped: its `interrupted_reason`, else its status.
 pub fn reason(previous: &Run) -> String {
     previous
         .interrupted_reason
@@ -66,8 +43,6 @@ pub fn reason(previous: &Run) -> String {
         .unwrap_or_else(|| previous.status.clone())
 }
 
-/// The harness the previous run was launched with: its `run_started` event's
-/// `harness`, else its profile's, else `unknown`.
 pub fn previous_harness(conn: &Connection, gconn: &Connection, previous: &Run) -> Result<String> {
     let from_event = state::events_since(conn, 0, Some(&previous.task_id))?
         .into_iter()
@@ -88,7 +63,6 @@ pub fn previous_harness(conn: &Connection, gconn: &Connection, previous: &Run) -
         .unwrap_or_else(|| "unknown".to_string()))
 }
 
-/// One command evidence row as the handoff lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvidenceLine {
     pub code: String,
@@ -96,8 +70,6 @@ pub struct EvidenceLine {
     pub label: String,
 }
 
-/// Everything the file says, gathered. `render_facts` turns it into text and
-/// has no other input, so the unit tests can hand it any facts they like.
 #[derive(Debug, Clone)]
 pub struct Facts {
     pub task_id: String,
@@ -114,7 +86,6 @@ pub struct Facts {
     pub to_model: String,
     pub branch: String,
     pub base_commit: String,
-    /// Each git output, or git's error.
     pub log: Result<String, String>,
     pub status: Result<String, String>,
     pub diff_stat: Result<String, String>,
@@ -127,8 +98,6 @@ fn code_number(code: &str) -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-/// The command evidence of every run of `previous`'s attempt up to and
-/// including `previous`, by code number.
 fn evidence_lines(conn: &Connection, previous: &Run) -> Result<Vec<EvidenceLine>> {
     let runs: Vec<String> = state::list_runs_for_task(conn, &previous.task_id)?
         .into_iter()
@@ -155,9 +124,6 @@ fn git(result: Result<String>) -> Result<String, String> {
     result.map_err(|e| format!("{e:#}"))
 }
 
-/// Reads the facts for a handoff from `previous` to `to`. Git runs in the
-/// previous run's worktree; a git failure is recorded in the facts, not
-/// returned. Only a database read can fail this.
 pub fn gather(
     conn: &Connection,
     gconn: &Connection,
@@ -187,14 +153,10 @@ pub fn gather(
     })
 }
 
-/// CR and LF become spaces, so a label or a commit title cannot start a new
-/// line (and with it a new heading) in the file.
 fn one_line(text: &str) -> String {
     text.replace(['\r', '\n'], " ")
 }
 
-/// The first `n` lines of `text`, then `... (K more lines)` when `K` lines
-/// were left out. That extra line is not one of the `n`.
 pub fn cap_lines(text: &str, n: usize) -> Vec<String> {
     let lines: Vec<&str> = text.lines().collect();
     let mut out: Vec<String> = lines.iter().take(n).map(|l| l.to_string()).collect();
@@ -223,7 +185,6 @@ fn push_git(
         Err(e) => s.push_str(&format!("(unavailable: {})\n", one_line(mask(e).trim()))),
         Ok(text) if text.trim().is_empty() => s.push_str("(nothing)\n"),
         Ok(text) => {
-            // An indented block: git's own lines cannot be read as headings.
             for line in cap_lines(mask(text).trim_end(), n) {
                 let line = if scrub { one_line(&line) } else { line };
                 s.push_str("    ");
@@ -235,9 +196,6 @@ fn push_git(
     s.push('\n');
 }
 
-/// The file's text and what was masked in it. RD-1: every value taken from
-/// `f` is masked before `one_line` and `cap_lines`, so a secret with a line
-/// break in it is still found.
 pub fn render_facts(f: &Facts, masker: &Masker) -> (String, Counts) {
     let mut counts = Counts::default();
     let mut mask = |text: &str| {
@@ -309,19 +267,13 @@ pub fn render_facts(f: &Facts, masker: &Masker) -> (String, Counts) {
     (s, counts)
 }
 
-/// What `write` wrote.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Written {
     pub sha256: String,
     pub bytes: u64,
-    /// What the masking in `write` found; `render_facts`'s own counts are
-    /// the caller's to merge in.
     pub redactions: Counts,
 }
 
-/// Writes `content`, masked (RD-1), to `<run_dir>/handoff.md` and
-/// `<worktree>/.agent/handoff.md` (creating `.agent/` if needed, overwriting
-/// an existing file). The hash and size are of the bytes written.
 pub fn write(run_dir: &Path, worktree: &Path, content: &str, masker: &Masker) -> Result<Written> {
     let (content, redactions) = masker.mask_text(content);
     let content = content.as_str();
@@ -342,7 +294,6 @@ pub fn write(run_dir: &Path, worktree: &Path, content: &str, masker: &Masker) ->
     })
 }
 
-/// Removes `<worktree>/.agent/handoff.md`. A missing file is not an error.
 pub fn remove(worktree: &Path) -> Result<()> {
     let path = worktree.join(".agent").join("handoff.md");
     match std::fs::remove_file(&path) {
@@ -383,8 +334,6 @@ mod tests {
         (1..=n).map(|i| format!("line {i}\n")).collect()
     }
 
-    /// The lines of `text` after `heading` up to the next blank-line-separated
-    /// heading, i.e. the section body.
     fn section<'a>(text: &'a str, heading: &str, next: &str) -> &'a str {
         let start = text.find(heading).expect("heading") + heading.len();
         let end = text[start..].find(next).map(|i| start + i).unwrap_or(text.len());
@@ -420,7 +369,6 @@ mod tests {
     #[test]
     fn a_hundred_and_three_rows_list_the_newest_hundred() {
         let mut f = facts();
-        // Shuffled on purpose: the file orders them by number itself.
         f.evidence = (1..=103)
             .rev()
             .map(|i| EvidenceLine { code: format!("E{i:03}"), exit_code: Some(0), label: format!("cmd {i}") })

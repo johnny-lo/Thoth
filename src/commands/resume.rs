@@ -13,21 +13,8 @@ pub fn run(paths: &Paths, cwd: &Path, needle: &str, json: bool) -> Result<i32> {
     let run_id = ids::resolve_prefix(&state::list_run_ids(&conn)?, needle)?;
     let run = state::get_run(&conn, &run_id)?
         .ok_or_else(|| anyhow::anyhow!("run {run_id} disappeared"))?;
-    // DEMO-1 (AC3): the run's profile, before any check of the run's role or
-    // status, so the refusal never depends on them.
     crate::adapter::demo::refuse_outside_demo_home(paths, &run.account)?;
 
-    // Task 7 fix round 1 (I1): a reviewer run is not resumable, and this check
-    // comes before every other precondition because an interrupted reviewer run
-    // with a live session satisfies all of them. Resuming one would write
-    // `tasks.status = running` below, moving the task out of `in_review` for
-    // the review's whole duration - and, if the resumed review then reached no
-    // verdict, leaving it `running` for good, a status `review start` and
-    // `dispatch` both refuse. A review is read-only and cheap to restart, so
-    // the supported recovery is a fresh `review start`, which already reuses
-    // the review worktree (see `a_crashed_reviewer_leaves_the_task_in_review...`).
-    // Refuses the same way every other precondition here does: `bail!`, so
-    // nothing is written and `main` renders it in the caller's chosen shape.
     if run.role == role::REVIEWER {
         bail!(
             "run {run_id} is a reviewer run for task {}, and reviews are not resumable \
@@ -37,7 +24,6 @@ pub fn run(paths: &Paths, cwd: &Path, needle: &str, json: bool) -> Result<i32> {
             run.task_id
         );
     }
-    // SR-2: likewise a spec reviewer; `spec review start` reuses its worktree.
     if run.role == role::SPEC_REVIEWER {
         bail!(
             "run {run_id} is a spec reviewer run for task {}, and spec reviews are not resumable; \
@@ -55,8 +41,6 @@ pub fn run(paths: &Paths, cwd: &Path, needle: &str, json: bool) -> Result<i32> {
     if run.started_at.is_none() {
         bail!("run {run_id} never started, so there is no session to resume");
     }
-    // Resume is bound to the config dir that created the session
-    // (01-claude-cli-identity.md:130), so the profile must still agree.
     let gconn = db::open_global(paths)?;
     let profile = match global::get_profile(&gconn, &run.account)? {
         None => bail!("profile {} is gone; reroute instead of resuming", run.account),
@@ -69,15 +53,9 @@ pub fn run(paths: &Paths, cwd: &Path, needle: &str, json: bool) -> Result<i32> {
         ),
         Some(p) => p,
     };
-    // A resumed run keeps its model, so the same rule `dispatch` applies.
-    // MODELS-1: then the stored model list (agy) or the account's recorded
-    // unavailable models (Claude); `resume` runs no login check, so it has
-    // only the stored list.
     let known_models = crate::model_list::known_models_text(&gconn, &profile);
     crate::adapter::for_harness(&profile.harness).check_model(&profile.profile_id, &run.model, &known_models)?;
     let model_warning = crate::model_list::check_launch(&gconn, &profile, &run.model, None)?;
-    // SMALL-9a: the quota reserve, read before the write transaction below
-    // and refused inside it, after the refusals there.
     let reserve = crate::commands::quota_reserve::launch_gate(
         crate::commands::settings::quota_reserve_percent(&paths.home),
         &profile.profile_id,
@@ -87,33 +65,29 @@ pub fn run(paths: &Paths, cwd: &Path, needle: &str, json: bool) -> Result<i32> {
             .as_deref(),
     );
 
-    // Sets `runs.status` back to `queued` while keeping `started_at` and
-    // `harness_session_id` intact - that pair of untouched columns is exactly
-    // what tells the runner (`is_resume` in `runner::run_worker_inner`) to
-    // build a resume command (`--resume <session_id>`, or `codex exec resume
-    // <thread_id>`) instead of a fresh one.
-    //
-    // Important 5 (whole-branch review): every precondition above is about
-    // *this* run, and none of them notices that another run of the same task
-    // is already live. The case that bites: R1 is interrupted, the operator
-    // reroutes with `dispatch` (R2 starts in the same worktree, same attempt),
-    // and then runs `thoth resume R1` - two `claude` workers committing
-    // into one worktree, both writing `.agent/result.json`. A live reviewer
-    // run is covered by the same check. Checked inside the write transaction
-    // that performs `prepare_resume`, immediately before it, so a `dispatch`
-    // racing this one either loses the write lock and then sees the resumed
-    // row, or commits first and is seen here.
+    let path_advisory = match state::get_task(&conn, &run.task_id) {
+        Ok(Some(task)) => {
+            crate::checks::launch_path::advisory(&conn, &paths.home, &task.spec, Path::new(&run.worktree))
+        }
+        _ => Vec::new(),
+    };
+
     let tx = db::write_tx(&conn)?;
-    // WT-1: a pass, cancelled or accepted task is finished, and its worktree
-    // may already have been removed, so none of its runs is resumed.
     if let Some(task) = state::get_task(&tx, &run.task_id)? {
         if matches!(
             TaskStatus::parse(&task.status),
-            Ok(TaskStatus::Pass | TaskStatus::Cancelled | TaskStatus::Accepted)
+            Ok(
+                TaskStatus::Pass
+                    | TaskStatus::Cancelled
+                    | TaskStatus::Accepted
+                    | TaskStatus::MergedOutside
+                    | TaskStatus::ReviewDeferred
+                    | TaskStatus::BatchRejected
+            )
         ) {
-            drop(tx); // explicit: rolls back, though nothing has been written yet
+            drop(tx);
             bail!(
-                "task {} is '{}'; resume needs a task that is not pass, cancelled or accepted",
+                "task {} is '{}'; resume needs a task that is not pass, cancelled or accepted, nor merged_outside, review_deferred or batch_rejected",
                 run.task_id,
                 task.status
             );
@@ -123,7 +97,7 @@ pub fn run(paths: &Paths, cwd: &Path, needle: &str, json: bool) -> Result<i32> {
         .into_iter()
         .find(|r| r.run_id != run_id)
     {
-        drop(tx); // explicit: rolls back, though nothing has been written yet
+        drop(tx);
         bail!(
             "{}",
             crate::commands::live_run_refusal(
@@ -133,9 +107,6 @@ pub fn run(paths: &Paths, cwd: &Path, needle: &str, json: bool) -> Result<i32> {
             )
         );
     }
-    // S3-9 AC7: once a later run of the same attempt has started on this
-    // worktree (a handoff), resuming the old conversation would carry on over
-    // the newer run's changes and mix the two.
     if let Some(newer) = state::list_runs_for_task(&tx, &run.task_id)?
         .into_iter()
         .find(|r| {
@@ -145,7 +116,7 @@ pub fn run(paths: &Paths, cwd: &Path, needle: &str, json: bool) -> Result<i32> {
                 && r.run_id > run_id
         })
     {
-        drop(tx); // explicit: rolls back, though nothing has been written yet
+        drop(tx);
         bail!(
             "refusing to resume run {run_id}: its work was continued by run {} in the same \
              worktree, so resuming would mix the two. Dispatch task {} again instead.",
@@ -156,14 +127,12 @@ pub fn run(paths: &Paths, cwd: &Path, needle: &str, json: bool) -> Result<i32> {
     let reserve_note = match reserve {
         Ok(note) => note,
         Err(e) => {
-            drop(tx); // explicit: rolls back, though nothing has been written yet
+            drop(tx);
             return Err(e);
         }
     };
     state::prepare_resume(&tx, &run_id)?;
     tx.commit()?;
-    // The detached runner inherits this process's environment, so the binary
-    // this shell would launch is the binary the resumed run will use.
     let harness_bin = crate::adapter::harness_bin(&profile.harness);
     if let Err(e) = state::set_run_harness_bin(&conn, &run_id, &harness_bin) {
         masked_eprintln!(
@@ -174,13 +143,6 @@ pub fn run(paths: &Paths, cwd: &Path, needle: &str, json: bool) -> Result<i32> {
     let runner = crate::commands::dispatch::spawn_runner(&root, &run_id)?;
     let runner_pid = runner.pid;
 
-    // I3 (fix round 2, mirrors dispatch.rs's I2 controller ruling): the
-    // runner is already live at this point, so a failure in any of the
-    // bookkeeping below must not be reported as a failed resume - that would
-    // make an operator think resume never took, and a retry would then race
-    // a runner that is, in fact, already running. Every write from here on
-    // is best-effort: collect failures into `warnings` and still return
-    // success.
     let mut warnings: Vec<String> = Vec::new();
     warnings.extend(model_warning);
     warnings.extend(reserve_note);
@@ -224,15 +186,14 @@ pub fn run(paths: &Paths, cwd: &Path, needle: &str, json: bool) -> Result<i32> {
         ));
     }
 
-    // Warnings travel on stderr in human mode (so they cannot be mistaken
-    // for the run id a script parses) and inside the document in --json
-    // mode, same convention as `dispatch`.
+    warnings.extend(path_advisory);
+
     if !json {
         for w in &warnings {
             masked_eprintln!("warning: {w}");
         }
     }
-    let v = serde_json::json!({
+    let mut v = serde_json::json!({
         "ok": true,
         "run_id": run_id,
         "task_id": run.task_id,
@@ -240,6 +201,11 @@ pub fn run(paths: &Paths, cwd: &Path, needle: &str, json: bool) -> Result<i32> {
         "runner_pid": runner_pid,
         "warnings": warnings,
     });
+    crate::commands::hints::attach(
+        &mut v,
+        &format!("Run {run_id} of task {} is resuming; the commander waits for it.", run.task_id),
+        vec![crate::commands::hints::wait_run(&run_id)],
+    );
     output::emit(
         json,
         &v,

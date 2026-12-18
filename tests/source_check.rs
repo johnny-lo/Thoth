@@ -1,5 +1,3 @@
-//! RES-1b: source checking through CLI output, the three offline harnesses,
-//! their argv logs and the files they exchange with Thoth.
 mod common;
 
 use common::Fixture;
@@ -10,7 +8,6 @@ const TOOLS: &str = "Bash,Read,Glob,Grep";
 const CODEX: &str = "gpt-5.6-luna";
 const AGY: &str = "gemini-3.8-flash-low";
 const SPEC: &str = r#"{"goal":"research retries","task_type":"research","acceptance_criteria":["AC1: report retry behaviour"],"constraints":[],"non_goals":[],"excluded_alternatives":[]}"#;
-/// `AGY_REVIEWER_TOOLS` (AGY-1: `read_file` beside `view_file`).
 const AGY_TOOLS: &[&str] = &[
     "read_file",
     "view_file",
@@ -189,7 +186,6 @@ fn codex_source_check_pass_records_sources_claims_events_and_read_only_web_args(
     );
     assert!(!args.iter().any(|a| a.contains("network_access")));
     assert!(args.contains(&"--output-schema".to_string()));
-    // BRIEF-1: the claims and their sources are shown only with --full.
     let show = json_ok(&f, &["review", "show", &task, "--full", "--json"]);
     assert_eq!(show["verdict"], "PASS");
     assert_eq!(show["findings"]["sources"].as_array().unwrap().len(), 2);
@@ -381,8 +377,13 @@ fn same_provider_source_checker_uses_existing_reason_gate_and_claude_web_tools()
         "source_check",
         &[("FAKE_CLAUDE_ARGS_LOG", log.to_str().unwrap())],
     );
+    let wt = r["worktree"].as_str().unwrap().replace('\\', "/");
+    let root = match wt.split_once(':') {
+        Some((drive, rest)) => format!("//{}{rest}", drive.to_lowercase()),
+        None => format!("/{wt}"),
+    };
     let tools = format!(
-        "Read,Glob,Grep,Bash(\"{}\" evidence show *),Write(./.agent/**),Edit(./.agent/**),WebFetch,WebSearch",
+        "Read,Glob,Grep,Bash(\"{}\" evidence show *),Write({root}/.agent/**),Edit({root}/.agent/**),WebFetch,WebSearch",
         env!("CARGO_BIN_EXE_thoth")
     );
     assert_eq!(r["allowed_tools"], tools);
@@ -626,19 +627,21 @@ fn research_spec_review_keeps_network_off_and_code_review_keeps_original_tools()
         "in_review"
     );
     let r = start(&f, &task, "claude-a", "review_pass", &[]);
+    let wt = r["worktree"].as_str().unwrap().replace('\\', "/");
+    let root = match wt.split_once(':') {
+        Some((drive, rest)) => format!("//{}{rest}", drive.to_lowercase()),
+        None => format!("/{wt}"),
+    };
     assert_eq!(
         r["allowed_tools"],
         format!(
-            "Read,Glob,Grep,Bash(\"{}\" evidence show *),Write(./.agent/**),Edit(./.agent/**)",
+            "Read,Glob,Grep,Bash(\"{}\" evidence show *),Write({root}/.agent/**),Edit({root}/.agent/**)",
             env!("CARGO_BIN_EXE_thoth")
         )
     );
     assert_eq!(wait(&f, r["run_id"].as_str().unwrap())["verdict"], "PASS");
 }
 
-/// REV-2 (AC3): a recorded research source check is no code review, so
-/// `review show` has `blocking`, `advisory` and `has_blocking_findings` null
-/// and prints neither of the two human lines.
 #[test]
 fn review_show_of_a_source_check_has_null_blocking_keys() {
     let f = setup();
@@ -664,9 +667,6 @@ fn review_show_of_a_source_check_has_null_blocking_keys() {
     assert!(!human.lines().any(|l| l.starts_with("  advisory (not required): ")), "{human}");
 }
 
-/// SMALL-18 C3: the runner records no stream reads for a source check, so a
-/// codex source check's citation never read is warned about with the
-/// `evidence show` text, not the text about files never read.
 #[test]
 fn a_codex_source_checks_unopened_citation_keeps_the_evidence_show_text() {
     let f = setup();

@@ -1,7 +1,3 @@
-//! SR-1: `thoth spec review record|show`, the first-dispatch gate for
-//! important/high tasks, the approval bound to the spec bytes, and the stop
-//! after three REVISE in a row.
-
 mod common;
 
 use common::Fixture;
@@ -16,7 +12,6 @@ const APPROVE_DOC: &str = r#"{"verdict":"APPROVE","criteria":[{"id":"AC1","verdi
 const REVISE_DOC: &str = r#"{"verdict":"REVISE","criteria":[{"id":"AC1","verdict":"revise","findings":[{"check":"exists","location":"src/ledger.rs:40","note":"there is no reject_double_spend function"}]},{"id":"AC2","verdict":"ok","findings":[]}]}"#;
 const REWRITTEN: &str = r#"{"goal":"guard the ledger, rejecting a double spend before it is written","acceptance_criteria":["AC1: rejects a double spend","AC2: logs the rejection"],"constraints":[],"non_goals":[],"excluded_alternatives":[],"risk":"important"}"#;
 
-/// `COUNT(*)` of `task_id`'s events of exactly one `type`.
 fn count_events(f: &Fixture, task_id: &str, event_type: &str) -> i64 {
     f.state_conn()
         .query_row(
@@ -27,7 +22,6 @@ fn count_events(f: &Fixture, task_id: &str, event_type: &str) -> i64 {
         .unwrap()
 }
 
-/// `(run_id, detail)` of every event of one type of a task, in seq order.
 fn event_rows(f: &Fixture, task_id: &str, event_type: &str) -> Vec<(Option<String>, Value)> {
     let conn = f.state_conn();
     let mut stmt = conn
@@ -160,8 +154,6 @@ fn worktree_a1(f: &Fixture, task: &str) -> PathBuf {
         .join(format!("{task}-a1"))
 }
 
-/// A `thoth` for the background, with `f.cmd()`'s environment, that pauses
-/// at the debug-build test seam `pause_var` until `pause` is deleted.
 fn paused_cmd(f: &Fixture, pause_var: &str, pause: &Path) -> Command {
     let mut c = common::scrubbed(Command::new(env!("CARGO_BIN_EXE_thoth")));
     for var in [
@@ -188,7 +180,6 @@ fn paused_cmd(f: &Fixture, pause_var: &str, pause: &Path) -> Command {
     c
 }
 
-/// Waits until `child` has created `pause`; panics if it exits first.
 fn wait_for_pause(child: &mut Child, pause: &Path) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while !pause.exists() {
@@ -222,6 +213,8 @@ fn an_approve_of_the_current_spec_lets_an_important_task_dispatch() {
         sorted_keys(&r),
         [
             "approved",
+            "headline",
+            "next_commands",
             "required_before_dispatch",
             "revise_streak",
             "risk",
@@ -405,8 +398,6 @@ fn three_revises_in_a_row_stop_dispatch_even_with_the_skip_flag() {
     assert_eq!(r3["revise_streak"], 3);
     assert_eq!(r3["stalled"], true);
 
-    // The same third REVISE without --json, on a second task: the stuck tail
-    // comes after the closing parenthesis.
     let (task_h, _) = f.create_task(IMPORTANT);
     record_ok(&f, &task_h, &revise);
     record_ok(&f, &task_h, &revise);
@@ -441,7 +432,6 @@ fn three_revises_in_a_row_stop_dispatch_even_with_the_skip_flag() {
     f.dispatch(&task, "claude-b", "crash", &[]);
     f.wait_for(&task, "120s");
 
-    // An APPROVE between REVISEs ends the streak.
     let f2 = standard();
     let (task2, _) = f2.create_task(IMPORTANT);
     let revise2 = write_json(&f2, "revise.json", REVISE_DOC);
@@ -455,7 +445,6 @@ fn three_revises_in_a_row_stop_dispatch_even_with_the_skip_flag() {
     assert_eq!(s["stalled"], false);
     assert_eq!(s["approved"], false);
 
-    // The stuck message offers `task close`; the stuck task is still queued.
     let f3 = standard();
     let (task3, _) = f3.create_task(IMPORTANT);
     let revise3 = write_json(&f3, "revise.json", REVISE_DOC);
@@ -644,9 +633,11 @@ fn show_with_no_review_has_the_same_keys() {
         sorted_keys(&s),
         [
             "approved",
-            // BRIEF-1: the newest spec review's short conclusion, null here
             "brief",
+            "consistency",
+            "headline",
             "newest",
+            "next_commands",
             "pending_edits",
             "required_before_dispatch",
             "review_count",
@@ -747,10 +738,6 @@ fn mcp_records_shows_and_skips() {
 
     let list = s.send(&json!({"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}));
     let tools = list["result"]["tools"].as_array().unwrap();
-    // thoth_review_confirm sits after thoth_review_start, one place before
-    // these.
-    // AUTO-1a: no hard-coded total (the pipeline tools were added); every
-    // tool is listed once and thoth_guide stays last.
     let unique: std::collections::BTreeSet<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(unique.len(), tools.len());
     assert_eq!(tools.last().unwrap()["name"], "thoth_guide");
@@ -946,11 +933,6 @@ fn a_spec_changed_during_dispatch_is_refused() {
     assert!(!wt.exists(), "{}", wt.display());
 }
 
-/// SR-4 (AC3): an externally recorded review carries `refused_edits` `[]`
-/// in its event and in `show --json`'s `newest`, and an `edits` key in the
-/// recorded file is still ignored, so nothing there is refused. Every command
-/// drops the inherited variables whose names hold KEY, TOKEN, SECRET or
-/// PASSWORD (names only) and reads Thoth through the CLI.
 #[test]
 fn sr4_a_recorded_review_lists_no_refused_edits() {
     let f = common::fixture();
@@ -958,7 +940,6 @@ fn sr4_a_recorded_review_lists_no_refused_edits() {
         let mut c = f.cmd();
         for (name, _) in std::env::vars_os() {
             let upper = name.to_string_lossy().to_ascii_uppercase();
-            // GITENV-1: with GIT_CONFIG_KEY_n the count and values go too, so git never sees a count without its keys
             if ["KEY", "TOKEN", "SECRET", "PASSWORD"].iter().any(|w| upper.contains(w)) || upper == "GIT_CONFIG_COUNT" || upper.starts_with("GIT_CONFIG_VALUE_") {
                 c.env_remove(&name);
             }

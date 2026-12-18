@@ -1,7 +1,3 @@
-//! S3-9: the handoff file a dispatch writes when it continues a run that
-//! stopped early (quota, timeout, crash). Always the fakes (`fake-claude`,
-//! `fake-codex`); nothing here reaches a network or a real harness.
-
 mod common;
 
 use common::Fixture;
@@ -17,10 +13,6 @@ fn init() -> Fixture {
     f
 }
 
-/// Dispatches `task_id` to `profile` with the `hooks` scenario stopped by a
-/// quota error after two captured commands (the same set-up as
-/// tests/evidence.rs's resume test), waits for `interrupted`, and returns the
-/// run id and the worktree.
 fn interrupt_by_quota(f: &Fixture, task_id: &str, profile: &str) -> (String, PathBuf) {
     let mut c = f.cmd();
     c.env("FAKE_SCENARIO", "hooks")
@@ -65,8 +57,6 @@ fn handoff_in(wt: &Path) -> PathBuf {
     wt.join(".agent").join("handoff.md")
 }
 
-/// (a)'s set-up: claude-b stops on quota with E001 and E002 captured, then
-/// the task goes to codex-a and reaches `in_review`.
 struct HandedToCodex {
     f: Fixture,
     task_id: String,
@@ -94,15 +84,12 @@ fn handed_to_codex() -> HandedToCodex {
     HandedToCodex { f, task_id, previous, wt, d }
 }
 
-// (a) -------------------------------------------------------------------------
-
 #[test]
 fn a_a_quota_stop_handed_to_codex_writes_the_handoff_and_records_it() {
     let HandedToCodex { f, task_id, previous, wt, d } = handed_to_codex();
     let new_run = d["run_id"].as_str().unwrap().to_string();
     let run_dir = PathBuf::from(d["run_dir"].as_str().unwrap());
 
-    // both copies exist and are the same
     let in_wt = fs::read(handoff_in(&wt)).expect("worktree .agent/handoff.md");
     let in_run_dir = fs::read(run_dir.join("handoff.md")).expect("run directory handoff.md");
     assert_eq!(in_wt, in_run_dir);
@@ -112,13 +99,11 @@ fn a_a_quota_stop_handed_to_codex_writes_the_handoff_and_records_it() {
     assert!(text.contains("E001"), "{text}");
     assert!(text.contains("E002"), "{text}");
 
-    // the prompt names the file and carries none of it
     let prompt = fs::read_to_string(run_dir.join("prompt.txt")).unwrap();
     assert!(prompt.contains(".agent/handoff.md"), "{prompt}");
     assert!(prompt.contains("## Continuing an interrupted run"), "{prompt}");
     assert!(!prompt.contains("## Evidence so far"), "{prompt}");
 
-    // one handoff_written event for the new run
     let events = handoff_events(&f, &task_id);
     assert_eq!(events.len(), 1, "{events:?}");
     let (event_run, detail) = &events[0];
@@ -129,7 +114,6 @@ fn a_a_quota_stop_handed_to_codex_writes_the_handoff_and_records_it() {
     assert_eq!(detail["previous_run"], previous.as_str(), "{detail}");
     assert_eq!(detail["path"], ".agent/handoff.md", "{detail}");
 
-    // dispatch --json
     assert_eq!(d["attempt"].as_i64(), Some(1), "{d}");
     assert_eq!(d["worktree_reused"], true, "{d}");
     assert_eq!(d["handoff"]["previous_run"], previous.as_str(), "{d}");
@@ -137,7 +121,6 @@ fn a_a_quota_stop_handed_to_codex_writes_the_handoff_and_records_it() {
 
     assert_eq!(f.task_status(&task_id), "in_review");
 
-    // review packet: --json and Markdown
     let mut c = f.cmd();
     c.args(["review", "packet", &task_id, "--json"]);
     let packet: Value =
@@ -159,8 +142,6 @@ fn a_a_quota_stop_handed_to_codex_writes_the_handoff_and_records_it() {
     assert!(line.contains("continued from"), "{line}");
 }
 
-// (b) -------------------------------------------------------------------------
-
 #[test]
 fn b_another_claude_profile_continuing_is_not_cross_provider() {
     let f = init();
@@ -178,8 +159,6 @@ fn b_another_claude_profile_continuing_is_not_cross_provider() {
     assert_eq!(events[0].1["cross_provider"], false, "{:?}", events[0]);
 }
 
-// (c) -------------------------------------------------------------------------
-
 #[test]
 fn c_a_first_dispatch_from_queued_writes_no_handoff() {
     let f = init();
@@ -196,8 +175,6 @@ fn c_a_first_dispatch_from_queued_writes_no_handoff() {
     assert!(!prompt.contains("## Continuing an interrupted run"), "{prompt}");
     assert!(d["handoff"].is_null(), "{d}");
 }
-
-// (d) -------------------------------------------------------------------------
 
 #[test]
 fn d_resume_writes_no_handoff() {
@@ -218,8 +195,6 @@ fn d_resume_writes_no_handoff() {
     assert!(handoff_events(&f, &task_id).is_empty());
 }
 
-// (f) -------------------------------------------------------------------------
-
 #[test]
 fn f_a_timed_out_run_redispatched_gets_a_handoff_with_reason_timeout() {
     let f = init();
@@ -235,8 +210,6 @@ fn f_a_timed_out_run_redispatched_gets_a_handoff_with_reason_timeout() {
     assert_eq!(d["handoff"]["previous_run"], first["run_id"], "{d}");
     f.wait_for(&task_id, "120s");
 }
-
-// (g) -------------------------------------------------------------------------
 
 #[test]
 fn g_a_handoff_that_cannot_be_written_fails_the_dispatch_and_writes_nothing() {
@@ -267,8 +240,6 @@ fn g_a_handoff_that_cannot_be_written_fails_the_dispatch_and_writes_nothing() {
     assert_eq!(f.task_status(&task_id), "interrupted");
 }
 
-// (h) -------------------------------------------------------------------------
-
 #[test]
 fn h_a_stale_handoff_is_removed_by_a_dispatch_that_is_not_a_handoff() {
     let f = init();
@@ -277,19 +248,15 @@ fn h_a_stale_handoff_is_removed_by_a_dispatch_that_is_not_a_handoff() {
     let (task_id, _) = f.create_task(Fixture::SPEC);
     let (_previous, wt) = interrupt_by_quota(&f, &task_id, "claude-b");
 
-    // a handoff whose run is refused by rule 1
     f.dispatch(&task_id, "claude-a", "bad_result", &[]);
     assert_eq!(f.wait_for(&task_id, "120s").1, "unverified");
     assert!(handoff_in(&wt).exists());
 
-    // out of unverified: a reroute, not a handoff
     let d = f.dispatch(&task_id, "claude-a", "ok", &[]);
     assert!(!handoff_in(&wt).exists(), "the stale handoff must be gone on return");
     assert!(d["handoff"].is_null(), "{d}");
     f.wait_for(&task_id, "120s");
 }
-
-// (i) -------------------------------------------------------------------------
 
 #[test]
 fn i_the_handoff_file_is_not_in_the_candidate_commit_or_the_diff_evidence() {
@@ -318,8 +285,6 @@ fn i_the_handoff_file_is_not_in_the_candidate_commit_or_the_diff_evidence() {
     }
 }
 
-// (j) -------------------------------------------------------------------------
-
 #[test]
 fn j_a_run_that_was_continued_cannot_be_resumed() {
     let HandedToCodex { f, task_id, previous, d, .. } = handed_to_codex();
@@ -337,10 +302,6 @@ fn j_a_run_that_was_continued_cannot_be_resumed() {
     assert!(stderr.contains("continued"), "{stderr}");
 }
 
-// S3-10 AC10, moved from tests/handover.rs (RJ-1 removed the handover; the
-// handoff of a named re-dispatch it checked stays) ---------------------------
-
-/// One implementer run of the task, as `thoth status TASK --json` shows it.
 #[derive(Debug, Clone)]
 struct RunRow {
     run_id: String,
@@ -350,7 +311,6 @@ struct RunRow {
     run_dir: String,
 }
 
-/// The task's implementer runs, oldest first (by run id).
 fn runs(f: &Fixture, task_id: &str) -> Vec<RunRow> {
     let mut c = f.cmd();
     c.args(["status", task_id, "--json"]);
@@ -372,8 +332,6 @@ fn runs(f: &Fixture, task_id: &str) -> Vec<RunRow> {
     rows
 }
 
-/// The rework section of a run's prompt: from `## Previous attempt was
-/// rejected` up to the next `\n## ` heading (or the end).
 fn rework_section(run_dir: &str) -> String {
     let prompt = fs::read_to_string(Path::new(run_dir).join("prompt.txt")).unwrap();
     let start = prompt
@@ -388,7 +346,6 @@ fn wait_task(f: &Fixture, task_id: &str) -> String {
     f.wait_for(task_id, "120s").1
 }
 
-/// Copy of tests/rework.rs's `rejected_task`, with this file's profile names.
 fn rejected_task(f: &Fixture, spec: &str) -> (String, String) {
     f.add_profile("a-claude");
     f.add_profile("b-claude");

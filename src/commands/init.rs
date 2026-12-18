@@ -8,8 +8,6 @@ use crate::worktree;
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
-/// Registers the repository containing `cwd` without printing anything;
-/// returns its repo id, root and state.db path. `thoth setup` calls it too.
 pub fn init_repo(paths: &Paths, cwd: &Path) -> Result<(String, PathBuf, PathBuf)> {
     let root = worktree::repo_root_from(cwd)?;
     let repo_id = ids::repo_id_for(&root)?;
@@ -38,12 +36,21 @@ pub fn init_repo(paths: &Paths, cwd: &Path) -> Result<(String, PathBuf, PathBuf)
 pub fn run(paths: &Paths, cwd: &Path, json: bool) -> Result<i32> {
     let (repo_id, root, state_db) = init_repo(paths, cwd)?;
 
-    let v = serde_json::json!({
+    let mut v = serde_json::json!({
         "ok": true,
         "repo_id": repo_id,
         "repo_root": root.display().to_string(),
         "state_db": state_db.display().to_string(),
     });
+    crate::commands::hints::attach(
+        &mut v,
+        &crate::commands::hints::fit(
+            &format!("Repository {repo_id} at "),
+            &root.display().to_string(),
+            " is initialized; nothing is to be done.",
+        ),
+        Vec::new(),
+    );
     output::emit(
         json,
         &v,

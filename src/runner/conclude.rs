@@ -15,9 +15,6 @@ use anyhow::Result;
 use rusqlite::Connection;
 use std::path::Path;
 
-// The moved statements borrow `&masker`, `&run_dir` and the like as they did when these
-// were owned locals; here they are already references, so the `&` is redundant and kept
-// so the statements stay word for word the same.
 #[allow(clippy::needless_borrow, clippy::needless_borrows_for_generic_args, clippy::too_many_arguments)]
 pub(super) fn conclude_run(
     paths: &Paths,
@@ -54,8 +51,6 @@ pub(super) fn conclude_run(
         ingested;
 
     let mut outcome = classify_outcome(&tally, exit_code, &ingest_outcome, kill);
-    // AGYOUT-1: a reviewer's or spec reviewer's refused document is named in
-    // the note; it never read result.json.
     if is_review || is_spec_review {
         if let crate::ingest::IngestOutcome::Invalid { reason } = &ingest_outcome {
             if outcome.note == format!("result.json rejected: {reason}") {
@@ -69,18 +64,12 @@ pub(super) fn conclude_run(
             "{line} (agy's own print timeout, not thoth's wall-clock limit; agy below 1.2.6 stops after 5 minutes by default)"
         );
     }
-    // brief §5: for a reviewer run the *task* status is the verdict. The run
-    // status and the interruption classification are untouched - quota, crash
-    // and timeout mean the same thing for a reviewer as for a worker.
     if let Some(v) = review_verdict {
         outcome.note = format!("review verdict {}: {}", v.as_str(), outcome.note);
     }
     if let Some(v) = spec_verdict {
         outcome.note = format!("spec review verdict {}: {}", v.as_str(), outcome.note);
     }
-    // FC-1 (H2): a run that ended in error, not quota and not our own kill,
-    // gets one auth check (the one `profile check` runs; it spends no quota).
-    // Only the CLI itself saying "not logged in" reclassifies the run.
     let login_check = if kill.is_none() && needs_login_check(&outcome) {
         Some(apply_login_check(
             &mut outcome,
@@ -91,19 +80,6 @@ pub(super) fn conclude_run(
         None
     };
 
-    // The one decision that differs by role, in one place. An implementer run
-    // writes whatever `classify_outcome` decided, exactly as in Phase 1. A
-    // reviewer run writes its verdict or nothing at all - never `running`,
-    // never `failed`, never `interrupted` - so a review that did not reach a
-    // verdict leaves the task `in_review` and `thoth review start` can be
-    // run again.
-    //
-    // Whole-branch review Important 1: the reviewer's write is *conditional*
-    // on the task still being `in_review`. A Supervisor who rerouted the task
-    // while the review was in flight (or a second review that landed first)
-    // must not have a stale verdict stamped over what the task is doing now;
-    // `settle_terminal` records the not-applied verdict instead.
-    // SR-2: a spec reviewer never writes the task's status, whatever happened.
     let task_status: Option<TaskStatusWrite> = if is_spec_review || review_settled {
         None
     } else if is_review {
@@ -149,14 +125,8 @@ pub(super) fn conclude_run(
         "inbox_unpaired": watch.as_ref().map(|w| w.pairer.pending()).unwrap_or(0),
         "review_verdict": review_verdict.map(|v| v.as_str()),
         "spec_review_verdict": spec_verdict.map(|v| v.as_str()),
-        // Overwritten with `null` by `settle_terminal` if a conditional write
-        // turns out not to apply, with `task_status_not_applied` beside it.
         "task_status_written": task_status.map(|w| w.to.as_str()),
-        // FC-1: what the runner's auth check said; null when none ran.
         "login_check": login_check,
-        // FC-2: how many `run_retry` events this run wrote, why the runner
-        // stopped relaunching (null: the last launch was not a transient
-        // failure), and, for `launch_error`, what failed.
         "retries": retries,
         "retry_stop": retry_stop,
         "retry_error": retry_error,
@@ -170,7 +140,6 @@ pub(super) fn conclude_run(
     } else {
         None
     };
-    // S3-12: before the final `status_change`, whatever the outcome.
     crate::run_quota::record(
         conn,
         &gconn,
@@ -181,7 +150,6 @@ pub(super) fn conclude_run(
         tally.session_id.as_deref(),
         &ended_at,
     );
-    // MODELS-1: a model this account cannot use, learned from the result line.
     record_model_unavailable(
         conn,
         &gconn,
@@ -203,11 +171,9 @@ pub(super) fn conclude_run(
         status_change_detail,
     )?;
     crate::records::export_quietly(paths, &run_dir);
-    // WT-1: a task that just became pass or cancelled no longer needs its
-    // worker worktree. Never `?` and never touches the run's outcome; the
-    // review worktree is left for the next full sweep.
     if let Ok(Some(task)) = state::get_task(conn, &run.task_id) {
-        if task.status == TaskStatus::Pass.as_str() || task.status == TaskStatus::Cancelled.as_str() {
+        let over = [TaskStatus::Pass, TaskStatus::Cancelled, TaskStatus::MergedOutside];
+        if over.iter().any(|s| s.as_str() == task.status) {
             use crate::commands::worktrees::{sweep, Scope, SOURCE_RUNNER};
             match sweep(paths, repo_id, repo_root, conn, Scope::Task(&run.task_id), SOURCE_RUNNER) {
                 Ok(s) => {
@@ -219,7 +185,10 @@ pub(super) fn conclude_run(
                         );
                     }
                 }
-                Err(e) => log_runner_error(&run_dir, &format!("worktree sweep failed: {e:#}")),
+                Err(e) => match crate::commands::worktrees::skipped(&e) {
+                    Some(cause) => log_runner_error(&run_dir, &format!("worktree sweep skipped: {cause}")),
+                    None => log_runner_error(&run_dir, &format!("worktree sweep failed: {e:#}")),
+                },
             }
         }
     }

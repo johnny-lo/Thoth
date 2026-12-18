@@ -1,8 +1,3 @@
-//! DT-1: a `run_quota` event also carries the weekly window and whether its
-//! numbers can be trusted as the run's own, and a reviewer run writes one too.
-//! Driven end to end through `fake-claude` and `fake-codex`; never a real
-//! harness, never the network.
-
 mod common;
 
 use serde_json::Value;
@@ -14,7 +9,6 @@ fn json(out: &[u8]) -> Value {
     serde_json::from_str(String::from_utf8_lossy(out).trim()).unwrap()
 }
 
-/// Every event of `ty` for `run_id`, oldest first, with `detail` parsed.
 fn run_events(f: &common::Fixture, run_id: &str, ty: &str) -> Vec<Value> {
     let conn = f.state_conn();
     let mut stmt = conn
@@ -26,8 +20,6 @@ fn run_events(f: &common::Fixture, run_id: &str, ty: &str) -> Vec<Value> {
         .collect()
 }
 
-/// The one `run_quota` event of `run_id`; panics with the run's story when
-/// there is not exactly one.
 fn the_run_quota(f: &common::Fixture, run_id: &str) -> Value {
     let all = run_events(f, run_id, "run_quota");
     assert_eq!(all.len(), 1, "exactly one run_quota event: {all:?}\n{}", f.explain_run(run_id));
@@ -41,8 +33,6 @@ fn assert_float(v: &Value, want: f64, what: &str) {
     assert!((got - want).abs() < 1e-9, "{what}: got {got}, want {want}");
 }
 
-/// A codex profile whose `models_cache.json` lists `CODEX_MODEL` with the
-/// exact slug `--model` is given, so `thoth models` reports it.
 fn codex_setup() -> (common::Fixture, PathBuf, String) {
     let f = common::fixture();
     f.cmd().arg("init").assert().success();
@@ -78,7 +68,6 @@ fn dispatch_codex(f: &common::Fixture, task_id: &str, rollout: Option<&str>) -> 
     v["run_id"].as_str().unwrap().to_string()
 }
 
-/// One Claude implementer run of `scenario` on `claude-b`, waited for.
 fn claude_run(scenario: &str, wanted: &str) -> (common::Fixture, String, String) {
     let f = common::fixture();
     f.cmd().arg("init").assert().success();
@@ -95,26 +84,20 @@ fn assert_reliable(q: &Value) {
     assert_eq!(q["unreliable_reasons"], serde_json::json!([]), "{q}");
 }
 
-// AC4 (a) ------------------------------------------------------------------
-
 #[test]
 fn a_claude_ok_run_records_the_weekly_window_beside_the_five_hour_one() {
     let (f, _task_id, run_id) = claude_run("ok", "in_review");
     let q = the_run_quota(&f, &run_id);
-    // the five keys of S3-12, unchanged
     assert_eq!(q["window"], "five_hour", "{q}");
     assert_float(&q["start_percent"], 7.0, "start_percent");
     assert_float(&q["end_percent"], 7.0, "end_percent");
     assert_float(&q["points"], 0.0, "points");
     assert_eq!(q["source"], "claude_stream", "{q}");
-    // the weekly window of the same readings (seven_day 0.02)
     assert_float(&q["seven_day"]["start_percent"], 2.0, "seven_day.start_percent");
     assert_float(&q["seven_day"]["end_percent"], 2.0, "seven_day.end_percent");
     assert_float(&q["seven_day"]["points"], 0.0, "seven_day.points");
     assert_reliable(&q);
 }
-
-// AC4 (b) ------------------------------------------------------------------
 
 #[test]
 fn a_codex_run_with_a_rollout_records_both_windows_and_models_counts_the_weekly_one() {
@@ -156,8 +139,6 @@ fn a_codex_run_with_a_rollout_records_both_windows_and_models_counts_the_weekly_
     assert_eq!(g["quota_runs_unreliable"], 0, "{g}");
 }
 
-// AC4 (c): the two windows are judged on their own -------------------------
-
 #[test]
 fn a_five_hour_reset_mid_run_leaves_the_weekly_numbers_alone() {
     let (f, _cfg, task_id) = codex_setup();
@@ -169,13 +150,10 @@ fn a_five_hour_reset_mid_run_leaves_the_weekly_numbers_alone() {
     assert!(q["end_percent"].is_null(), "{q}");
     assert!(q["points"].is_null(), "{q}");
     assert_eq!(q["source"], "codex_rollout", "{q}");
-    // the fake's two lines share the weekly window's resets_at
     assert_float(&q["seven_day"]["start_percent"], 2.0, "seven_day.start_percent");
     assert_float(&q["seven_day"]["end_percent"], 2.0, "seven_day.end_percent");
     assert_float(&q["seven_day"]["points"], 0.0, "seven_day.points");
 }
-
-// AC4 (d): a codex reviewer ------------------------------------------------
 
 #[test]
 fn a_codex_reviewer_run_records_run_quota_from_its_rollout() {
@@ -213,7 +191,6 @@ fn a_codex_reviewer_run_records_run_quota_from_its_rollout() {
     assert_float(&q["seven_day"]["points"], 0.0, "seven_day.points");
     assert_reliable(&q);
 
-    // before the reviewer run's last status_change
     let conn = f.state_conn();
     let mut stmt = conn
         .prepare("SELECT type FROM events WHERE run_id = ?1 ORDER BY seq")

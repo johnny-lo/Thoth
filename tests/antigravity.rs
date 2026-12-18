@@ -10,14 +10,12 @@ use std::process::Stdio;
 
 const MODEL: &str = "gemini-3.8-flash-low";
 
-/// `Fixture::add_agy_profile`: registers an antigravity profile.
 trait AgyFixture {
     fn add_agy_profile(&self, id: &str) -> std::path::PathBuf;
 }
 
 impl AgyFixture for common::Fixture {
     fn add_agy_profile(&self, id: &str) -> std::path::PathBuf {
-        // Through the shared helper, so `seed_run` stores the reported config dir.
         self.add_profile_with(id, "google", "antigravity")
     }
 }
@@ -237,8 +235,6 @@ fn antigravity_profile_registers_and_checks_without_harness_env_vars() {
     let cfg = f.home.path().join("agy-data");
     std::fs::create_dir_all(&cfg).unwrap();
     let log = f.home.path().join("agy-args.jsonl");
-    // FLAKY-1: the HOME agy must see is the one this test hands `profile
-    // check`, not whatever the suite was started with (it may have none).
     let home = f.home.path().join("caller-home");
     std::fs::create_dir_all(&home).unwrap();
     f.cmd().args(["profile", "add", "agy-a", "--provider", "google", "--harness",
@@ -259,8 +255,6 @@ fn antigravity_alias_and_codex_models_are_refused_before_the_runner_gate() {
     f.cmd().arg("init").assert().success();
     f.add_agy_profile("agy-a");
     let (task_id, _) = f.create_task(common::Fixture::SPEC);
-    // MODELS-1: the refusal lists the stored list; with none stored yet it
-    // says so and names `profile check`.
     f.cmd()
         .args(["dispatch", &task_id, "--profile", "agy-a", "--model", "sonnet"])
         .assert()
@@ -275,7 +269,6 @@ fn antigravity_alias_and_codex_models_are_refused_before_the_runner_gate() {
                 cmd.args(["--model", model]);
                 cmd.assert().failure().stderr(predicate::str::contains("gemini-3.8-flash-low"));
             }
-            // RJ-1: no default model any more; a left-out --model is refused
             None => {
                 cmd.assert().failure().stderr(predicate::str::contains("--model"));
             }
@@ -289,7 +282,6 @@ fn antigravity_resume_applies_the_model_rule_before_writing() {
     let f = fixture();
     f.cmd().arg("init").assert().success();
     f.add_agy_profile("agy-a");
-    // MODELS-1: the refusal lists the stored list, so store one first.
     f.cmd().args(["profile", "check", "agy-a"]).assert().success();
     let (task_id, run_id, _) = f.seed_run("agy-a", common::Fixture::SPEC);
     f.state_conn()
@@ -313,15 +305,12 @@ fn antigravity_resume_applies_the_model_rule_before_writing() {
     assert_eq!(f.task_status(&task_id), "queued");
 }
 
-// The runner (G1b): agy as an implementer, driven end to end through fake-agy.
-
 const CONV: &str = "11111111-2222-4333-8444-555555555555";
 
 fn agy_args_log(f: &common::Fixture) -> std::path::PathBuf {
     f.home_path().join("fake-agy-args.jsonl")
 }
 
-/// Every `-p` launch fake-agy logged, oldest first (not `agy models`).
 fn stream_invocations(f: &common::Fixture) -> Vec<Value> {
     std::fs::read_to_string(agy_args_log(f))
         .unwrap_or_default()
@@ -383,8 +372,6 @@ fn agy_dispatch_with(
     serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap()
 }
 
-/// TEST-7a: `agy_dispatch`, with fake-agy's wait for one index row per
-/// command (`FAKE_AGY_INDEX_WAIT_MS`, 30 s by default) set to `index_wait_ms`.
 fn agy_dispatch_index_wait(
     f: &common::Fixture,
     cfg: &std::path::Path,
@@ -404,7 +391,6 @@ fn agy_dispatch_index_wait(
     serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap()
 }
 
-/// Every event of `ty` for `run_id` as (seq, detail), oldest first.
 fn events(f: &common::Fixture, run_id: &str, ty: &str) -> Vec<(i64, Value)> {
     let conn = f.state_conn();
     let mut stmt = conn
@@ -423,7 +409,6 @@ fn last_event(f: &common::Fixture, run_id: &str, ty: &str) -> Option<Value> {
     events(f, run_id, ty).pop().map(|(_, d)| d)
 }
 
-/// The seq of the `evidence_added` event that minted `code`.
 fn added_seq(f: &common::Fixture, code: &str) -> i64 {
     f.state_conn()
         .query_row(
@@ -469,15 +454,9 @@ fn index(worktree: &std::path::Path) -> Vec<Value> {
     .unwrap()
 }
 
-// AC1-AC5, AC7's negative half, AC10 --------------------------------------
-
 #[test]
 fn a_good_agy_run_reaches_in_review_with_exit_codes_from_the_transcript() {
     let (f, cfg, task_id) = agy_setup();
-    // FLAKY-1: this dispatch is given its own HOME, so the HOME agy must see
-    // does not depend on the environment the suite was started in (it may
-    // have none). Built here, not through `agy_dispatch`, so the other tests'
-    // dispatches stay as they are.
     let home = f.home_path().join("caller-home");
     std::fs::create_dir_all(&home).unwrap();
     let out = agy_env(&f, &cfg, &task_id, "ok")
@@ -495,7 +474,6 @@ fn a_good_agy_run_reaches_in_review_with_exit_codes_from_the_transcript() {
     let (code, status) = f.wait_for(&task_id, "120s");
     assert_eq!((code, status.as_str()), (0, "in_review"));
 
-    // AC2: exactly one stream launch, exactly this command
     let calls = stream_invocations(&f);
     assert_eq!(calls.len(), 1, "{calls:?}");
     let prompt = std::fs::read_to_string(run_dir.join("prompt.txt")).unwrap();
@@ -523,7 +501,6 @@ fn a_good_agy_run_reaches_in_review_with_exit_codes_from_the_transcript() {
         .unwrap();
     assert!(harness_bin.contains("fake-agy"), "{harness_bin}");
 
-    // AC3: the conversation id is the session, learned from `init`
     assert_eq!(run_row(&f, &run_id).3.as_deref(), Some(CONV));
     let init = last_event(&f, &run_id, "harness_init").unwrap();
     assert_eq!(init["session_id"], CONV, "{init}");
@@ -536,7 +513,6 @@ fn a_good_agy_run_reaches_in_review_with_exit_codes_from_the_transcript() {
         common::image_stem(env!("CARGO_BIN_EXE_fake-agy"))
     );
 
-    // AC4: one row per run_command DONE step, codes from the transcript
     let rows = f.evidence_rows(&task_id);
     let commands = command_rows(&f, &task_id);
     assert_eq!(commands.len(), 3, "{rows:#?}");
@@ -561,7 +537,6 @@ fn a_good_agy_run_reaches_in_review_with_exit_codes_from_the_transcript() {
     assert_eq!(blob(&commands[0]), b"agy-ok\r\n");
     assert_eq!(blob(&commands[1]), b"agy-fail\r\n");
 
-    // AC5: recorded live, before result.json was written and ingested
     assert!(rows.iter().any(|r| r["kind"] == "diff"), "{rows:#?}");
     assert!(rows.iter().any(|r| r["kind"] == "commit"), "{rows:#?}");
     assert_eq!(index(&wt).len(), rows.len());
@@ -577,11 +552,8 @@ fn a_good_agy_run_reaches_in_review_with_exit_codes_from_the_transcript() {
         assert!(added_seq(&f, c["code"].as_str().unwrap()) < *ingested_seq);
     }
 
-    // AC7: nothing was unknown
     assert!(events(&f, &run_id, "command_exit_code_unknown").is_empty());
 
-    // AC10: usage from the step usage, tokens from the result line
-    // AGY-1: read through `events --json` (the tool name changed to write_file)
     let usage = cli_events(&f, &task_id, &run_id, "run_usage").pop().expect("run_usage");
     assert_eq!(usage["models"], serde_json::json!({ MODEL: 639 }), "{usage}");
     assert_eq!(usage["subagents_spawned"], 0, "{usage}");
@@ -614,8 +586,6 @@ fn a_good_agy_run_reaches_in_review_with_exit_codes_from_the_transcript() {
     assert_eq!(entry["subagents_spawned"], 0, "{entry}");
 }
 
-// AC6 ---------------------------------------------------------------------
-
 #[test]
 fn a_background_command_gets_its_exit_code_from_the_task_message() {
     let (f, cfg, task_id) = agy_setup();
@@ -630,14 +600,9 @@ fn a_background_command_gets_its_exit_code_from_the_task_message() {
     assert!(added_seq(&f, row["code"].as_str().unwrap()) < ingested_seq);
 }
 
-// AC7 ---------------------------------------------------------------------
-
 #[test]
 fn a_command_whose_exit_code_never_appears_is_recorded_null_with_a_warning() {
     let (f, cfg, task_id) = agy_setup();
-    // The command with no exit code is only indexed after the stream ends, so
-    // the fake waits out its whole index wait; 8 s still leaves the runner
-    // room to index the two commands whose exit codes it knows.
     let d = agy_dispatch_index_wait(&f, &cfg, &task_id, "no_exit_code", MODEL, 8000);
     let run_id = d["run_id"].as_str().unwrap().to_string();
     let wt = std::path::PathBuf::from(d["worktree"].as_str().unwrap());
@@ -667,15 +632,9 @@ fn a_command_whose_exit_code_never_appears_is_recorded_null_with_a_warning() {
     assert!(*seq < ingested_seq);
 }
 
-// AC8 ---------------------------------------------------------------------
-
 #[test]
 fn an_unknown_agy_model_fails_the_run_with_no_session_to_resume() {
     let (f, cfg, task_id) = agy_setup();
-    // MODELS-1: with a model list, dispatch itself would refuse the name; an
-    // empty `FAKE_AGY_MODELS` means the login check reads no list, so the
-    // launch is let through and agy refuses the model when it runs. AGY-1:
-    // a name that carries no level needs --effort like any other model.
     let out = agy_env(&f, &cfg, &task_id, "ok")
         .env("FAKE_AGY_MODELS", "")
         .args(["dispatch", &task_id, "--profile", "agy-a", "--model", "no-such-model", "--effort", "medium", "--json"])
@@ -692,7 +651,6 @@ fn an_unknown_agy_model_fails_the_run_with_no_session_to_resume() {
     assert_eq!(reason, None);
     assert!(err.unwrap().contains("invalid model selection"));
     assert_eq!(session, None);
-    // Even with the status forced to interrupted, there is no session.
     f.state_conn()
         .execute("UPDATE runs SET status = 'interrupted' WHERE run_id = ?1", [&run_id])
         .unwrap();
@@ -712,8 +670,6 @@ fn a_crashed_agy_run_is_interrupted_crash() {
     let (status, reason, _, _) = run_row(&f, &run_id);
     assert_eq!((status.as_str(), reason.as_deref()), ("interrupted", Some("crash")));
 }
-
-// agy's own print timeout ----------------------------------------------------
 
 #[test]
 fn agys_own_print_timeout_is_a_timeout_failure_and_can_be_redispatched() {
@@ -787,8 +743,6 @@ fn every_agy_launch_passes_print_timeout_as_seconds() {
     assert!(value.len() > 1, "{value}");
 }
 
-// AC8 quota, AC9 ------------------------------------------------------------
-
 #[test]
 fn an_agy_quota_stop_interrupts_and_resume_continues_the_conversation() {
     let (f, cfg, task_id) = agy_setup();
@@ -810,7 +764,6 @@ fn an_agy_quota_stop_interrupts_and_resume_continues_the_conversation() {
     assert_eq!(before[0]["detail"]["cmd"], "echo before-the-limit");
     assert_eq!(before[0]["detail"]["exit_code"], 0);
 
-    // resume writes the hook files again, from the row's allowed_tools
     let wt = std::path::PathBuf::from(d["worktree"].as_str().unwrap());
     std::fs::remove_file(wt.join(".agents").join("hooks.json")).unwrap();
     std::fs::remove_file(wt.join(".agent").join("agy-hook.json")).unwrap();
@@ -865,7 +818,6 @@ fn an_agy_quota_stop_interrupts_and_resume_continues_the_conversation() {
         assert!(listed.contains(&row["code"].as_str().unwrap()), "{listed:?}");
     }
 
-    // the resumed launch's usage is its StepUsage sum (328 + 280), not the result line's cumulative 1383
     let usage = last_event(&f, &run_id, "run_usage").expect("run_usage");
     assert_eq!(usage["models"], serde_json::json!({ MODEL: 608 }), "{usage}");
     let output: Option<i64> = f
@@ -892,8 +844,6 @@ fn resume_of_an_agy_run_refuses_a_claude_alias() {
     assert_eq!(run_row(&f, &run_id).0, "interrupted");
 }
 
-// AC10 --------------------------------------------------------------------
-
 #[test]
 fn an_agy_subagent_is_counted_and_warned_without_changing_the_outcome() {
     let (f, cfg, task_id) = agy_setup();
@@ -902,7 +852,6 @@ fn an_agy_subagent_is_counted_and_warned_without_changing_the_outcome() {
     let run_id = d["run_id"].as_str().unwrap().to_string();
     assert_eq!(d["allowed_tools"], tools.as_str(), "{d}");
     assert_eq!(f.wait_for(&task_id, "120s").1, "in_review");
-    // AGY-1: read through `events --json` (the tool name changed to write_file)
     let usage = cli_events(&f, &task_id, &run_id, "run_usage").pop().unwrap();
     assert_eq!(usage["subagents_spawned"], 1, "{usage}");
     assert_eq!(usage["tools_denied"], 0, "{usage}");
@@ -915,8 +864,6 @@ fn an_agy_subagent_is_counted_and_warned_without_changing_the_outcome() {
     let warn = last_event(&f, &run_id, "subagents_spawned").expect("a warning event");
     assert_eq!(warn["spawned"], 1, "{warn}");
 }
-
-// AC11 --------------------------------------------------------------------
 
 #[test]
 fn cancel_stops_a_slow_agy_run() {
@@ -948,14 +895,10 @@ fn cancel_stops_a_slow_agy_run() {
     assert!(!common::pid_alive(worker_pid as u32, env!("CARGO_BIN_EXE_fake-agy")));
 }
 
-// AC6: a transcript that is not where the runner looks never fails the run.
-
 #[test]
 fn a_missing_transcript_settles_every_command_null_without_failing_the_run() {
     let (f, _cfg, task_id) = agy_setup();
     let elsewhere = tempfile::tempdir().unwrap();
-    // No row can be indexed before the stream ends, so the fake gives up
-    // with the same empty list after 500 ms as after its default 30 s.
     let d = agy_dispatch_index_wait(&f, elsewhere.path(), &task_id, "ok", MODEL, 500);
     let run_id = d["run_id"].as_str().unwrap().to_string();
     let run_dir = std::path::PathBuf::from(d["run_dir"].as_str().unwrap());
@@ -972,11 +915,6 @@ fn a_missing_transcript_settles_every_command_null_without_failing_the_run() {
     assert_eq!(lines.len(), 1, "{log}");
 }
 
-// G2a: the PreToolUse tool lock ---------------------------------------------
-
-/// `AGY_IMPLEMENTER_TOOLS` (AGY-1: agy 1.4.4's `read_file`, `write_file`
-/// and `edit_file` beside the 1.4.2 names), which the integration tests
-/// cannot import.
 const AGY_IMPLEMENTER_TOOLS: &[&str] = &[
     "run_command", "command_status", "send_command_input", "read_file", "view_file", "list_dir",
     "find_by_name", "grep_search", "write_file", "edit_file", "write_to_file",
@@ -984,8 +922,6 @@ const AGY_IMPLEMENTER_TOOLS: &[&str] = &[
     "wait_5_seconds",
 ];
 
-/// `thoth hook --agy-pre` with `stdin`, under an empty THOTH_HOME.
-/// Returns (exit code, stdout, stderr).
 fn agy_pre(home: &std::path::Path, stdin: &str) -> (Option<i32>, String, String) {
     let mut c = common::scrubbed_assert(assert_cmd::Command::new(env!("CARGO_BIN_EXE_thoth")));
     for var in ["THOTH_RUN_ID", "THOTH_INBOX_DIR", "THOTH_EXE"] {
@@ -1004,7 +940,6 @@ fn agy_pre(home: &std::path::Path, stdin: &str) -> (Option<i32>, String, String)
     )
 }
 
-/// A recorded fixture payload with its `workspacePaths` pointed at `ws`.
 fn pre_fixture(name: &str, ws: &std::path::Path) -> Value {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/antigravity/hooks")
@@ -1030,7 +965,6 @@ fn write_policy_for_role(ws: &std::path::Path, run_id: &str, role: &str, tools: 
     path
 }
 
-/// A payload shaped like agy 1.4.4's (`read_file` carries `Path`) for `tool`.
 fn payload_for(ws: &std::path::Path, tool: &str) -> Value {
     let args = match tool {
         "read_file" => serde_json::json!({"Path": ws.join("a.txt").display().to_string()}),
@@ -1044,7 +978,6 @@ fn payload_for(ws: &std::path::Path, tool: &str) -> Value {
     })
 }
 
-/// The denial lines `thoth hook --agy-pre` appended under `ws`, oldest first.
 fn denial_rows(ws: &std::path::Path) -> Vec<Value> {
     std::fs::read_to_string(ws.join(".agent").join("agy-hook-denials.jsonl"))
         .unwrap_or_default()
@@ -1054,7 +987,6 @@ fn denial_rows(ws: &std::path::Path) -> Vec<Value> {
         .collect()
 }
 
-/// The single decision line: exit 0, empty stderr, one JSON line on stdout.
 fn decision(home: &std::path::Path, stdin: &str) -> Value {
     let (code, stdout, stderr) = agy_pre(home, stdin);
     assert_eq!(code, Some(0), "{stdout}{stderr}");
@@ -1170,7 +1102,6 @@ fn agy_pre_hook_records_denials_and_never_touches_thoth_home() {
     assert!(rows[1]["step_idx"].is_null(), "{}", rows[1]);
     assert!(rows[1]["conversation_id"].is_null(), "{}", rows[1]);
 
-    // No policy and no `.agent/` yet: the directory is created, run_id is null.
     let bare = tempfile::tempdir().unwrap();
     let mut toolless = pre_fixture("pre-6.json", bare.path());
     toolless["toolCall"].as_object_mut().unwrap().remove("name");
@@ -1187,11 +1118,6 @@ fn agy_pre_hook_records_denials_and_never_touches_thoth_home() {
     assert!(leaked.is_empty(), "hook --agy-pre must not create state: found {leaked:?}");
 }
 
-/// AGY-1 (AC1): the permission matrix through the hook, for the reviewer
-/// and the spec reviewer policy: both file-reading generations are allowed;
-/// every write, edit and shell name of the implementer list, and the
-/// subagent, task and message tools, are denied with the allow-list reason
-/// (they are all names Thoth knows).
 #[test]
 fn agy_pre_hook_matrix_for_the_two_reviewer_roles() {
     let home = tempfile::tempdir().unwrap();
@@ -1230,7 +1156,6 @@ fn agy_pre_hook_matrix_for_the_two_reviewer_roles() {
             assert_eq!(row["run_id"], "RUN1", "{role}: {row}");
         }
     }
-    // the implementer policy allows the write and shell names it lists
     write_policy(ws.path(), "RUN1", AGY_IMPLEMENTER_TOOLS);
     for tool in ["read_file", "write_file", "edit_file", "run_command", "view_file", "write_to_file"] {
         let (_, stdout, _) = agy_pre(home.path(), &payload_for(ws.path(), tool).to_string());
@@ -1241,9 +1166,6 @@ fn agy_pre_hook_matrix_for_the_two_reviewer_roles() {
     }
 }
 
-/// AGY-1 (AC2): through the hook CLI, a known but disallowed name, an
-/// unknown name, and a payload or policy the hook cannot use each print one
-/// legal decision line and exit 0, and the denial file says which was which.
 #[test]
 fn agy_pre_hook_tells_an_unknown_name_from_a_disallowed_one() {
     let home = tempfile::tempdir().unwrap();
@@ -1256,13 +1178,11 @@ fn agy_pre_hook_tells_an_unknown_name_from_a_disallowed_one() {
     assert_deny(&unknown, &["the tool frobnicate_file is not a tool Thoth knows",
         "agy may have renamed its tools, so update Thoth's agy tool table (AGY-1)",
         "this run's allow-list is (read_file, view_file, list_dir, find_by_name, grep_search, finish, wait, wait_5_seconds)"]);
-    // a custom implementer list allows an unknown name it lists, without a denial
     let custom = write_policy(ws.path(), "RUN1", &["frobnicate_file", "read_file"]);
     let (_, stdout, _) = agy_pre(home.path(), &payload_for(ws.path(), "frobnicate_file").to_string());
     assert_eq!(stdout, "{\"decision\":\"allow\"}\n");
     assert_eq!(custom, policy);
 
-    // an unparsable payload names no workspace, so nothing is appended for it
     assert_deny(&decision(home.path(), "not json at all"), &["stdin"]);
     let mut nameless = payload_for(ws.path(), "frobnicate_file");
     nameless["toolCall"].as_object_mut().unwrap().remove("name");
@@ -1320,7 +1240,6 @@ fn an_agy_run_is_launched_with_a_workspace_hook_and_the_default_allow_list() {
         .as_str()
         .unwrap_or_else(|| panic!("{hooks}"))
         .to_string();
-    // Windows: agy 1.2.14 cannot run a quoted hook command, so no quotes there.
     #[cfg(windows)]
     let exe = command.strip_suffix(" hook --agy-pre").unwrap_or_else(|| panic!("{command}"));
     #[cfg(not(windows))]
@@ -1371,7 +1290,6 @@ fn a_denied_agy_tool_becomes_a_tool_denied_event_and_a_usage_count() {
     let run_id = d["run_id"].as_str().unwrap().to_string();
     assert_eq!(f.wait_for(&task_id, "120s").1, "in_review");
 
-    // AGY-1: read through `events --json` (the tool name changed to write_file)
     let denied = cli_events_seq(&f, &task_id, &run_id, "tool_denied");
     assert_eq!(denied.len(), 1, "{denied:?}");
     let (denied_seq, detail) = &denied[0];
@@ -1426,10 +1344,6 @@ fn a_claude_code_run_gets_no_agents_hooks_file() {
     assert!(usage.get("tools_denied").is_none(), "{usage}");
 }
 
-// Attempt 2: fake-agy's matcher subset (AC8) -------------------------------
-
-/// The tools fake-agy's `ok` scenario ran when `.agents/hooks.json` holds one
-/// group with `matcher` whose handler always denies (empty stdout).
 fn tools_run_under_matcher(matcher: &str) -> Vec<String> {
     let f = fixture();
     let data = tempfile::tempdir().unwrap();
@@ -1466,11 +1380,6 @@ fn fake_agy_matches_only_the_documented_matcher_subset() {
     }
 }
 
-// AGY-1: the unknown-name signal, the recorded init list, and `wait --run`
-// (AC2, AC3), everything read back through the CLI ------------------------
-
-/// Every event of `ty` on `run_id`, oldest first, through `events --json`,
-/// as (seq, detail).
 fn cli_events_seq(f: &common::Fixture, task_id: &str, run_id: &str, ty: &str) -> Vec<(i64, Value)> {
     let mut c = f.cmd();
     c.args(["events", "--since", "0", "--task", task_id, "--json"]);
@@ -1484,12 +1393,10 @@ fn cli_events_seq(f: &common::Fixture, task_id: &str, run_id: &str, ty: &str) ->
         .collect()
 }
 
-/// Every event of `ty` on `run_id`, oldest first, through `events --json`.
 fn cli_events(f: &common::Fixture, task_id: &str, run_id: &str, ty: &str) -> Vec<Value> {
     cli_events_seq(f, task_id, run_id, ty).into_iter().map(|(_, d)| d).collect()
 }
 
-/// The task's status through `status TASK --json`.
 fn cli_task_status(f: &common::Fixture, task_id: &str) -> String {
     let mut c = f.cmd();
     c.args(["status", task_id, "--json"]);
@@ -1497,8 +1404,6 @@ fn cli_task_status(f: &common::Fixture, task_id: &str) -> String {
     v["status"].as_str().unwrap_or_else(|| panic!("no status in {v}")).to_string()
 }
 
-/// `settled` through the CLI: polls `status TASK --json` until the task is
-/// `pass`, `reject` or `unverified` (30 s), and returns which.
 fn settled_cli(f: &common::Fixture, task_id: &str) -> String {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
@@ -1511,7 +1416,6 @@ fn settled_cli(f: &common::Fixture, task_id: &str) -> String {
     }
 }
 
-/// `wait --run RUN --timeout T --json` as (exit code, document).
 fn wait_run_json(f: &common::Fixture, run_id: &str, timeout: &str) -> (i32, Value) {
     let out = f.cmd().args(["wait", "--run", run_id, "--timeout", timeout, "--json"]).output().unwrap();
     let v: Value = serde_json::from_str(String::from_utf8(out.stdout).unwrap().trim())
@@ -1519,7 +1423,6 @@ fn wait_run_json(f: &common::Fixture, run_id: &str, timeout: &str) -> (i32, Valu
     (out.status.code().unwrap(), v)
 }
 
-/// `wait --run RUN --timeout T` without `--json`: (exit code, stdout).
 fn wait_run_human(f: &common::Fixture, run_id: &str, timeout: &str) -> (i32, String) {
     let out = f.cmd().args(["wait", "--run", run_id, "--timeout", timeout]).output().unwrap();
     (out.status.code().unwrap(), String::from_utf8(out.stdout).unwrap())
@@ -1527,9 +1430,6 @@ fn wait_run_human(f: &common::Fixture, run_id: &str, timeout: &str) -> (i32, Str
 
 const UNKNOWN_LINE: &str = "agy called tools Thoth does not know: ";
 
-/// The human `wait --run` lines of a run with a delivery, with the BRIEF-1
-/// `brief:` line (the second, equal to the `--json` output's `brief`) taken
-/// out, so the checks below see the lines they are about.
 fn lines_without_brief<'a>(human: &'a str, w: &Value) -> Vec<&'a str> {
     let brief = w["brief"].as_str().unwrap_or_else(|| panic!("a delivered run has a brief: {w}"));
     let mut lines: Vec<&str> = human.lines().collect();
@@ -1538,7 +1438,6 @@ fn lines_without_brief<'a>(human: &'a str, w: &Value) -> Vec<&'a str> {
     lines
 }
 
-/// The `status TASK --json` entry of one run.
 fn status_run(f: &common::Fixture, task_id: &str, run_id: &str) -> Value {
     let mut c = f.cmd();
     c.args(["status", task_id, "--json"]);
@@ -1547,9 +1446,6 @@ fn status_run(f: &common::Fixture, task_id: &str, run_id: &str) -> Value {
         .unwrap_or_else(|| panic!("run {run_id} not in {v}"))
 }
 
-/// AC2: `unknown_tool` is `ok` plus one `frobnicate_file` attempt: denied as
-/// a name Thoth does not know, counted, listed in `run_usage.tools_unknown`,
-/// shown by `wait --run`, and the run still writes, commits and delivers.
 #[test]
 fn an_unknown_agy_tool_name_is_denied_as_unknown_and_shown_by_wait() {
     let (f, cfg, task_id) = agy_setup();
@@ -1585,14 +1481,10 @@ fn an_unknown_agy_tool_name_is_denied_as_unknown_and_shown_by_wait() {
     assert!(lines[0].starts_with(&format!("{run_id} completed")), "{human}");
     assert_eq!(lines[1], "agy called tools Thoth does not know: frobnicate_file; its tool names may have changed (AGY-1)");
 
-    // the ordinary work still happened
     assert_eq!(git(&wt, &["show", "HEAD:agy_added.txt"]), "agy added");
     assert_eq!(status_run(&f, &task_id, &run_id)["status"], "completed");
 }
 
-/// AC2: a known name the lock denies (`invoke_subagent` off the default
-/// list) is counted but never listed as unknown, and `wait --run` says so
-/// with no warning line.
 #[test]
 fn a_known_but_denied_agy_tool_is_not_an_unknown_one() {
     let (f, cfg, task_id) = agy_setup();
@@ -1615,8 +1507,6 @@ fn a_known_but_denied_agy_tool_is_not_an_unknown_one() {
     assert!(!human.contains(UNKNOWN_LINE), "{human}");
 }
 
-/// AC2: three attempts, two distinct names: three events and a count of
-/// three, while `tools_unknown` is the distinct names, sorted.
 #[test]
 fn repeated_unknown_names_count_each_time_but_are_listed_once_sorted() {
     let (f, cfg, task_id) = agy_setup();
@@ -1645,9 +1535,6 @@ fn repeated_unknown_names_count_each_time_but_are_listed_once_sorted() {
     assert!(human.contains("agy called tools Thoth does not know: a_unknown, z_unknown;"), "{human}");
 }
 
-/// AC2: a run with no result line gets no `run_usage` (as before), so its
-/// `tools_unknown` is `[]`; the denial is still a `tool_denied` event. A
-/// Claude run and a slow agy run that has not finished show `[]` too.
 #[test]
 fn wait_shows_no_unknown_tools_without_a_usage_or_for_other_harnesses() {
     let (f, cfg, task_id) = agy_setup();
@@ -1672,7 +1559,6 @@ fn wait_shows_no_unknown_tools_without_a_usage_or_for_other_harnesses() {
     let (_, human) = wait_run_human(&f, &run_id, "30s");
     assert!(!human.contains(UNKNOWN_LINE), "{human}");
 
-    // a Claude run: its run_usage has no such key
     f.add_profile("claude-b");
     let (claude_task, _) = f.create_task(common::Fixture::SPEC_TWO_AC);
     let c = f.dispatch(&claude_task, "claude-b", "hooks", &[]);
@@ -1684,7 +1570,6 @@ fn wait_shows_no_unknown_tools_without_a_usage_or_for_other_harnesses() {
     assert_eq!(w["tools_unknown"], serde_json::json!([]), "{w}");
     assert!(!wait_run_human(&f, &claude_run, "30s").1.contains(UNKNOWN_LINE));
 
-    // a slow agy run: init seen, no result yet; the timeout branch carries the key
     let (slow_task, _) = f.create_task(common::Fixture::SPEC);
     let s = agy_dispatch(&f, &cfg, &slow_task, "slow", MODEL);
     let slow_run = s["run_id"].as_str().unwrap().to_string();
@@ -1704,9 +1589,6 @@ fn wait_shows_no_unknown_tools_without_a_usage_or_for_other_harnesses() {
     assert_eq!(f.wait_for(&slow_task, "60s").1, "cancelled");
 }
 
-/// AC2: only the run's own newest usage counts: a resume without the
-/// unknown name replaces the interrupted launch's list, and another run of
-/// the same task never mixes in.
 #[test]
 fn tools_unknown_follows_the_runs_newest_usage_and_never_another_run() {
     let (f, cfg, task_id) = agy_setup();
@@ -1726,7 +1608,6 @@ fn tools_unknown_follows_the_runs_newest_usage_and_never_another_run() {
     assert_eq!(w["tools_unknown"], serde_json::json!(["x_unknown"]), "{w}");
     assert_eq!(cli_events(&f, &task_id, &run_id, "run_usage").len(), 1);
 
-    // another run of the same task (a reroute in the same attempt): its own [] only
     f.cmd().args(["profile", "check", "agy-a"]).assert().success();
     let other = agy_dispatch(&f, &cfg, &task_id, "ok", MODEL);
     let other_run = other["run_id"].as_str().unwrap().to_string();
@@ -1738,7 +1619,6 @@ fn tools_unknown_follows_the_runs_newest_usage_and_never_another_run() {
     let (_, w) = wait_run_json(&f, &run_id, "30s");
     assert_eq!(w["tools_unknown"], serde_json::json!(["x_unknown"]), "still the first run's own: {w}");
 
-    // a fresh task: interrupted with the unknown name, then resumed without it
     let (task2, _) = f.create_task(common::Fixture::SPEC);
     let out = agy_env(&f, &cfg, &task2, "quota")
         .env("FAKE_AGY_EXTRA_TOOLS", "x_unknown")
@@ -1765,8 +1645,6 @@ fn tools_unknown_follows_the_runs_newest_usage_and_never_another_run() {
     assert!(!wait_run_human(&f, &run2, "30s").1.contains(UNKNOWN_LINE));
 }
 
-/// AC3: `harness_init` records the tool list agy reported, as sent, with
-/// its length; a Claude and a codex run record null for both.
 #[test]
 fn harness_init_records_the_reported_tool_list_only_for_agy() {
     let (f, cfg, task_id) = agy_setup();
@@ -1813,17 +1691,9 @@ fn harness_init_records_the_reported_tool_list_only_for_agy() {
     assert!(init[0].get("tools").is_some() && init[0].get("tool_count").is_some(), "{}", init[0]);
 }
 
-/// AC2: `wait --run` reads `tools_unknown` only from a string array on the
-/// run's newest `run_usage`. A codex run's usage has no such key; a usage
-/// written by a Thoth before AGY-1 has none either, and one holding anything
-/// but a string array reads as `[]`. Only an older runner can write those
-/// two legacy shapes, so the test appends them to the run's event log the way
-/// that runner did (setup only, nothing is read back from the database);
-/// every check goes through `wait --run --json` and its human output.
 #[test]
 fn wait_reads_only_a_string_array_from_the_newest_usage_else_nothing() {
     let (f, cfg, task_id) = agy_setup();
-    // a codex run: its run_usage carries no tools_unknown key at all
     f.add_codex_profile("codex-a");
     let (codex_task, _) = f.create_task(common::Fixture::SPEC);
     let mut c = f.cmd();
@@ -1842,8 +1712,6 @@ fn wait_reads_only_a_string_array_from_the_newest_usage_else_nothing() {
     assert_eq!(lines_without_brief(&human, &w).len(), 1, "{human}");
     assert!(!human.contains(UNKNOWN_LINE), "{human}");
 
-    // an agy run that saw an unknown name, then usages in the shapes an
-    // older Thoth wrote (or a damaged row), each one newer than the last
     let d = agy_dispatch(&f, &cfg, &task_id, "unknown_tool", MODEL);
     let run_id = d["run_id"].as_str().unwrap().to_string();
     assert_eq!(f.wait_for(&task_id, "120s").1, "in_review");
@@ -1874,7 +1742,6 @@ fn wait_reads_only_a_string_array_from_the_newest_usage_else_nothing() {
         assert_eq!(lines_without_brief(&human, &w).len(), 1, "{what}: {human}");
         assert!(!human.contains(UNKNOWN_LINE), "{what}: {human}");
     }
-    // a newer string array is read again, and named in order on one line
     append_usage(&serde_json::json!({"tools_unknown": ["a_unknown", "z_unknown"]}));
     let (_, w) = wait_run_json(&f, &run_id, "30s");
     assert_eq!(w["tools_unknown"], serde_json::json!(["a_unknown", "z_unknown"]), "{w}");
@@ -1882,14 +1749,9 @@ fn wait_reads_only_a_string_array_from_the_newest_usage_else_nothing() {
     let lines = lines_without_brief(&human, &w);
     assert_eq!(lines.len(), 2, "{human}");
     assert_eq!(lines[1], "agy called tools Thoth does not know: a_unknown, z_unknown; its tool names may have changed (AGY-1)");
-    // the codex run was never touched by any of this
     assert_eq!(wait_run_json(&f, &codex_run, "30s").1["tools_unknown"], serde_json::json!([]));
 }
 
-/// AC2: a resume that has not written its usage yet (its init seen, no
-/// result) still shows the interrupted launch's `tools_unknown` on the
-/// timeout branch of `wait --run`, and the run does again on the success
-/// branch after that resume is cancelled without a result.
 #[test]
 fn wait_keeps_the_previous_launches_unknown_tools_while_a_resume_has_no_usage_yet() {
     let (f, cfg, task_id) = agy_setup();
@@ -1907,7 +1769,6 @@ fn wait_keeps_the_previous_launches_unknown_tools_while_a_resume_has_no_usage_ye
     assert_eq!(wait_run_json(&f, &run_id, "30s").1["tools_unknown"], serde_json::json!(["x_unknown"]));
     assert_eq!(cli_events(&f, &task_id, &run_id, "run_usage").len(), 1);
 
-    // resume with the slow flow: a second init, then no result for a minute
     f.cmd().args(["profile", "check", "agy-a"]).assert().success();
     agy_env(&f, &cfg, &task_id, "slow").args(["resume", &run_id, "--json"]).assert().success();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
@@ -1928,7 +1789,6 @@ fn wait_keeps_the_previous_launches_unknown_tools_while_a_resume_has_no_usage_ye
     assert!(lines[0].starts_with(&format!("timed out waiting for run {run_id}; still running")), "{human}");
     assert_eq!(lines[1], "agy called tools Thoth does not know: x_unknown; its tool names may have changed (AGY-1)");
 
-    // cancelled before any result: still no new usage, the list stays
     f.cmd().args(["cancel", &run_id, "--json"]).assert().success();
     assert_eq!(f.wait_for(&task_id, "60s").1, "cancelled");
     assert_eq!(cli_events(&f, &task_id, &run_id, "run_usage").len(), 1);
@@ -1938,10 +1798,6 @@ fn wait_keeps_the_previous_launches_unknown_tools_while_a_resume_has_no_usage_ye
     assert!(wait_run_human(&f, &run_id, "30s").1.contains(UNKNOWN_LINE));
 }
 
-/// AC3: through the runner, an `init.tools` of `[]` is recorded as `[]` with
-/// `tool_count` 0, while `null`, a list with a non-string element and a
-/// non-array are recorded as null for both keys (the parser's None); each
-/// on its own run, with the stream showing what the fake really sent.
 #[test]
 fn harness_init_records_an_empty_list_as_empty_and_an_unusable_one_as_null() {
     let (f, cfg, _) = agy_setup();
@@ -1977,8 +1833,6 @@ fn harness_init_records_an_empty_list_as_empty_and_an_unusable_one_as_null() {
     }
 }
 
-/// AC5: an agy reviewer reads with `read_file` and nothing denies it; the
-/// task settles pass.
 #[test]
 fn an_agy_reviewers_read_file_calls_are_allowed_and_it_settles_pass() {
     let (f, task_id, _) = claude_candidate();
@@ -2000,10 +1854,6 @@ fn an_agy_reviewers_read_file_calls_are_allowed_and_it_settles_pass() {
     assert_eq!(w["tools_unknown"], serde_json::json!([]), "{w}");
 }
 
-// Attempt 2: the held run_usage on non-happy paths (AC15) ------------------
-
-/// Dispatches `crash` with `FAKE_AGY_RESULT_BEFORE_CRASH` (plus `env`) and
-/// returns the run once the task has settled with `task_status`.
 fn crash_after_result(env: &[(&str, &str)], extra: &[&str], task_status: &str) -> (common::Fixture, String) {
     let (f, cfg, task_id) = agy_setup();
     let mut c = agy_env(&f, &cfg, &task_id, "crash");
@@ -2046,8 +1896,6 @@ fn an_agy_run_killed_on_timeout_after_its_result_line_still_gets_one_run_usage()
     assert_one_usage_with_tools_denied(&f, &run_id);
 }
 
-// Attempt 2: upgrade safety on resume (AC16) -------------------------------
-
 #[test]
 fn resuming_a_pre_g2a_agy_run_maps_the_claude_default_and_excludes_agents() {
     let (f, cfg, task_id) = agy_setup();
@@ -2057,8 +1905,6 @@ fn resuming_a_pre_g2a_agy_run_maps_the_claude_default_and_excludes_agents() {
     assert_eq!(f.wait_for(&task_id, "120s").1, "interrupted");
     assert_eq!(run_row(&f, &run_id).1.as_deref(), Some("quota"));
 
-    // What a pre-G2a dispatch left behind: Claude's default names in the row,
-    // no hook files, and an info/exclude that knows only `.agent/`.
     f.state_conn()
         .execute(
             "UPDATE runs SET allowed_tools = 'Bash,Read,Write,Edit,Glob,Grep' WHERE run_id = ?1",
@@ -2094,9 +1940,6 @@ fn resuming_a_pre_g2a_agy_run_maps_the_claude_default_and_excludes_agents() {
     assert_eq!(text.lines().filter(|l| *l == ".agents/").count(), 1, "{text}");
 }
 
-// G2b: agy as the independent reviewer --------------------------------------
-
-/// `AGY_REVIEWER_TOOLS` (AGY-1: `read_file` beside `view_file`).
 const AGY_REVIEWER_TOOLS: &[&str] = &[
     "read_file", "view_file", "list_dir", "find_by_name", "grep_search", "finish", "wait",
     "wait_5_seconds",
@@ -2106,9 +1949,6 @@ fn agy_data(f: &common::Fixture) -> std::path::PathBuf {
     f.home_path().join("profiles").join("agy-a")
 }
 
-/// A claude-code implementer's candidate at `in_review`: the fake-claude
-/// `hooks` scenario on a two-criterion spec, plus an agy profile to review it.
-/// Returns (fixture, task_id, implementer run_id).
 fn claude_candidate() -> (common::Fixture, String, String) {
     let f = fixture();
     f.cmd().arg("init").assert().success();
@@ -2121,13 +1961,10 @@ fn claude_candidate() -> (common::Fixture, String, String) {
     (f, task_id, run_id)
 }
 
-/// `review start --profile agy-a` with a fake-agy reviewer scenario, then
-/// `wait --run` on the reviewer. Returns the `review start --json` output.
 fn agy_review(f: &common::Fixture, task_id: &str, scenario: &str) -> Value {
     agy_review_with(f, task_id, scenario, &[])
 }
 
-/// `agy_review` with `extra` flags on `review start`.
 fn agy_review_with(f: &common::Fixture, task_id: &str, scenario: &str, extra: &[&str]) -> Value {
     let out = f
         .cmd()
@@ -2157,14 +1994,12 @@ fn count(f: &common::Fixture, sql: &str, param: &str) -> i64 {
     f.state_conn().query_row(sql, [param], |r| r.get(0)).unwrap()
 }
 
-/// The part of a review packet that does not move while a review runs.
 fn stable_packet_part(packet: &str) -> String {
     let start = packet.find("## Spec").expect("a spec section");
     let end = packet.find("## Reviews recorded so far").expect("a reviews section");
     packet[start..end].to_string()
 }
 
-/// The `structured_output` of the result line in a run's stream.jsonl.
 fn structured_output(run_dir: &std::path::Path) -> Value {
     let stream = std::fs::read_to_string(run_dir.join("stream.jsonl")).unwrap();
     stream
@@ -2175,13 +2010,9 @@ fn structured_output(run_dir: &std::path::Path) -> Value {
         .clone()
 }
 
-/// AC5, AC2, AC3. This is also `a_claude_code_implementer_is_reviewed_by_an_agy_reviewer`
-/// (AC7's first half): a claude-code implementer's candidate, an agy reviewer, a PASS.
 #[test]
 fn an_agy_reviewer_reads_its_input_files_and_its_pass_settles_the_task_pass() {
     let (f, task_id, implementer_run) = claude_candidate();
-    // RFIX-2: a plain review, whose schema (no `edits`) this test compares;
-    // a code task is in edit mode by default.
     let r = agy_review_with(&f, &task_id, "review_pass", &["--no-edit"]);
     let reviewer_run = r["run_id"].as_str().unwrap().to_string();
     let wt = std::path::PathBuf::from(r["worktree"].as_str().unwrap());
@@ -2189,7 +2020,6 @@ fn an_agy_reviewer_reads_its_input_files_and_its_pass_settles_the_task_pass() {
     assert_eq!(r["target_run_id"], serde_json::json!(implementer_run));
     assert_eq!(settled(&f, &task_id), "pass");
 
-    // the launch, exactly
     let calls = stream_invocations(&f);
     assert_eq!(calls.len(), 1, "{calls:?}");
     let prompt = std::fs::read_to_string(run_dir.join("prompt.txt")).unwrap();
@@ -2204,7 +2034,6 @@ fn an_agy_reviewer_reads_its_input_files_and_its_pass_settles_the_task_pass() {
         std::fs::canonicalize(&wt).unwrap()
     );
 
-    // the prompt
     for needle in [
         ".agent/review-input/packet.md", ".agent/review-input/evidence/", "You have no shell",
         "cannot write files", "Do not run thoth", "Your final message is the review document",
@@ -2217,7 +2046,6 @@ fn an_agy_reviewer_reads_its_input_files_and_its_pass_settles_the_task_pass() {
     assert!(!prompt.contains("cat "), "{prompt}");
     assert!(!prompt.contains("sandbox"), "{prompt}");
 
-    // the schema is the codex one
     let written: Value = serde_json::from_str(&std::fs::read_to_string(&schema).unwrap()).unwrap();
     let measured: Value = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -2226,7 +2054,6 @@ fn an_agy_reviewer_reads_its_input_files_and_its_pass_settles_the_task_pass() {
     .unwrap();
     assert_eq!(written, measured);
 
-    // the input files match `review packet` and the stored blobs
     let input = wt.join(".agent").join("review-input");
     let packet = std::fs::read_to_string(input.join("packet.md")).unwrap();
     assert!(packet.starts_with(&format!("# Review packet: {task_id}\n")), "{packet}");
@@ -2260,7 +2087,6 @@ fn an_agy_reviewer_reads_its_input_files_and_its_pass_settles_the_task_pass() {
         assert_eq!(file, stored, "{code} must hold the whole stored blob");
     }
 
-    // the verdict: structured_output, written by the runner, ingested as usual
     let review: Value =
         serde_json::from_str(&std::fs::read_to_string(wt.join(".agent").join("review.json")).unwrap()).unwrap();
     assert_eq!(review, structured_output(&run_dir));
@@ -2289,8 +2115,6 @@ fn an_agy_reviewer_reject_settles_reject() {
     assert_eq!(event["verdict"], "REJECT", "{event}");
 }
 
-/// H7a: an agy reviewer's labels on its unmet criterion reach
-/// `review show --json`, and the met one's `"none"`s are read as no label.
 #[test]
 fn an_agy_reviewers_fix_size_and_category_reach_review_show() {
     let (f, task_id, _) = claude_candidate();
@@ -2343,7 +2167,6 @@ fn runner_error_log(r: &Value) -> String {
     std::fs::read_to_string(path).unwrap_or_default()
 }
 
-/// AC13: a `structured_output` that is not an object is logged, not written.
 #[test]
 fn an_agy_reviewer_with_a_non_object_structured_output_settles_unverified_and_logs_it() {
     let (f, task_id, _) = claude_candidate();
@@ -2357,15 +2180,12 @@ fn an_agy_reviewer_with_a_non_object_structured_output_settles_unverified_and_lo
     assert!(log.contains(&reviewer_run) && log.contains("structured_output") && log.contains("string"), "{log}");
 }
 
-/// AC6: the reviewer's tool lock holds - no write, no command.
 #[test]
 fn an_agy_reviewer_cannot_write_or_run_commands() {
     let (f, task_id, _) = claude_candidate();
     let r = agy_review(&f, &task_id, "review_pass");
     let reviewer_run = r["run_id"].as_str().unwrap().to_string();
     let wt = std::path::PathBuf::from(r["worktree"].as_str().unwrap());
-    // AGY-1: read through `status --json` and `events --json` (the denied
-    // write is now called write_file)
     assert_eq!(settled_cli(&f, &task_id), "pass");
     assert!(!wt.join("agy_reviewer_leak.txt").exists());
     assert!(!wt.join("agy_reviewer_leak2.txt").exists());
@@ -2384,8 +2204,6 @@ fn an_agy_reviewer_cannot_write_or_run_commands() {
     assert_eq!(run_allowed_tools(&f, &task_id, &reviewer_run), AGY_REVIEWER_TOOLS.join(",").as_str());
 }
 
-/// AC7's second half: an agy implementer's candidate reviewed by a claude-code
-/// reviewer, with no agy-specific code on the reviewer side.
 #[test]
 fn an_agy_implementer_is_reviewed_by_a_claude_code_reviewer() {
     let (f, cfg, task_id) = agy_setup();
@@ -2402,8 +2220,6 @@ fn an_agy_implementer_is_reviewed_by_a_claude_code_reviewer() {
     assert_eq!(settled(&f, &task_id), "pass");
     let verdict = last_event(&f, &reviewer_run, "verdict").expect("a verdict event");
     assert_eq!(verdict["verdict"], "PASS", "{verdict}");
-    // A claude-code reviewer gets no packet.md (its path is unchanged); its
-    // input is the prompt's index, which `review packet` also lists.
     let prompt = std::fs::read_to_string(run_dir.join("prompt.txt")).unwrap();
     let packet = f
         .cmd()
@@ -2424,8 +2240,6 @@ fn an_agy_implementer_is_reviewed_by_a_claude_code_reviewer() {
     assert_eq!(stream_invocations(&f).len(), 1, "only the implementer ran agy");
 }
 
-/// AC8: `wait --run`, `review show` and `resume` treat an agy reviewer run
-/// the way they treat a codex one.
 #[test]
 fn agy_reviewer_wait_show_and_resume_behave_like_codexs() {
     let (f, task_id, _) = claude_candidate();
@@ -2457,8 +2271,6 @@ fn agy_reviewer_wait_show_and_resume_behave_like_codexs() {
     let v: Value = serde_json::from_slice(&out).unwrap();
     let cited = v["cited"].as_array().unwrap();
     assert!(!cited.is_empty(), "{v}");
-    // EVOPEN-1: fake-agy's `review_pass` reads the file of the code it
-    // cites, and Thoth now finds that read in its stream.
     assert_eq!(&v["opened"], &v["cited"], "{v}");
     assert_eq!(v["unopened_citation"], serde_json::json!([]), "{v}");
 
@@ -2486,7 +2298,6 @@ fn antigravity_reviewer_refuses_a_claude_alias_and_a_codex_model_without_writing
         .execute("UPDATE tasks SET status='in_review' WHERE task_id=?1", [&task_id])
         .unwrap();
     f.add_agy_profile("agy-a");
-    // MODELS-1: the refusal lists the stored list, so store one first.
     f.cmd().args(["profile", "check", "agy-a"]).assert().success();
     for model in ["sonnet", "gpt-5.5"] {
         f.cmd()
@@ -2508,24 +2319,18 @@ fn antigravity_reviewer_refuses_a_claude_alias_and_a_codex_model_without_writing
     assert_eq!(f.task_status(&task_id), "in_review");
 }
 
-// RVI-1 --------------------------------------------------------------------
-
 mod rvi;
 
-/// RVI-1 AC1, AC2, AC6, AC7: an antigravity reviewer reads the target run's
-/// whole recorded delivery from `.agent/review-input/result.json`.
 #[test]
 fn rvi_an_agy_reviewer_reads_the_target_runs_recorded_delivery() {
     rvi::delivered_result_is_read_from_the_target_run(rvi::Reviewer::Agy);
 }
 
-/// RVI-1 AC5 (and AC4 without linux-container in the spec).
 #[test]
 fn rvi_an_agy_reviewers_result_file_is_masked() {
     rvi::delivered_result_is_masked(rvi::Reviewer::Agy);
 }
 
-/// RVI-1 AC3 and AC4 with linux-container in the spec.
 #[test]
 fn rvi_an_agy_reviewer_counts_a_silent_success_and_nothing_weaker() {
     rvi::check_evidence_rules(rvi::Reviewer::Agy);

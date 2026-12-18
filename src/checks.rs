@@ -1,14 +1,3 @@
-//! The per-repo catalogue of approved checks (P7-1a).
-//!
-//! A repo may *propose* what to run (`thoth checks add`), but only the human
-//! authorises it (`thoth checks approve`), and the approval lives in
-//! `state.db` where a worker cannot reach it. An approval pins a fingerprint of
-//! the command line, the shell, the cwd, the executable's bytes and the bytes of
-//! its input files. A check keeps every approval it was given; `list`
-//! compares them with the tree as it is now, and `verify` (P7-1b) runs only
-//! checks one of whose pins still matches, exactly or differing only in
-//! package information (`match_approval`).
-
 use crate::blobs;
 use crate::config::Paths;
 use crate::ids;
@@ -17,11 +6,10 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::path::{Component, Path, PathBuf};
 
+pub(crate) mod launch_path;
+
 pub const SHELLS: [&str; 5] = ["argv", "cmd", "powershell", "sh", "bash"];
 
-/// Files that a toolchain reads implicitly, keyed by the executable's name
-/// (file stem, lower-cased, `.exe` dropped). A command such as `cargo test`
-/// depends on `Cargo.lock` without ever naming it.
 pub const TOOLCHAIN_INPUTS: &[(&[&str], &[&str])] = &[
     (
         &["cargo"],
@@ -57,49 +45,34 @@ pub const TOOLCHAIN_INPUTS: &[(&[&str], &[&str])] = &[
     ),
 ];
 
-/// `dotnet` additionally depends on any project or solution file in its cwd.
 pub const DOTNET_PROJECT_EXTENSIONS: [&str; 3] = ["sln", "csproj", "fsproj"];
 
-/// One row of the `checks` table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Check {
     pub check_id: String,
     pub shell: String,
     pub cmd: String,
     pub cwd: String,
-    /// Paths relative to the repo root, `/`-separated, sorted, unique.
     pub inputs: Vec<String>,
     pub created_at: String,
     pub approved_at: Option<String>,
     pub approved_fingerprint: Option<String>,
     pub approved_detail: Option<String>,
     pub approved_commit: Option<String>,
-    /// How the `exe=` line pins the program: `hash` (its resolved path and
-    /// its bytes, the default) or `path` (its resolved absolute path only).
     pub exe_pin: String,
-    /// VSCOPE-1: `Some("cargo-test-targets")` for a `cargo test` check that
-    /// `verify` narrows to the task's test targets; `None` for every other
-    /// check. Part of the approval: a scoped check's fingerprint has one more
-    /// `scope=` line, an unscoped one's is unchanged.
     pub scope: Option<String>,
 }
 
-/// VSCOPE-1: the values `checks add --scope` accepts.
 pub const SCOPES: [&str; 1] = [SCOPE_CARGO_TEST_TARGETS];
-/// VSCOPE-1: verify appends `--test NAME` per target (or `--tests`).
 pub const SCOPE_CARGO_TEST_TARGETS: &str = "cargo-test-targets";
 
 pub struct Fingerprint {
     pub hex: String,
     pub lines: Vec<String>,
     pub detail: Value,
-    /// The absolute path of the file the `exe=` line pins, or `None` when the
-    /// program resolved to no file. AC14 (b): `verify` executes exactly this
-    /// file and never resolves the program a second time.
     pub program: Option<PathBuf>,
 }
 
-/// `[a-z0-9_-]{1,32}`.
 pub fn valid_check_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 32
@@ -108,19 +81,12 @@ pub fn valid_check_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
-/// A declared `cwd` is text from outside the control plane. Purely lexical -
-/// no canonicalization, no symlink chasing: the point is to keep the path
-/// inside the tree it is about to be joined onto. `Path::join` silently drops
-/// the base for an absolute path and never normalizes `..`, so both are
-/// rejected explicitly. Shared by `verify` and `checks add`.
 pub fn cwd_escapes_the_worktree(cwd: &str) -> bool {
     Path::new(cwd)
         .components()
         .any(|c| !matches!(c, Component::CurDir | Component::Normal(_)))
 }
 
-/// A relative path in canonical form (`/` separators, no `.` parts, `.` for
-/// the empty path), or `None` when it is absolute, has a drive or `..`.
 pub fn normalize_rel(p: &str) -> Option<String> {
     let slashed = p.replace('\\', "/");
     if cwd_escapes_the_worktree(p) || cwd_escapes_the_worktree(&slashed) {
@@ -137,7 +103,6 @@ pub fn normalize_rel(p: &str) -> Option<String> {
     })
 }
 
-/// Whitespace-separated words of a command line, surrounding `"` removed.
 fn tokens(cmd: &str) -> Vec<String> {
     cmd.split_whitespace()
         .map(|t| t.trim_matches('"').to_string())
@@ -145,14 +110,10 @@ fn tokens(cmd: &str) -> Vec<String> {
         .collect()
 }
 
-/// A shell check's first word, surrounding `"` removed.
 pub fn first_token(cmd: &str) -> String {
     tokens(cmd).into_iter().next().unwrap_or_default()
 }
 
-/// The words of a check's command line as `shell` reads them. AC13: `argv`
-/// uses the very split its run uses (`process::split_argv`, so a quoted path
-/// with a space is one word); a line without quotes splits as before.
 fn words_for(shell: &str, cmd: &str) -> Vec<String> {
     if shell == "argv" {
         crate::process::split_argv(cmd).into_iter().filter(|t| !t.is_empty()).collect()
@@ -161,8 +122,6 @@ fn words_for(shell: &str, cmd: &str) -> Vec<String> {
     }
 }
 
-/// The word `fingerprint` resolves as the executable: for `argv` the first
-/// element of the split the run uses, for a shell its first word.
 pub fn program_word(shell: &str, cmd: &str) -> String {
     if shell == "argv" {
         crate::process::split_argv(cmd).into_iter().next().unwrap_or_default()
@@ -171,8 +130,29 @@ pub fn program_word(shell: &str, cmd: &str) -> String {
     }
 }
 
-/// The executable's name for the toolchain table: file name, lower-cased, a
-/// trailing `.exe` dropped.
+pub struct CargoTest {
+    pub no_fail_fast: bool,
+}
+
+pub fn cargo_test(shell: &str, cmd: &str) -> Option<CargoTest> {
+    let words: Vec<String> = if shell == "argv" {
+        crate::process::split_argv(cmd)
+    } else {
+        cmd.split_whitespace().map(str::to_string).collect()
+    };
+    let program = words.first()?;
+    let name = program.rsplit(['/', '\\']).next().unwrap_or("").to_lowercase();
+    if name.strip_suffix(".exe").unwrap_or(&name) != "cargo" {
+        return None;
+    }
+    let sub = words[1..].iter().find(|w| !w.starts_with('-') && !w.starts_with('+'))?;
+    if sub != "test" && sub != "t" {
+        return None;
+    }
+    let no_fail_fast = words.iter().take_while(|w| *w != "--").any(|w| w == "--no-fail-fast");
+    Some(CargoTest { no_fail_fast })
+}
+
 fn exe_stem(token: &str) -> String {
     let name = token.rsplit(['/', '\\']).next().unwrap_or(token).to_lowercase();
     name.strip_suffix(".exe").unwrap_or(&name).to_string()
@@ -186,9 +166,6 @@ fn join_rel(dir: &str, file: &str) -> String {
     }
 }
 
-/// The inputs `add` can work out by itself, per AC3: words of the command that
-/// are files under the cwd, plus the toolchain's implicit files. Only regular
-/// files that exist in `root` are returned; sorted, unique, relative to `root`.
 pub fn infer_inputs(root: &Path, cwd: &str, shell: &str, cmd: &str) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     let mut push_if_file = |rel: String| {
@@ -198,8 +175,6 @@ pub fn infer_inputs(root: &Path, cwd: &str, shell: &str, cmd: &str) -> Vec<Strin
     };
 
     for t in words_for(shell, cmd) {
-        // A word that leaves the cwd (`..`, absolute) is not an input of this
-        // check's own tree.
         if let Some(n) = normalize_rel(&t) {
             if n != "." {
                 push_if_file(join_rel(cwd, &n));
@@ -208,7 +183,6 @@ pub fn infer_inputs(root: &Path, cwd: &str, shell: &str, cmd: &str) -> Vec<Strin
     }
 
     let stem = exe_stem(&program_word(shell, cmd));
-    // The toolchain's files sit in the cwd or, for a workspace, above it.
     let mut dirs: Vec<String> = vec![cwd.to_string()];
     let mut cur = cwd.to_string();
     while let Some((parent, _)) = cur.rsplit_once('/') {
@@ -257,8 +231,6 @@ fn is_executable(_p: &Path) -> bool {
     true
 }
 
-/// First usable file among `base` and, on Windows, `base` plus `.exe`,
-/// `.cmd`, `.bat`.
 fn first_hit(base: &Path) -> Option<PathBuf> {
     let mut candidates = vec![base.to_path_buf()];
     if cfg!(windows) {
@@ -271,23 +243,15 @@ fn first_hit(base: &Path) -> Option<PathBuf> {
     candidates.into_iter().find(|c| c.is_file() && is_executable(c))
 }
 
-/// The directories a program is searched in: `path`'s entries in order, with
-/// the empty and relative ones dropped. AC12 (a): the fingerprint's lookup and
-/// the child's `PATH` (`process::shell`) both use this one list, so the file
-/// pinned is the file the shell finds - a relative entry such as `.` would be
-/// read against thoth's cwd here and against the check's cwd in the child.
 pub fn search_dirs(path: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
     path.map(|p| std::env::split_paths(p).filter(|d| d.is_absolute()).collect())
         .unwrap_or_default()
 }
 
-/// Finds the file a command's first word runs. A word with a path separator is
-/// relative to `tree_root/cwd`; any other word is searched along `PATH`.
 pub fn resolve_exe(token: &str, tree_root: &Path, cwd: &str) -> Option<PathBuf> {
     resolve_exe_on(token, tree_root, cwd, std::env::var_os("PATH").as_deref())
 }
 
-/// `resolve_exe` with the `PATH` value as a parameter.
 fn resolve_exe_on(
     token: &str,
     tree_root: &Path,
@@ -300,15 +264,11 @@ fn resolve_exe_on(
     if token.contains('/') || token.contains('\\') {
         return first_hit(&tree_root.join(cwd).join(token.replace('\\', "/")));
     }
-    search_dirs(path)
-        .into_iter()
-        .find_map(|dir| first_hit(&dir.join(token)))
+    resolve_name_in("argv", token, &search_dirs(path))
 }
 
-/// cmd.exe's own default when `PATHEXT` is unset.
 const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC";
 
-/// `PATHEXT` in order, lower-cased, each with its dot.
 pub fn pathext() -> Vec<String> {
     let raw = std::env::var("PATHEXT")
         .ok()
@@ -321,12 +281,6 @@ pub fn pathext() -> Vec<String> {
         .collect()
 }
 
-/// The file names, in order, that `cmd` or `powershell` tries for `name`
-/// within one directory. Probed on Windows 11 (AC11): a name with an
-/// extension is tried as written first; then `name` plus each PATHEXT entry
-/// (cmd.exe runs `.com` before `.exe`, `.bat` before `.cmd`); PowerShell tries
-/// `name.ps1` ahead of those, and an extensionless `name` last. cmd.exe never
-/// runs an extensionless file.
 fn shell_candidates(shell: &str, name: &str) -> Vec<String> {
     let has_ext = Path::new(name).extension().is_some();
     let mut out = Vec::new();
@@ -343,28 +297,26 @@ fn shell_candidates(shell: &str, name: &str) -> Vec<String> {
     out
 }
 
-/// The file a `cmd` or `powershell` line's first word runs: for a word with a
-/// path separator, looked up in that directory (relative to `tree_root/cwd`);
-/// otherwise along the absolute `PATH` entries in order, the first directory
-/// holding any candidate winning. Neither shell searches the cwd here: thoth
-/// sets `NoDefaultCurrentDirectoryInExePath` for cmd.exe, PowerShell never
-/// does, and relative `PATH` entries are dropped from the child's `PATH`.
-fn resolve_in_shell(shell: &str, token: &str, tree_root: &Path, cwd: &str) -> Option<PathBuf> {
-    let (dirs, name) = if token.contains('/') || token.contains('\\') {
-        let full = tree_root.join(cwd).join(token.replace('\\', "/"));
-        let name = full.file_name()?.to_string_lossy().into_owned();
-        (vec![full.parent()?.to_path_buf()], name)
-    } else {
-        (search_dirs(std::env::var_os("PATH").as_deref()), token.to_string())
-    };
-    let candidates = shell_candidates(shell, &name);
-    dirs.iter()
-        .find_map(|d| candidates.iter().map(|c| d.join(c)).find(|p| p.is_file()))
+fn resolve_name_in(shell: &str, name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    match shell {
+        "cmd" | "powershell" => {
+            let candidates = shell_candidates(shell, name);
+            dirs.iter()
+                .find_map(|d| candidates.iter().map(|c| d.join(c)).find(|p| p.is_file()))
+        }
+        _ => dirs.iter().find_map(|d| first_hit(&d.join(name))),
+    }
 }
 
-/// `resolve_exe` as the check's shell sees it. AC11 (e): `argv`, `sh` and
-/// `bash` keep P7-1a's lookup (their fingerprints must not change); `cmd` and
-/// `powershell` pin the file their shell actually runs.
+fn resolve_in_shell(shell: &str, token: &str, tree_root: &Path, cwd: &str) -> Option<PathBuf> {
+    if token.contains('/') || token.contains('\\') {
+        let full = tree_root.join(cwd).join(token.replace('\\', "/"));
+        let name = full.file_name()?.to_string_lossy().into_owned();
+        return resolve_name_in(shell, &name, &[full.parent()?.to_path_buf()]);
+    }
+    resolve_name_in(shell, token, &search_dirs(std::env::var_os("PATH").as_deref()))
+}
+
 pub fn resolve_exe_for(shell: &str, token: &str, tree_root: &Path, cwd: &str) -> Option<PathBuf> {
     if token.is_empty() {
         return None;
@@ -375,12 +327,6 @@ pub fn resolve_exe_for(shell: &str, token: &str, tree_root: &Path, cwd: &str) ->
     }
 }
 
-/// AC11 (b)(i), (c): why a `cmd` or `powershell` check whose program is a
-/// path must not run, or `None`. Such a program must be named in full: its
-/// extension written, one the shell runs itself (PATHEXT, or `.ps1` for
-/// PowerShell), and the file present. Without the extension the shell picks
-/// by PATHEXT order, so a file added beside the approved one could run in its
-/// place; with another extension cmd.exe hands the file to its association.
 pub fn shell_program_refusal(shell: &str, token: &str, tree_root: &Path, cwd: &str) -> Option<String> {
     if !(shell == "cmd" || shell == "powershell") || !(token.contains('/') || token.contains('\\')) {
         return None;
@@ -407,12 +353,6 @@ pub fn shell_program_refusal(shell: &str, token: &str, tree_root: &Path, cwd: &s
     (!full.is_file()).then(|| format!("program '{token}' does not exist ({})", full.display()))
 }
 
-/// AC12 (b): why a shell check's program word is refused, or `None`. The
-/// fingerprint takes the command's first word (up to the first whitespace) as
-/// the program; a shell would read quotes, `$` and backquotes in it (and, in
-/// `sh`/`bash`, backslashes) and run some other file. `argv` has no shell; its
-/// only refusal (AC13) is a double quote that is never closed, since the split
-/// would then read the rest of the line as one word.
 pub fn program_word_refusal(shell: &str, cmd: &str) -> Option<String> {
     if shell == "argv" {
         return (cmd.matches('"').count() % 2 == 1).then(|| {
@@ -437,22 +377,12 @@ pub fn program_word_refusal(shell: &str, cmd: &str) -> Option<String> {
     ))
 }
 
-/// The fixed part of every AC14 (a) refusal.
 pub const NOT_ONE_PROGRAM: &str = "a shell check must be one program and plain arguments";
 
-/// AC14 (a): the only characters a `cmd`, `powershell`, `sh` or `bash` check
-/// may hold. None of them means anything to any of the four shells, so the
-/// shell has nothing to interpret: thoth hands it the program as an absolute
-/// path and these words as its arguments.
 fn plain_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, ' ' | '\t' | '.' | '_' | '-' | '/' | '\\' | ':' | '=')
 }
 
-/// AC14 (a): why a shell check's command is not one program with plain
-/// arguments, or `None` (always `None` for `argv`, which has no shell). The
-/// command must not be blank, every character must be `plain_char`, and the
-/// program word (up to the first space or tab) must not hold `=` (`FOO=bar
-/// tool` sets a variable in sh).
 pub fn shell_grammar_refusal(shell: &str, cmd: &str) -> Option<String> {
     if !matches!(shell, "cmd" | "powershell" | "sh" | "bash") {
         return None;
@@ -476,24 +406,16 @@ pub fn shell_grammar_refusal(shell: &str, cmd: &str) -> Option<String> {
     ))
 }
 
-/// Everything `checks add` and `verify` refuse in a check's command text
-/// alone, in order: AC12 (b)'s program word (and AC13's unclosed quote for
-/// `argv`), then AC14 (a)'s grammar.
 pub fn command_refusal(shell: &str, cmd: &str) -> Option<String> {
     program_word_refusal(shell, cmd).or_else(|| shell_grammar_refusal(shell, cmd))
 }
 
-/// The lower-cased extension of `p` with its dot, or `""`.
 fn dot_ext(p: &Path) -> String {
     p.extension()
         .map(|e| format!(".{}", e.to_string_lossy().to_ascii_lowercase()))
         .unwrap_or_default()
 }
 
-/// AC14 (d): a `powershell` check whose program resolved to a batch file is
-/// refused. PowerShell hands a `.cmd`/`.bat` to cmd.exe, which expands any
-/// `%` in its path, so the file that ran might not be the one pinned.
-/// Reported ahead of AC11's in-tree naming rule.
 pub fn powershell_batch_refusal(shell: &str, program: Option<&Path>) -> Option<String> {
     let p = program.filter(|_| shell == "powershell")?;
     matches!(dot_ext(p).as_str(), ".cmd" | ".bat").then(|| {
@@ -504,9 +426,6 @@ pub fn powershell_batch_refusal(shell: &str, program: Option<&Path>) -> Option<S
     })
 }
 
-/// AC14 (c), (d) and (b)'s PowerShell path rule: why the file a shell check's
-/// program resolved to (`program`, from the fingerprint) must not run, or
-/// `None`. Applies to `cmd`, `powershell`, `sh` and `bash`.
 pub fn resolved_program_refusal(shell: &str, word: &str, program: Option<&Path>) -> Option<String> {
     if !matches!(shell, "cmd" | "powershell" | "sh" | "bash") {
         return None;
@@ -546,7 +465,6 @@ pub fn resolved_program_refusal(shell: &str, word: &str, program: Option<&Path>)
     None
 }
 
-/// `a/./b/../c` -> `a/c`, `/`-separated; no filesystem access.
 fn lexical_clean(p: &Path) -> String {
     let mut parts: Vec<String> = Vec::new();
     for c in p.components() {
@@ -561,10 +479,6 @@ fn lexical_clean(p: &Path) -> String {
     parts.join("/")
 }
 
-/// Whether `program` lies inside `tree`. Compared as canonical paths when both
-/// resolve (case and separators unified, links followed), otherwise as
-/// absolute paths; either way by whole components, so `/tmp/t` does not hold
-/// `/tmp/t2/x`.
 pub fn inside_tree(program: &Path, tree: &Path) -> bool {
     if let (Ok(p), Ok(t)) = (std::fs::canonicalize(program), std::fs::canonicalize(tree)) {
         return p.starts_with(&t);
@@ -579,13 +493,10 @@ fn file_sha(p: &Path) -> Option<String> {
     blobs::sha256_file(p).ok().map(|(h, _)| h)
 }
 
-/// The fixed-order text that is hashed. Built from the `detail` document so
-/// that the lines of an old approval can be rebuilt from what was stored.
 fn lines_from(shell: &str, cmd: &str, cwd: &str, detail: &Value) -> Vec<String> {
     lines_from_scoped(shell, cmd, cwd, None, detail)
 }
 
-/// The lines of `check` (its shell, cmd, cwd and scope) with `detail`.
 fn check_lines(check: &Check, detail: &Value) -> Vec<String> {
     match check.scope.as_deref() {
         None => lines_from(&check.shell, &check.cmd, &check.cwd, detail),
@@ -593,17 +504,12 @@ fn check_lines(check: &Check, detail: &Value) -> Vec<String> {
     }
 }
 
-/// `lines_from` plus VSCOPE-1's `scope=` line, right after `cwd=`, for a
-/// scoped check. Without a scope the lines are exactly `lines_from`'s, so
-/// every existing approval keeps matching.
 fn lines_from_scoped(shell: &str, cmd: &str, cwd: &str, scope: Option<&str>, detail: &Value) -> Vec<String> {
     let mut lines = vec![format!("shell={shell}"), format!("cmd={cmd}"), format!("cwd={cwd}")];
     if let Some(scope) = scope {
         lines.push(format!("scope={scope}"));
     }
     let exe_path = detail["exe"]["path"].as_str().unwrap_or("");
-    // A check added with `--exe-pin path` pins the path alone; the marker is
-    // part of the line, so switching it needs a new approval.
     let exe_sha = if detail["exe"]["pin"].as_str() == Some("path") {
         "path-only"
     } else {
@@ -630,16 +536,11 @@ fn lines_from_scoped(shell: &str, cmd: &str, cwd: &str, scope: Option<&str>, det
     lines
 }
 
-/// What the check would pin right now, computed against `tree_root` (the main
-/// tree, or a run's worktree). A missing input or executable is recorded as
-/// such rather than failing, so its later appearance shows up as a change.
 pub fn fingerprint(check: &Check, tree_root: &Path) -> Result<Fingerprint> {
     let token = program_word(&check.shell, &check.cmd);
     let resolved = resolve_exe_for(&check.shell, &token, tree_root, &check.cwd);
     let exe = match &resolved {
         Some(p) => {
-            // In-tree executables are named relative to the tree, so the same
-            // file fingerprints alike in the main tree and in a worktree.
             let shown = match p.strip_prefix(tree_root) {
                 Ok(rel) => lexical_clean(rel),
                 Err(_) => p.display().to_string(),
@@ -652,9 +553,6 @@ pub fn fingerprint(check: &Check, tree_root: &Path) -> Result<Fingerprint> {
         }
         None => json!({"path": token, "sha256": Value::Null}),
     };
-    // A hit through a relative PATH entry would be relative to thoth's own
-    // cwd; `search_dirs` drops those, so every hit is absolute. `absolute`
-    // only tidies it lexically (`wt/./x/tool.cmd` -> `wt\x\tool.cmd`).
     let program = resolved
         .filter(|p| p.is_absolute())
         .map(|p| std::path::absolute(&p).unwrap_or(p));
@@ -676,7 +574,6 @@ pub fn fingerprint(check: &Check, tree_root: &Path) -> Result<Fingerprint> {
     })
 }
 
-/// An approval's stored detail document, or `Null` when it has none.
 fn approval_detail(approval: &Approval) -> Value {
     approval
         .detail
@@ -685,8 +582,6 @@ fn approval_detail(approval: &Approval) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// The keys (text before the first `|`) of the lines that differ between the
-/// approval's lines and the current ones, e.g. `input=Cargo.toml`.
 pub fn changed_lines(check: &Check, approval: &Approval, now: &Fingerprint) -> Vec<String> {
     let detail = approval_detail(approval);
     let old = check_lines(check, &detail);
@@ -702,11 +597,6 @@ pub fn changed_lines(check: &Check, approval: &Approval, now: &Fingerprint) -> V
     out
 }
 
-/// `None` when `now` still matches `approval`, otherwise the keys of the lines
-/// that differ (as `changed_lines`). `inputs_checked == false` is the `verify
-/// --at-base` rule: a baseline checkout predates the candidate's edits by
-/// design, so its input files are never read: the approval's own `input=`
-/// lines stand in for them (see `at_base_hex`).
 pub fn fingerprint_mismatch(
     check: &Check,
     approval: &Approval,
@@ -718,19 +608,12 @@ pub fn fingerprint_mismatch(
             return None;
         }
         let changed = changed_lines(check, approval, now);
-        // The hex differs but no line does (an approval without its detail):
-        // still a mismatch, named as a whole.
         return Some(if changed.is_empty() {
             vec!["fingerprint".to_string()]
         } else {
             changed
         });
     }
-    // AC10 (4): the approval's own hex is what is compared, not just lines
-    // rebuilt from the row. The text hashed is the row's shell/cmd/cwd, the
-    // exe as resolved now, and the input lines the approval recorded - so a
-    // changed shell, cmd, cwd or exe, or a stored fingerprint that no longer
-    // matches its own detail, all refuse.
     if approval.fingerprint == at_base_hex(check, approval, now) {
         return None;
     }
@@ -745,38 +628,28 @@ pub fn fingerprint_mismatch(
     })
 }
 
-/// The hex `verify --at-base` compares with an approval's fingerprint: the
-/// check's current `shell=`/`cmd=`/`cwd=` lines, the `exe=` line from `now`,
-/// and the `input=` lines from the approval's stored detail (a baseline
-/// checkout predates the candidate's input edits by design). Hashed exactly as
-/// `fingerprint` hashes.
 fn at_base_hex(check: &Check, approval: &Approval, now: &Fingerprint) -> String {
     let approved = approval_detail(approval);
     let detail = json!({"exe": now.detail["exe"].clone(), "inputs": approved["inputs"].clone()});
     hash_lines(&check_lines(check, &detail))
 }
 
-/// The fingerprint hex of a set of lines: joined with `\n`, one more `\n`.
 fn hash_lines(lines: &[String]) -> String {
     let mut text = lines.join("\n");
     text.push('\n');
     ids::sha256_hex(text.as_bytes())
 }
 
-/// One human approval of a check (a row of `check_approvals`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Approval {
     pub approved_at: String,
     pub fingerprint: String,
     pub detail: Option<String>,
     pub approved_commit: Option<String>,
-    /// `main`, `run` or `migrated`.
     pub source: String,
     pub run_id: Option<String>,
 }
 
-/// One line package-info auto-accept let through: `line` counts from 1, the
-/// texts are the line without its trailing `\r`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackageLine {
     pub path: String,
@@ -785,18 +658,13 @@ pub struct PackageLine {
     pub now: String,
 }
 
-/// The approval a fingerprint was matched to, if any.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApprovalMatch {
     Exact(Approval),
     PackageInfoOnly { approval: Approval, lines: Vec<PackageLine> },
-    /// `changed` names the lines that differ from the newest approval;
-    /// `note` explains why package-info auto-accept could not be tried.
     NoMatch { changed: Vec<String>, note: Option<String> },
 }
 
-/// The `[package]` keys whose single-line value may change without a new
-/// approval: none of them changes what is compiled or run.
 const PACKAGE_INFO_KEYS: [&str; 11] = [
     "version",
     "description",
@@ -811,20 +679,16 @@ const PACKAGE_INFO_KEYS: [&str; 11] = [
     "categories",
 ];
 
-/// Whether `path`'s last `/`-separated part is `Cargo.toml` or `Cargo.lock`.
 pub fn is_package_file(path: &str) -> bool {
     matches!(path.rsplit('/').next(), Some("Cargo.toml" | "Cargo.lock"))
 }
 
 const BLANKS: [char; 2] = [' ', '\t'];
 
-/// `"..."` with no `"` or `\` inside.
 fn plain_string(s: &str) -> bool {
     s.len() >= 2 && s.starts_with('"') && s.ends_with('"') && !s[1..s.len() - 1].contains(['"', '\\'])
 }
 
-/// A plain string, or a one-line array of plain strings (a trailing comma
-/// allowed). A string holding a comma is not split correctly and so refused.
 fn plain_value(v: &str) -> bool {
     if plain_string(v) {
         return true;
@@ -840,8 +704,6 @@ fn plain_value(v: &str) -> bool {
     inner.split(',').all(|item| plain_string(item.trim_matches(BLANKS)))
 }
 
-/// The key of a `KEY = VALUE` line whose key is one of `PACKAGE_INFO_KEYS`
-/// and whose value is `plain_value` with nothing after it, or `None`.
 fn package_info_key(line: &str) -> Option<&str> {
     let s = line.trim_start_matches(BLANKS);
     let (key, value) = s.split_once('=')?;
@@ -849,9 +711,6 @@ fn package_info_key(line: &str) -> Option<&str> {
     (PACKAGE_INFO_KEYS.contains(&key) && plain_value(value.trim_matches(BLANKS))).then_some(key)
 }
 
-/// Whether line `i` lies in the `[package]` table: the nearest line above it
-/// that starts a table is exactly `[package]`. A table header itself is not
-/// inside any table.
 fn in_package_table(lines: &[&str], i: usize) -> bool {
     if lines[i].trim().starts_with('[') {
         return false;
@@ -864,18 +723,14 @@ fn in_package_table(lines: &[&str], i: usize) -> bool {
         == Some("[package]")
 }
 
-/// The lines of `text` split at `\n`, each without one trailing `\r`.
 fn split_lines(text: &str) -> Vec<&str> {
     text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect()
 }
 
-/// `version = "X"` exactly, as Cargo.lock writes it.
 fn lock_version_line(line: &str) -> bool {
     line.strip_prefix("version = ").is_some_and(plain_string)
 }
 
-/// Whether line `i` lies in a Cargo.lock `[[package]]` block without a
-/// `source = ` line (a package of this workspace, not a registry or git one).
 fn in_local_lock_package(lines: &[&str], i: usize) -> bool {
     let Some(start) = (0..i).rev().find(|&j| lines[j].starts_with('[')) else {
         return false;
@@ -887,14 +742,6 @@ fn in_local_lock_package(lines: &[&str], i: usize) -> bool {
     !lines[start..end].iter().any(|l| l.starts_with("source = "))
 }
 
-/// The lines in which `now` differs from `approved` when every difference is
-/// package information only, or `None`. For `Cargo.toml`: a single-line
-/// `KEY = VALUE` of one of `PACKAGE_INFO_KEYS` in `[package]`, the same key
-/// on both sides. For `Cargo.lock`: the `version = "X"` line of a package
-/// without `source`. Lines are compared without their trailing `\r`, so a
-/// file that only changed its line endings is `Some` of an empty list.
-/// Anything this cannot read for certain (not UTF-8, a multi-line string,
-/// another line count, any other path) is `None`.
 pub fn package_info_only(path: &str, approved: &[u8], now: &[u8]) -> Option<Vec<PackageLine>> {
     let toml = match path.rsplit('/').next() {
         Some("Cargo.toml") => true,
@@ -938,8 +785,6 @@ pub fn package_info_only(path: &str, approved: &[u8], now: &[u8]) -> Option<Vec<
     Some(out)
 }
 
-/// The `(path, sha256)` pairs of a detail document's inputs; a missing
-/// file's sha256 is `None`.
 fn input_hashes(detail: &Value) -> Vec<(String, Option<String>)> {
     let mut v: Vec<(String, Option<String>)> = detail["inputs"]
         .as_array()
@@ -958,8 +803,6 @@ fn input_hashes(detail: &Value) -> Vec<(String, Option<String>)> {
     v
 }
 
-/// The stored copy of the file an approval hashed to `sha`, read only after
-/// its bytes are confirmed to hash to `sha`.
 fn approved_copy(blobs_dir: &Path, sha: &str) -> Option<Vec<u8>> {
     let p = blobs_dir.join(sha);
     if !p.is_file() || !blobs::verify(&p, sha) {
@@ -969,8 +812,6 @@ fn approved_copy(blobs_dir: &Path, sha: &str) -> Option<Vec<u8>> {
     (ids::sha256_hex(&bytes) == sha).then_some(bytes)
 }
 
-/// The package lines by which `now` (read in `tree_root`) differs from
-/// `approval`, when that is all that differs, or `None`.
 fn package_info_match(
     check: &Check,
     approval: &Approval,
@@ -981,7 +822,6 @@ fn package_info_match(
     approval.detail.as_ref()?;
     let detail = approval_detail(approval);
     let old = check_lines(check, &detail);
-    // The approval's own hash must still fit the check as defined now.
     if hash_lines(&old) != approval.fingerprint {
         return None;
     }
@@ -1015,12 +855,6 @@ fn package_info_match(
     Some(lines)
 }
 
-/// The approval `now` matches, newest first. Approvals older than the check's
-/// own `created_at` belong to a definition it replaced and never count.
-/// `inputs_checked`: an exact match, or else one that differs only in
-/// package information (`package_info_only`, the approved copy taken from
-/// `blobs_dir` and verified). Without it (`verify --at-base`), only the
-/// approval's own hex as `at_base_hex` rebuilds it. Reads files, writes none.
 pub fn match_approval(
     check: &Check,
     approvals: &[Approval],
@@ -1059,9 +893,6 @@ pub fn match_approval(
     ApprovalMatch::NoMatch { note: missing_copy_note(newest, &changed, blobs_dir), changed }
 }
 
-/// When every changed line is a Cargo.toml/Cargo.lock input and the newest
-/// approval's copy of one of them is not stored (or no longer verifies), the
-/// note saying package-info auto-accept could not be tried.
 fn missing_copy_note(newest: &Approval, changed: &[String], blobs_dir: &Path) -> Option<String> {
     let paths: Vec<&str> = changed.iter().filter_map(|k| k.strip_prefix("input=")).collect();
     if paths.len() != changed.len() || !paths.iter().all(|p| is_package_file(p)) {
@@ -1081,10 +912,6 @@ fn missing_copy_note(newest: &Approval, changed: &[String], blobs_dir: &Path) ->
     ))
 }
 
-/// Keeps a copy of each Cargo.toml / Cargo.lock input as `tree` holds it, so
-/// a later package-info-only change can be compared with it. Called only when
-/// `tree` matches an approval exactly or is being approved. A failure only
-/// warns: without the copy, auto-accept is not tried.
 pub fn store_package_copies(paths: &Paths, repo_id: &str, check: &Check, tree: &Path) {
     for p in check.inputs.iter().filter(|p| is_package_file(p)) {
         let file = tree.join(p);
@@ -1097,9 +924,6 @@ pub fn store_package_copies(paths: &Paths, repo_id: &str, check: &Check, tree: &
     }
 }
 
-/// The approved checks a task's prompt lists: the spec's ids in spec order
-/// when it names any (unknown or unapproved ids skipped), otherwise every
-/// approved check in `check_id` order.
 pub fn applicable_approved(conn: &Connection, spec_ids: &[String]) -> Result<Vec<Check>> {
     let rows = if spec_ids.is_empty() {
         list_checks(conn)?
@@ -1115,15 +939,10 @@ pub fn applicable_approved(conn: &Connection, spec_ids: &[String]) -> Result<Vec
     Ok(rows.into_iter().filter(|c| c.approved_at.is_some()).collect())
 }
 
-// ---- table access ----------------------------------------------------------
-
 pub use crate::db::checks::{
     approvals, delete_check, get_check, list_checks, put_check, record_approval,
 };
 
-/// One warning per id a spec lists that the catalogue does not hold or that
-/// nobody approved yet. Never an error: the human can approve after the task
-/// is created.
 pub fn unapproved_warnings(conn: &Connection, ids: &[String]) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for id in ids {
@@ -1164,7 +983,6 @@ mod tests {
         }
     }
 
-    /// An approval of `fp`, as `checks approve` in the main tree records it.
     fn approval_of(fp: &Fingerprint) -> Approval {
         Approval {
             approved_at: "n".into(),
@@ -1234,7 +1052,6 @@ mod tests {
             let mut want: Vec<String> = files.iter().map(|s| s.to_string()).collect();
             want.sort();
             for n in *names {
-                // upper case and `.exe` must not matter
                 let cmd = format!("{}.EXE arg", n.to_uppercase());
                 assert_eq!(infer_inputs(dir.path(), ".", "argv", &cmd), want, "{n}");
             }
@@ -1275,9 +1092,7 @@ mod tests {
             infer_inputs(dir.path(), ".", "argv", "sh \"crates/core/t.sh\" nope.txt"),
             ["crates/core/t.sh"]
         );
-        // relative to the cwd, reported relative to the repo root
         assert_eq!(infer_inputs(dir.path(), "crates/core", "argv", "sh t.sh"), ["crates/core/t.sh"]);
-        // a directory is not a regular file
         assert!(infer_inputs(dir.path(), ".", "argv", "ls scripts").is_empty());
     }
 
@@ -1356,7 +1171,6 @@ mod tests {
         let f = fingerprint(&c, dir.path()).unwrap();
         assert_eq!(f.detail["exe"]["path"], format!("sub/bin/{name}"));
         assert_eq!(f.detail["exe"]["sha256"], ids::sha256_hex(b"#!/bin/sh\n"));
-        // the same file under another tree root fingerprints alike
         let other = tempfile::tempdir().unwrap();
         write(other.path(), &format!("sub/bin/{name}"), "#!/bin/sh\n");
         #[cfg(unix)]
@@ -1393,9 +1207,6 @@ mod tests {
         assert!(fa.lines[3].starts_with(&format!("exe=bin/{name}|")));
     }
 
-    /// AC11 (e): the hex of an `argv`, `sh` or `bash` check must never change
-    /// (existing approvals stay valid). Fixed inputs, known hexes, computed
-    /// independently of this code (sha256 of the documented line layout).
     #[test]
     fn argv_sh_and_bash_fingerprints_keep_their_known_hex() {
         let dir = tempfile::tempdir().unwrap();
@@ -1418,8 +1229,6 @@ mod tests {
         }
     }
 
-    /// AC11 (b), (c): the in-directory order cmd.exe and PowerShell were
-    /// probed to use, and the in-tree naming rule.
     #[test]
     fn cmd_and_powershell_resolve_a_program_in_their_own_order() {
         let dir = tempfile::tempdir().unwrap();
@@ -1436,16 +1245,12 @@ mod tests {
             resolve_exe_for(shell, token, dir.path(), ".")
                 .map(|p| p.file_name().unwrap().to_string_lossy().to_lowercase())
         };
-        // cmd: never the extensionless file; .bat before .cmd
         assert_eq!(hit("cmd", "./tool").as_deref(), Some("tool.bat"));
         write(dir.path(), "tool.com", "x");
         assert_eq!(hit("cmd", "./tool").as_deref(), Some("tool.com"));
-        // written with its extension: exactly that file
         assert_eq!(hit("cmd", "./tool.cmd").as_deref(), Some("tool.cmd"));
-        // powershell: .ps1 first, the extensionless file last
         write(dir.path(), "tool.ps1", "x");
         assert_eq!(hit("powershell", "./tool").as_deref(), Some("tool.ps1"));
-        // argv keeps P7-1a's lookup
         assert_eq!(hit("argv", "./tool").as_deref(), Some("tool"));
 
         assert!(shell_program_refusal("cmd", "./tool", dir.path(), ".").unwrap().contains("extension"));
@@ -1453,13 +1258,10 @@ mod tests {
         assert!(shell_program_refusal("powershell", "./tool.ps1", dir.path(), ".").is_none());
         assert!(shell_program_refusal("cmd", "./tool.cmd", dir.path(), ".").is_none());
         assert!(shell_program_refusal("cmd", "./gone.exe", dir.path(), ".").unwrap().contains("does not exist"));
-        // a bare name, or another shell, is not this rule's business
         assert!(shell_program_refusal("cmd", "hostname", dir.path(), ".").is_none());
         assert!(shell_program_refusal("argv", "./tool", dir.path(), ".").is_none());
     }
 
-    /// AC12 (a): empty and relative PATH entries are dropped, the absolute
-    /// ones kept in order.
     #[test]
     fn search_dirs_keeps_only_the_absolute_entries_in_order() {
         let (a, b, c) = if cfg!(windows) {
@@ -1476,13 +1278,8 @@ mod tests {
         assert!(search_dirs(None).is_empty());
     }
 
-    /// AC12 (a): a same-named file reached through a relative PATH entry is
-    /// not what the fingerprint pins; the later absolute directory's file is,
-    /// because that is the one the child (whose PATH drops relative entries)
-    /// runs.
     #[test]
     fn resolve_exe_skips_a_relative_path_entry_for_the_absolute_one() {
-        // A relative entry is read against the process's cwd; make one there.
         let rel = format!("target/ac12-rel-{}", std::process::id());
         let name = "ac12tool.exe";
         let rel_file = Path::new(&rel).join(name);
@@ -1503,8 +1300,6 @@ mod tests {
         assert_eq!(hit, Some(abs.path().join(name)));
     }
 
-    /// AC12 (b): each character a shell would interpret in the program word
-    /// is refused; plain words (with a Windows backslash for cmd) are not.
     #[test]
     fn a_shell_program_word_must_be_plain() {
         for (shell, cmd) in [
@@ -1528,16 +1323,12 @@ mod tests {
             ("powershell", r".\tool.exe arg"),
             ("sh", "./tool arg"),
             ("bash", "./tool 'quoted arg' \"x\" $HOME"),
-            // argv has no shell to misread the word
             ("argv", r#""my tool" arg"#),
         ] {
             assert_eq!(program_word_refusal(shell, cmd), None, "{shell}: {cmd}");
         }
     }
 
-    /// AC14 (g)(1): the shell-check grammar, as one table with a shell column.
-    /// Every negative is run for all four shells; quotes sit outside the first
-    /// word, where AC12 (b) would refuse them first.
     #[test]
     fn a_shell_check_is_one_program_and_plain_arguments() {
         let accepted: &[(&str, &str)] = &[
@@ -1551,7 +1342,6 @@ mod tests {
             ("powershell", r".\check.ps1 a b"),
             ("sh", "./check.sh a b"),
             ("bash", "./check.sh a b"),
-            // argv has no shell; the grammar is not its business
             ("argv", r#""./my tool.exe" a|b"#),
         ];
         for (shell, cmd) in accepted {
@@ -1579,15 +1369,12 @@ mod tests {
                 assert!(err.contains("argv"), "{err}");
             }
         }
-        // the refusal names the first character it does not allow
         let err = shell_grammar_refusal("cmd", r".\to^ol.cmd a&b").unwrap();
         assert!(err.contains("'^'"), "{err}");
-        // AC12 (b) still answers first for the program word
         let err = command_refusal("cmd", r#""my tool" a"#).unwrap();
         assert!(err.contains("the program name must be a plain word"), "{err}");
     }
 
-    /// AC14 (c), (d): what the resolved file must be for each shell.
     #[test]
     fn a_resolved_program_must_exist_and_be_a_file_its_shell_runs_itself() {
         let p = |s: &str| PathBuf::from(s);
@@ -1623,8 +1410,6 @@ mod tests {
         assert!(powershell_batch_refusal("powershell", Some(&p(r"C:\t\x.ps1"))).is_none());
     }
 
-    /// AC13 (a): an argv check's program is the first element of `split_argv`,
-    /// so a quoted path with a space is one program for the fingerprint too.
     #[test]
     fn an_argv_program_in_quotes_is_the_whole_quoted_path() {
         let dir = tempfile::tempdir().unwrap();
@@ -1642,7 +1427,6 @@ mod tests {
         assert!(fp.detail["exe"]["sha256"].is_string(), "{:#}", fp.detail);
     }
 
-    /// AC13 (a): a double quote that is never closed is refused for argv.
     #[test]
     fn an_argv_check_with_an_unclosed_quote_is_refused() {
         let err = program_word_refusal("argv", r#""my tool.exe"#).expect("an unclosed quote");
@@ -1651,8 +1435,6 @@ mod tests {
         assert_eq!(program_word_refusal("argv", r#""my tool.exe" "a b""#), None);
     }
 
-    /// AC13: the program written with or without quotes pins the same `exe=`
-    /// line; a quoted input path with a space is inferred as one file.
     #[test]
     fn an_argv_program_pins_the_same_exe_line_quoted_or_not() {
         let dir = tempfile::tempdir().unwrap();
@@ -1685,8 +1467,6 @@ mod tests {
         assert!(resolve_exe("./run.sh", dir.path(), ".").is_none());
     }
 
-    /// P7-1b / AC3: a full run compares the whole hex; a baseline run ignores
-    /// `input=` lines but still sees an `exe=` change.
     #[test]
     fn fingerprint_mismatch_checks_inputs_only_when_asked() {
         let dir = tempfile::tempdir().unwrap();
@@ -1701,7 +1481,6 @@ mod tests {
         assert_eq!(fingerprint_mismatch(&c, &a, &edited, true), Some(vec!["input=in.txt".to_string()]));
         assert!(fingerprint_mismatch(&c, &a, &edited, false).is_none(), "inputs are not checked at base");
 
-        // an exe that now resolves in the tree is a mismatch either way
         let name = if cfg!(windows) { "tool.cmd" } else { "tool.sh" };
         let d = check(&format!("./bin/{name}"), &[]);
         let before = fingerprint(&d, dir.path()).unwrap();
@@ -1719,9 +1498,6 @@ mod tests {
         assert!(fingerprint_mismatch(&d, &b, &after, true).is_some());
     }
 
-    /// AC10 (4): at base the approval's own hex is compared - a stored
-    /// fingerprint that no longer matches (one character changed) refuses,
-    /// and so does a row whose cmd changed after approval.
     #[test]
     fn at_base_compares_the_approved_hex_not_only_the_rebuilt_lines() {
         let dir = tempfile::tempdir().unwrap();
@@ -1779,8 +1555,6 @@ mod tests {
         assert!(!delete_check(&conn, "t").unwrap());
     }
 
-    /// `thoth doctor` and `thoth setup` read state.db without migrating it: a
-    /// v3 `checks` table (no `exe_pin` column) still reads, as `hash`.
     #[test]
     fn a_v3_checks_table_without_exe_pin_reads_as_hash() {
         use crate::db::migrations;
@@ -1831,7 +1605,6 @@ mod tests {
         let h2 = fingerprint(&by_hash, dir.path()).unwrap();
         assert_ne!(h1.hex, h2.hex);
 
-        // the switch itself is part of the line
         assert_eq!(changed_lines(&by_path, &approval_of(&h1), &p2), ["exe=bin/tool.exe"]);
     }
 
@@ -1861,9 +1634,7 @@ mod tests {
         write(&t, "bin/x", "x");
         let x = t.join("bin").join("x");
         assert!(inside_tree(&x, &t));
-        // a tree that does not exist is compared lexically
         assert!(!inside_tree(&x, &t.join("other")));
-        // the prefix trap: `t2` is not inside `t`
         let t2 = base.path().join(format!("{}2", t.file_name().unwrap().to_string_lossy()));
         std::fs::create_dir_all(&t2).unwrap();
         assert!(!inside_tree(&x, &t2));
@@ -1908,7 +1679,6 @@ mod tests {
         assert_eq!(row.approved_fingerprint.as_deref(), Some("h2"));
         assert_eq!(row.approved_at.as_deref(), Some("2026-01-02T00:00:00Z"));
 
-        // the very same definition added again forgets every approval
         put_check(&conn, &c).unwrap();
         assert!(approvals(&conn, "t").unwrap().is_empty());
         assert_eq!(get_check(&conn, "t").unwrap().unwrap().approved_at, None);
@@ -1967,13 +1737,11 @@ mod tests {
         [[package]]\nname = \"serde\"\nversion = \"1.0.1\"\n\
         source = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"abc\"\n";
 
-    /// `text` with the first `from` replaced by `to`; `from` must be there.
     fn swap(text: &str, from: &str, to: &str) -> String {
         assert!(text.contains(from), "{from:?}");
         text.replacen(from, to, 1)
     }
 
-    /// The 1-based number of the first line of `text` that is exactly `line`.
     fn line_no(text: &str, line: &str) -> usize {
         text.split('\n').position(|l| l == line).unwrap() + 1
     }
@@ -1990,7 +1758,6 @@ mod tests {
             approved: approved.into(),
             now: now.into(),
         };
-        // (a) version and description of [package]
         let now = swap(&swap(TOML, "version = \"0.1.0\"", "version = \"0.1.1\""), "description = \"demo\"", "description = \"demo two\"");
         assert_eq!(
             package_info_only("Cargo.toml", TOML.as_bytes(), now.as_bytes()),
@@ -1999,10 +1766,8 @@ mod tests {
                 pl("Cargo.toml", line_no(TOML, "description = \"demo\""), "description = \"demo\"", "description = \"demo two\""),
             ])
         );
-        // a nested path and blanks around `=` are fine too
         let now = swap(TOML, "version = \"0.1.0\"", "\tversion\t=  \"0.2.0\" ");
         assert_eq!(package_info_only("crates/a/Cargo.toml", TOML.as_bytes(), now.as_bytes()).unwrap().len(), 1);
-        // (b) keywords' array
         let now = swap(TOML, "keywords = [\"a\", \"b\"]", "keywords = [ \"a\", \"c\", ]");
         assert_eq!(
             package_info_only("Cargo.toml", TOML.as_bytes(), now.as_bytes()),
@@ -2013,14 +1778,12 @@ mod tests {
                 "keywords = [ \"a\", \"c\", ]"
             )])
         );
-        // (c) the local package's version in Cargo.lock, CRLF before and LF now
         let approved = crlf(LOCK);
         let now = swap(LOCK, "name = \"demo\"\nversion = \"0.1.0\"", "name = \"demo\"\nversion = \"0.1.1\"");
         assert_eq!(
             package_info_only("Cargo.lock", approved.as_bytes(), now.as_bytes()),
             Some(vec![pl("Cargo.lock", line_no(LOCK, "version = \"0.1.0\""), "version = \"0.1.0\"", "version = \"0.1.1\"")])
         );
-        // (d) line endings alone
         assert_eq!(package_info_only("Cargo.toml", crlf(TOML).as_bytes(), TOML.as_bytes()), Some(vec![]));
         assert_eq!(package_info_only("Cargo.lock", LOCK.as_bytes(), crlf(LOCK).as_bytes()), Some(vec![]));
     }
@@ -2048,7 +1811,6 @@ mod tests {
         for (what, now) in &toml_cases {
             assert_eq!(package_info_only("Cargo.toml", TOML.as_bytes(), now.as_bytes()), None, "{what}");
         }
-        // a multi-line string anywhere in either file, even on a line that did not change
         for marker in ["\"\"\"", "'''"] {
             let approved = format!("{TOML}# {marker}\n");
             let now = swap(&approved, "version = \"0.1.0\"", "version = \"0.1.1\"");
@@ -2091,7 +1853,6 @@ mod tests {
         let mut c = check("nosuchexe-zz --new", &["Cargo.toml"]);
         c.created_at = "2026-01-02T00:00:00Z".into();
 
-        // (a) approved after the check was added: package info only
         let a = approved_at(&fingerprint(&c, tree.path()).unwrap(), "2026-01-03T00:00:00Z");
         write(tree.path(), "Cargo.toml", &bumped);
         let now = fingerprint(&c, tree.path()).unwrap();
@@ -2103,8 +1864,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
 
-        // (b) an approval of the replaced definition (another cmd, same exe)
-        // that check_approvals still held
         write(tree.path(), "Cargo.toml", TOML);
         let old = check("nosuchexe-zz --old", &["Cargo.toml"]);
         let a_old = approved_at(&fingerprint(&old, tree.path()).unwrap(), "2026-01-03T00:00:00Z");
@@ -2114,8 +1873,6 @@ mod tests {
             ApprovalMatch::NoMatch { .. }
         ));
 
-        // (c) the same definition and the same tree, approved before the
-        // check was (re)added: not even an exact match counts
         write(tree.path(), "Cargo.toml", TOML);
         let same = fingerprint(&c, tree.path()).unwrap();
         let early = approved_at(&same, "2026-01-01T00:00:00Z");
@@ -2148,11 +1905,9 @@ mod tests {
             match_approval(&c, list, &now, tree, blobs_dir.path(), inputs_checked)
         };
 
-        // (a) the tree is back at X: the older approval, exactly
         write(tree.path(), "a.txt", "x");
         assert_eq!(m(tree.path(), &[y.clone(), x.clone()], true), ApprovalMatch::Exact(x.clone()));
 
-        // (b) X with [package] version bumped: X, package info only
         write(tree.path(), "Cargo.toml", &swap(TOML, "version = \"0.1.0\"", "version = \"0.1.1\""));
         assert_eq!(
             m(tree.path(), &[y.clone(), x.clone()], true),
@@ -2167,7 +1922,6 @@ mod tests {
             }
         );
 
-        // (c) X's copy is gone: no match, and the note says why
         assert_eq!(x.detail.as_deref().map(|d| d.contains(&copy_sha)), Some(true));
         std::fs::remove_file(&copy).unwrap();
         match m(tree.path(), std::slice::from_ref(&x), true) {
@@ -2182,7 +1936,6 @@ mod tests {
             other => panic!("{other:?}"),
         }
 
-        // (d) another input changed as well: no note
         write(tree.path(), "a.txt", "z");
         match m(tree.path(), std::slice::from_ref(&x), true) {
             ApprovalMatch::NoMatch { changed, note } => {
@@ -2192,11 +1945,9 @@ mod tests {
             other => panic!("{other:?}"),
         }
 
-        // (e) at base the inputs are not read; X's own hex still matches
         let zeroed = Approval { fingerprint: "0".repeat(64), ..y.clone() };
         assert_eq!(m(tree.path(), &[zeroed, x.clone()], false), ApprovalMatch::Exact(x.clone()));
 
-        // no approvals at all
         assert_eq!(
             m(tree.path(), &[], true),
             ApprovalMatch::NoMatch { changed: vec!["fingerprint".into()], note: None }

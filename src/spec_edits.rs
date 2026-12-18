@@ -1,23 +1,7 @@
-//! SR-3: the structured edits a spec reviewer proposes, and the author's
-//! check of them.
-//!
-//! In edit mode (`spec review start --edit`) the reviewer's document carries
-//! an `edits` array besides `verdict` and `criteria`. Thoth applies the edits
-//! here, in order, to the stored spec and keeps the result (the "proposed
-//! spec") in the `spec_review` event; the reviewer itself never writes a
-//! file. `spec review confirm` then launches the author, who answers `ok` or
-//! `revise` per edit; an APPROVE makes Thoth replace the task's spec with the
-//! proposed one. SR-4: an edit that breaks a rule is refused alone and the
-//! others still apply; the author answers only the applied ones. Everything
-//! in this module is a pure function over strings and JSON, so the rules are
-//! testable without a database.
-
 use crate::spec::TaskSpec;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-/// The fields an edit may change; anything else (`risk`, `checks`, the
-/// labels, unknown keys) is refused.
 pub const EDIT_FIELDS: [&str; 5] = [
     "goal",
     "acceptance_criteria",
@@ -28,8 +12,6 @@ pub const EDIT_FIELDS: [&str; 5] = [
 
 pub const EDIT_OPS: [&str; 3] = ["replace", "insert", "delete"];
 
-/// The fixed key order of a serialized proposed spec; every other key follows
-/// in alphabetical order.
 pub const KEY_ORDER: [&str; 9] = [
     "goal",
     "acceptance_criteria",
@@ -42,17 +24,12 @@ pub const KEY_ORDER: [&str; 9] = [
     "risk",
 ];
 
-/// How a spec reviewer run was started, recorded in
-/// `spec_review_started.detail.mode` and copied into the `spec_review` event
-/// it writes (`spec review record` writes `external`, which is not a run).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReviewMode {
-    /// Judge only (SR-2).
     Review,
-    /// Judge and propose edits.
     Edit,
-    /// The author checks proposed edits.
     Confirm,
+    Consistency,
 }
 
 impl ReviewMode {
@@ -61,6 +38,7 @@ impl ReviewMode {
             ReviewMode::Review => "review",
             ReviewMode::Edit => "edit",
             ReviewMode::Confirm => "confirm",
+            ReviewMode::Consistency => "consistency",
         }
     }
 
@@ -69,15 +47,12 @@ impl ReviewMode {
             "review" => Some(ReviewMode::Review),
             "edit" => Some(ReviewMode::Edit),
             "confirm" => Some(ReviewMode::Confirm),
+            "consistency" => Some(ReviewMode::Consistency),
             _ => None,
         }
     }
 }
 
-/// One edit as the reviewer wrote it. The shape is the strict one
-/// `edit_output_schema` describes: every property present (`""` or `0`
-/// when it does not apply) and no other, so a property left out is a
-/// refusal, not a default.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct SpecEdit {
@@ -90,8 +65,6 @@ pub struct SpecEdit {
     pub reason: String,
 }
 
-/// One edit as Thoth records it after applying it: what was there before and
-/// what is there now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppliedEdit {
     pub index: usize,
@@ -100,53 +73,31 @@ pub struct AppliedEdit {
     pub at: usize,
     pub criterion: String,
     pub anchor: String,
-    /// `None` for an insert.
     pub before: Option<String>,
-    /// `None` for a delete.
     pub after: Option<String>,
     pub reason: String,
 }
 
-/// SR-4: one edit Thoth did not apply, and why. The edits after it were
-/// still applied; this one changed nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefusedEdit {
-    /// The edit's position in the reviewer's `edits`, from 0.
     pub index: usize,
     pub field: String,
     pub reason: String,
 }
 
-/// The outcome of applying every edit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Applied {
-    /// The edits applied, in document order, each with its original index.
     pub edits: Vec<AppliedEdit>,
-    /// SR-4: the edits refused, in document order.
     pub refused: Vec<RefusedEdit>,
-    /// The proposed spec, serialized by `serialize_spec`; `None` when every
-    /// edit was refused.
     pub proposed: Option<String>,
 }
 
-/// What refuses the whole review rather than one edit: the stored spec is
-/// not a JSON object, or the proposed spec is not a spec.
 #[derive(Debug, thiserror::Error)]
 pub enum EditError {
     #[error("the proposed spec is not a spec: {0}")]
     Proposed(String),
 }
 
-/// SR-4: the entry a `replace` or `delete` names. Both the anchor and the
-/// entries are trimmed at both ends and compared literally (no
-/// normalization, no case or whitespace folding); a blank anchor names
-/// nothing. A prefix of the entry at `at`, of any length, names that entry
-/// even when it occurs elsewhere too. Otherwise the anchor has to occur at
-/// exactly one starting position across all `entries` (overlapping
-/// occurrences count separately), and names the entry it occurs in whatever
-/// `at` says. Never guesses between two places. The reason quotes the
-/// anchor whole and no entry text, so no cut of an entry can carry part of a
-/// secret past the masker.
 fn resolve_anchor(anchor: &str, entries: &[String], at: usize, field: &str) -> Result<usize, String> {
     let a = anchor.trim();
     if a.is_empty() {
@@ -186,7 +137,6 @@ fn resolve_anchor(anchor: &str, entries: &[String], at: usize, field: &str) -> R
     }
 }
 
-/// The ids `review_json::ac_ids` gives a list of criteria.
 fn ids_of(acs: &[String]) -> Vec<String> {
     crate::review_json::ac_ids(&TaskSpec {
         goal: String::new(),
@@ -199,21 +149,11 @@ fn ids_of(acs: &[String]) -> Vec<String> {
     })
 }
 
-/// Applies `edits` in order to the spec `spec` (its stored bytes). Every
-/// `at` refers to the list as the earlier applied edits left it. `ac_ids` are
-/// the task's criterion ids (`review_json::ac_ids` of the spec), which every
-/// edit binds to and which the proposed spec must keep exactly. SR-4: an
-/// edit that breaks a rule is refused alone (it changes nothing) and the
-/// later edits still apply; only a stored spec that is not an object, or a
-/// proposed spec that is not a spec, is an `Err`.
 pub fn apply_edits(spec: &str, edits: &[SpecEdit], ac_ids: &[String]) -> Result<Applied, EditError> {
     let mut root: Map<String, Value> = match serde_json::from_str::<Value>(spec) {
         Ok(Value::Object(m)) => m,
         _ => return Err(EditError::Proposed("the stored spec is not a JSON object".to_string())),
     };
-    // RD-1: every string value of the stored spec, before any edit. A mask
-    // marker in an edit's text that none of them carries was copied from the
-    // masked spec the reviewer read.
     fn strings_of(v: &Value, out: &mut Vec<String>) {
         match v {
             Value::String(s) => out.push(s.clone()),
@@ -260,8 +200,6 @@ pub fn apply_edits(spec: &str, edits: &[SpecEdit], ac_ids: &[String]) -> Result<
     })
 }
 
-/// One edit against the proposal the earlier applied edits left. `root` is
-/// changed only when the edit is applied; `Err` is why it was refused.
 fn apply_one(
     root: &mut Map<String, Value>,
     stored_strings: &[String],
@@ -304,7 +242,6 @@ fn apply_one(
     }
     let criterion = e.criterion.trim().to_string();
     if field == "goal" {
-        // The goal is one string: the only entry there is to name.
         let goal = root.get("goal").and_then(Value::as_str).unwrap_or("").to_string();
         resolve_anchor(&e.anchor, std::slice::from_ref(&goal), 0, field)?;
         root.insert("goal".to_string(), Value::String(e.text.clone()));
@@ -320,7 +257,6 @@ fn apply_one(
             reason: e.reason.clone(),
         });
     }
-    // A list field; one the spec does not have is an empty list.
     let mut list: Vec<String> = match root.get(field) {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(items)) => {
@@ -383,9 +319,6 @@ fn apply_one(
     })
 }
 
-/// The proposed spec's bytes: `KEY_ORDER` first, every other key after them
-/// in alphabetical order, two-space indent, LF line ends, one trailing
-/// newline. Unknown keys keep their values.
 pub fn serialize_spec(root: &Map<String, Value>) -> String {
     let mut keys: Vec<&String> = KEY_ORDER
         .iter()
@@ -416,20 +349,12 @@ pub fn serialize_spec(root: &Map<String, Value>) -> String {
     out
 }
 
-/// The document an edit-mode reviewer hands in: today's verdict and
-/// criteria, plus the edits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EditDocument {
     pub review: crate::spec_review_json::SpecReviewDocument,
     pub edits: Vec<SpecEdit>,
 }
 
-/// Shape and self-consistency of an edit-mode document. The criteria rules
-/// are `spec_review_json`'s, except that a REVISE may mark no criterion
-/// `revise` when it proposes edits; an APPROVE proposes none. `edits` is
-/// always there, an empty array when nothing is proposed, and every edit
-/// has the strict shape of `SpecEdit`. Whether each edit is applicable is
-/// `apply_edits`.
 pub fn parse_edit_document(json: &str) -> Result<EditDocument, crate::spec_review_json::SpecReviewError> {
     use crate::spec_review_json::{check_document, SpecReviewDocument, SpecReviewError, SpecVerdict};
     let v: Value = serde_json::from_str(json)?;
@@ -445,10 +370,6 @@ pub fn parse_edit_document(json: &str) -> Result<EditDocument, crate::spec_revie
     Ok(EditDocument { review, edits })
 }
 
-/// The JSON Schema of an edit-mode report: `output_schema` plus `edits`.
-/// Strict, as the API's structured output requires: every property
-/// required and no extra keys; a property that does not apply holds `""`
-/// or `0`.
 pub fn edit_output_schema() -> Value {
     let mut schema = crate::spec_review_json::output_schema();
     schema["required"] = serde_json::json!(["verdict", "criteria", "edits"]);
@@ -469,10 +390,6 @@ pub fn edit_output_schema() -> Value {
     schema
 }
 
-/// The author's answer to one edit. Strict like `confirm_output_schema`:
-/// `index`, `verdict` and `note` are all there (`note` may be `""` on an
-/// `ok`) and nothing else, so an answer without `index` is refused rather
-/// than read as an answer to edit 0.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfirmEdit {
@@ -481,8 +398,6 @@ pub struct ConfirmEdit {
     pub note: String,
 }
 
-/// The author's document (`spec review confirm`): `verdict` and `edits`,
-/// nothing else.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfirmDocument {
@@ -514,8 +429,6 @@ pub enum ConfirmError {
     DuplicateEdit(usize),
 }
 
-/// Shape and self-consistency of the author's document. Coverage of the
-/// edit review's edits is `check_confirm_coverage`.
 pub fn parse_confirm_document(json: &str) -> Result<ConfirmDocument, ConfirmError> {
     use crate::spec_review_json::SpecVerdict;
     let v: Value = serde_json::from_str(json)?;
@@ -547,14 +460,10 @@ pub fn parse_confirm_document(json: &str) -> Result<ConfirmDocument, ConfirmErro
     }
 }
 
-/// Every index `0..edit_count` exactly once, and nothing else.
 pub fn check_confirm_coverage(doc: &ConfirmDocument, edit_count: usize) -> Result<(), ConfirmError> {
     check_confirm_indices(doc, &(0..edit_count).collect::<Vec<_>>())
 }
 
-/// SR-4: every index of `indices` exactly once, and nothing else. An edit
-/// review's applied edits keep the reviewer's indices, so after a refused
-/// edit the list has gaps (`[0, 2]`); a refused index is not one to answer.
 pub fn check_confirm_indices(doc: &ConfirmDocument, indices: &[usize]) -> Result<(), ConfirmError> {
     for &index in indices {
         if !doc.edits.iter().any(|e| e.index == index) {
@@ -572,8 +481,6 @@ pub fn check_confirm_indices(doc: &ConfirmDocument, indices: &[usize]) -> Result
     Ok(())
 }
 
-/// The JSON Schema of the author's answer. Strict: `note` is required and
-/// may be `""` on an `ok`.
 pub fn confirm_output_schema() -> Value {
     serde_json::json!({
         "type": "object",
@@ -618,7 +525,6 @@ mod tests {
         }
     }
 
-    /// SR-4: a single edit that is refused alone; (its index, why).
     fn refused_alone(spec: &str, e: SpecEdit) -> (usize, String) {
         let a = apply_edits(spec, &[e], &ids()).unwrap();
         assert!(a.edits.is_empty(), "{a:?}");
@@ -644,109 +550,83 @@ mod tests {
         assert_eq!(index, 0);
         assert!(why.contains("carries a mask marker the stored spec does not have"), "{why}");
 
-        // a marker the stored spec quotes itself is not new
         let quoting = SPEC.replace(r#""constraints":["no new crate"]"#, r#""constraints":["no new crate","write [redacted:KIND] for a secret"]"#);
         assert_ne!(quoting, SPEC);
         let e = edit("constraints", "insert", 0, "", "keep the [redacted:KIND] form");
         assert_eq!(apply_edits(&quoting, &[e], &ids()).unwrap().edits.len(), 1);
 
-        // an opening without its closing is not a marker
         let e = edit("constraints", "insert", 0, "", "mention [redacted:github and stop");
         assert_eq!(apply_edits(SPEC, &[e], &ids()).unwrap().edits.len(), 1);
     }
 
-    /// SR-4 (AC1, AC2): any prefix of the entry at `at` names it, however
-    /// short and wherever else it occurs; otherwise one occurrence in the
-    /// whole field names the entry it is in, whatever `at` says.
     #[test]
     fn a_prefix_at_at_or_a_unique_occurrence_names_the_entry() {
-        // one character: "r" starts entry 0 and occurs in entry 1 too; at
-        // picks entry 0
         let e = edit("non_goals", "delete", 0, "r", "");
         let a = apply_edits(SPEC, &[e], &ids()).unwrap();
         assert_eq!(a.edits[0].at, 0);
         assert_eq!(a.edits[0].before.as_deref(), Some("rewriting the transport"));
-        // at picks entry 1 with the same kind of short prefix
         let e = edit("non_goals", "replace", 1, "c", "changing the log level");
         let a = apply_edits(SPEC, &[e], &ids()).unwrap();
         assert_eq!(a.edits[0].at, 1);
         assert_eq!(proposed_of(&a)["non_goals"], json!(["rewriting the transport", "changing the log level"]));
-        // trimmed on both sides: a padded prefix is still a prefix
         let e = edit("non_goals", "replace", 0, "  rewriting  ", "rewriting the transport layer");
         assert_eq!(apply_edits(SPEC, &[e], &ids()).unwrap().edits[0].at, 0);
-        // a unique middle substring with a stale at: the entry it is in
         let e = edit("non_goals", "delete", 0, "log format", "");
         let a = apply_edits(SPEC, &[e], &ids()).unwrap();
         assert_eq!(a.edits[0].at, 1);
         assert_eq!(a.edits[0].before.as_deref(), Some("changing the log format"));
         assert_eq!(proposed_of(&a)["non_goals"], json!(["rewriting the transport"]));
-        // a unique substring with an at past the end
         let e = edit("acceptance_criteria", "replace", 9, "logs the", "AC2: logs the rejection once");
         let a = apply_edits(SPEC, &[e], &ids()).unwrap();
         assert_eq!(a.edits[0].at, 1);
         assert_eq!(a.edits[0].before.as_deref(), Some("AC2: logs the rejection"));
-        // the goal: its one string, prefix or unique substring, at ignored
         for anchor in ["g", "ledger"] {
             let e = edit("goal", "replace", 3, anchor, "guard the ledger well");
             let a = apply_edits(SPEC, &[e], &ids()).unwrap();
             assert_eq!(a.edits[0].at, 0, "{anchor}");
             assert_eq!(proposed_of(&a)["goal"], "guard the ledger well");
         }
-        // case-sensitive, literal
         let (_, why) = refused_alone(SPEC, edit("non_goals", "delete", 0, "Rewriting", ""));
         assert!(why.contains("occurs nowhere in non_goals"), "{why}");
     }
 
     #[test]
     fn an_ambiguous_overlapping_missing_or_blank_anchor_is_refused() {
-        // "the" starts neither entry at at=0 and occurs in both non_goals
         let (index, why) = refused_alone(SPEC, edit("non_goals", "delete", 0, "the", ""));
         assert_eq!(index, 0);
         assert!(why.contains("anchor 'the' does not start non_goals entry 0"), "{why}");
         assert!(why.contains("occurs 2 times in non_goals (entries 0, 1)"), "{why}");
-        // overlapping occurrences count one by one: "aa" is twice in "aaa"
         let spec = SPEC.replace(r#""constraints":["no new crate"]"#, r#""constraints":["no new crate","xaaa"]"#);
         let (_, why) = refused_alone(&spec, edit("constraints", "delete", 0, "aa", ""));
         assert!(why.contains("occurs 2 times in constraints (entries 1)"), "{why}");
-        // ... while "aaa" occurs once and names entry 1
         let a = apply_edits(&spec, &[edit("constraints", "delete", 0, "aaa", "")], &ids()).unwrap();
         assert_eq!(a.edits[0].at, 1);
-        // past the end and nowhere
         let (_, why) = refused_alone(SPEC, edit("constraints", "replace", 4, "no old crate", "x"));
         assert!(why.contains("at 4 is past the end of constraints (1 entries)"), "{why}");
         assert!(why.contains("occurs nowhere"), "{why}");
-        // blank and whitespace-only
         for blank in ["", "  \t "] {
             let (_, why) = refused_alone(SPEC, edit("constraints", "replace", 0, blank, "x"));
             assert!(why.starts_with("anchor is blank"), "{why}");
         }
-        // never across fields: the goal's words do not name a constraint
         let (_, why) = refused_alone(SPEC, edit("constraints", "delete", 0, "ledger", ""));
         assert!(why.contains("occurs nowhere in constraints"), "{why}");
     }
 
-    /// SR-4 (AC2): scalar values, no normalization, no whitespace folding.
     #[test]
     fn unicode_anchors_are_compared_as_written() {
         let spec = r#"{"goal":"守住帳本不讓重複花費","acceptance_criteria":["AC1: 拒絕重複花費"],"constraints":["不加新套件","不改日誌格式","😀 emoji 開頭","café with a combining accent","two  spaces here"],"non_goals":[],"excluded_alternatives":[],"risk":"low"}"#;
         let ids = vec!["AC1".to_string()];
         let one = |e: SpecEdit| apply_edits(spec, &[e], &ids).unwrap();
-        // one Chinese character shared by two entries; at picks
         let a = one(edit("constraints", "delete", 1, "不", ""));
         assert_eq!(a.edits[0].before.as_deref(), Some("不改日誌格式"));
-        // under 10 scalar values, over 10 UTF-8 bytes
-        // 4 scalar values, 12 UTF-8 bytes
         let a = one(edit("goal", "replace", 0, "守住帳本", "守住帳本，不重複"));
         assert_eq!(proposed_of(&a)["goal"], "守住帳本，不重複");
-        // a supplementary character is one scalar value
         let a = one(edit("constraints", "replace", 2, "😀", "😀 emoji first"));
         assert_eq!(a.edits[0].at, 2);
-        // the combining spelling as written matches; the precomposed one does not
         let a = one(edit("constraints", "delete", 0, "cafe\u{301}", ""));
         assert_eq!(a.edits[0].at, 3);
         let r = one(edit("constraints", "delete", 0, "caf\u{e9}", ""));
         assert!(r.edits.is_empty() && r.refused[0].reason.contains("occurs nowhere"), "{r:?}");
-        // internal whitespace is not folded
         let r = one(edit("constraints", "delete", 4, "two spaces", ""));
         assert!(r.edits.is_empty(), "{r:?}");
         let a = one(edit("constraints", "delete", 4, "two  spaces", ""));
@@ -758,7 +638,6 @@ mod tests {
         let (index, why) = refused_alone(SPEC, edit("constraints", "insert", 2, "", "another"));
         assert_eq!(index, 0);
         assert!(why.contains("insert allows 0 to 1"), "{why}");
-        // appending is an insert at the length; a missing list is empty
         let e = edit("excluded_alternatives", "insert", 0, "", "a crate we looked at");
         let a = apply_edits(SPEC, &[e], &ids()).unwrap();
         assert_eq!(proposed_of(&a)["excluded_alternatives"], json!(["a crate we looked at"]));
@@ -805,7 +684,6 @@ mod tests {
     fn three_edits_apply_in_order_and_each_at_counts_the_earlier_ones() {
         let edits = vec![
             edit("non_goals", "insert", 0, "", "first now"),
-            // index 1 is what was index 0 before the insert
             edit("non_goals", "replace", 1, "rewriting t", "rewriting the transport layer"),
             edit("non_goals", "delete", 2, "changing t", ""),
         ];
@@ -821,20 +699,13 @@ mod tests {
         assert_eq!(a.edits[2].after, None);
     }
 
-    /// SR-4 (AC3): a refused edit changes nothing, the later ones still
-    /// apply against the proposal the applied ones left, and every edit keeps
-    /// its index in the reviewer's list.
     #[test]
     fn a_refused_edit_is_skipped_and_the_rest_keep_their_indices() {
         let edits = vec![
             edit("constraints", "replace", 0, "no new", "no new crate, ever"),
-            // "the" is in both non_goals and starts neither: refused
             edit("non_goals", "delete", 0, "the", ""),
             edit("non_goals", "insert", 0, "", "first now"),
-            // at 9 and nowhere: refused
             edit("non_goals", "delete", 9, "no such text", ""),
-            // the refused delete above did not happen, so the transport
-            // non-goal is still at 1 after the insert
             edit("non_goals", "replace", 1, "rewriting", "rewriting the transport layer"),
         ];
         let a = apply_edits(SPEC, &edits, &ids()).unwrap();
@@ -847,7 +718,6 @@ mod tests {
         assert_eq!(v["non_goals"], json!(["first now", "rewriting the transport layer", "changing the log format"]));
         assert_eq!(a.edits[2].at, 1);
 
-        // every edit refused: nothing is proposed, which is not an error
         let a = apply_edits(SPEC, &edits[1..2], &ids()).unwrap();
         assert!(a.edits.is_empty());
         assert_eq!(a.proposed, None);
@@ -874,7 +744,6 @@ mod tests {
         assert!(proposed.ends_with("}\n"));
         assert!(!proposed.contains('\r'));
         assert!(proposed.starts_with("{\n  \"goal\": \"guard the ledger\",\n  \"acceptance_criteria\": [\n    \"AC1"));
-        // the same input serializes the same way twice
         let b = apply_edits(SPEC, &[edit("constraints", "insert", 1, "", "second")], &ids()).unwrap();
         assert_eq!(a.proposed, b.proposed);
     }
@@ -891,20 +760,15 @@ mod tests {
         let doc = parse_edit_document(revise).unwrap();
         assert_eq!(doc.edits.len(), 1);
         assert_eq!(doc.review.criteria.len(), 1);
-        // without edits the old rule holds
         let bare = r#"{"verdict":"REVISE","criteria":[{"id":"AC1","verdict":"ok","findings":[]}],"edits":[]}"#;
         assert!(matches!(
             parse_edit_document(bare),
             Err(crate::spec_review_json::SpecReviewError::ReviseWithoutRevise)
         ));
-        // an APPROVE with an empty edits array is fine
         let plain = r#"{"verdict":"APPROVE","criteria":[{"id":"AC1","verdict":"ok","findings":[]}],"edits":[]}"#;
         assert!(parse_edit_document(plain).unwrap().edits.is_empty());
     }
 
-    /// Second code review, AC2: the edit document has the strict shape the
-    /// schema describes. `edits` is always there (empty when nothing is
-    /// proposed), and every edit carries all seven properties and no other.
     #[test]
     fn an_edit_document_without_edits_or_with_a_malformed_edit_is_refused() {
         let no_edits = r#"{"verdict":"APPROVE","criteria":[{"id":"AC1","verdict":"ok","findings":[]}]}"#;
@@ -913,21 +777,17 @@ mod tests {
         let null_edits = r#"{"verdict":"APPROVE","criteria":[{"id":"AC1","verdict":"ok","findings":[]}],"edits":null}"#;
         let err = parse_edit_document(null_edits).unwrap_err().to_string();
         assert!(err.contains("no edits array"), "{err}");
-        // a property left out is not defaulted
         let missing = r#"{"verdict":"REVISE","criteria":[{"id":"AC1","verdict":"ok","findings":[]}],"edits":[{"field":"constraints","op":"insert","at":0,"text":"x","criterion":"AC1","reason":"r"}]}"#;
         let err = parse_edit_document(missing).unwrap_err().to_string();
         assert!(err.contains("edits array is malformed"), "{err}");
         assert!(err.contains("anchor"), "{err}");
-        // a property the schema does not have is refused, not ignored
         let extra = r#"{"verdict":"REVISE","criteria":[{"id":"AC1","verdict":"ok","findings":[]}],"edits":[{"field":"constraints","op":"insert","at":0,"anchor":"","text":"x","criterion":"AC1","reason":"r","position":1}]}"#;
         let err = parse_edit_document(extra).unwrap_err().to_string();
         assert!(err.contains("edits array is malformed"), "{err}");
         assert!(err.contains("position"), "{err}");
-        // not an array
         let object = r#"{"verdict":"REVISE","criteria":[{"id":"AC1","verdict":"ok","findings":[]}],"edits":{}}"#;
         let err = parse_edit_document(object).unwrap_err().to_string();
         assert!(err.contains("edits array is malformed"), "{err}");
-        // the complete shape still parses
         let complete = r#"{"verdict":"REVISE","criteria":[{"id":"AC1","verdict":"ok","findings":[]}],"edits":[{"field":"constraints","op":"insert","at":0,"anchor":"","text":"x","criterion":"AC1","reason":"r"}]}"#;
         assert_eq!(parse_edit_document(complete).unwrap().edits.len(), 1);
     }
@@ -946,7 +806,6 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(check_confirm_coverage(&twice, 1), Err(ConfirmError::DuplicateEdit(0))));
-        // SR-4: applied indices with a gap; the refused index 1 is unknown
         assert!(check_confirm_indices(&ok, &[0, 1]).is_ok());
         assert!(matches!(check_confirm_indices(&ok, &[0, 2]), Err(ConfirmError::MissingEdit(2))));
         let gap = parse_confirm_document(
@@ -973,9 +832,6 @@ mod tests {
         ));
     }
 
-    /// Second code review, AC5: the author's document has the strict shape
-    /// too. An answer without `index` or `note` is not defaulted into one
-    /// that covers edit 0, and a key the schema does not have is refused.
     #[test]
     fn an_author_answer_missing_a_property_or_carrying_an_extra_one_is_refused() {
         let no_index = r#"{"verdict":"APPROVE","edits":[{"verdict":"ok"}]}"#;
@@ -994,7 +850,6 @@ mod tests {
         let top_extra = r#"{"verdict":"APPROVE","edits":[],"criteria":[]}"#;
         let err = parse_confirm_document(top_extra).unwrap_err().to_string();
         assert!(err.contains("criteria"), "{err}");
-        // text that is not JSON at all is still reported as such
         let err = parse_confirm_document("{").unwrap_err();
         assert!(matches!(err, ConfirmError::Json(_)), "{err}");
     }

@@ -1,12 +1,3 @@
-//! REVFIX-1: the `claude_write` rule of `thoth spec lint` refuses again a
-//! sentence that names a `.claude` folder in one clause and puts the write in
-//! a later clause with no target of its own (the folder-first order), and
-//! still passes the forms SPECLINT-1 freed, where the write clause has its own
-//! target, the folder clause carries a negation or a read-only marker, or a
-//! trailing negation clause covers the sentence. Driven only through
-//! `thoth spec lint FILE --json` and `thoth task create -f FILE --json` in an
-//! initialised `common::fixture()` repository: no database is opened.
-
 mod common;
 
 use common::Fixture;
@@ -49,7 +40,6 @@ fn lint_fixture() -> Fixture {
     f
 }
 
-/// A spec with `text` in `field` and neutral text everywhere else.
 fn spec_with(field: &str, text: &str) -> Value {
     match field {
         "goal" => json!({"goal": text, "acceptance_criteria": ["AC1: x"]}),
@@ -59,7 +49,6 @@ fn spec_with(field: &str, text: &str) -> Value {
     }
 }
 
-/// Where the lint reports a finding on `text` placed by `spec_with`.
 fn location_of(field: &str) -> &'static str {
     match field {
         "goal" => "goal",
@@ -75,7 +64,6 @@ fn write_spec(f: &Fixture, name: &str, spec: &Value) -> PathBuf {
     p
 }
 
-/// The exit code and the `--json` report of `thoth spec lint` on `spec`.
 fn run_lint(f: &Fixture, name: &str, spec: &Value) -> (i32, Value) {
     let file = write_spec(f, name, spec);
     let out = f.cmd().args(["spec", "lint"]).arg(&file).arg("--json").assert().get_output().clone();
@@ -88,8 +76,6 @@ fn errors(report: &Value) -> Vec<Value> {
     report["errors"].as_array().unwrap().clone()
 }
 
-/// `thoth spec lint` refuses the entry: exit 1, `ok` false and exactly one
-/// error, a `claude_write` at the entry's field. Returns that error.
 fn assert_refused_in(f: &Fixture, e: &Entry) -> Value {
     let (code, report) = run_lint(f, &e.name, &spec_with(&e.field, &e.text));
     let errs = errors(&report);
@@ -103,7 +89,6 @@ fn assert_refused_in(f: &Fixture, e: &Entry) -> Value {
     errs[0].clone()
 }
 
-/// `thoth spec lint` passes the entry: exit 0, `ok` true, no error at all.
 fn assert_accepted_in(f: &Fixture, e: &Entry) {
     let (code, report) = run_lint(f, &e.name, &spec_with(&e.field, &e.text));
     assert!(
@@ -123,8 +108,6 @@ fn refused(name: &str) {
 fn accepted(name: &str) {
     assert_accepted_in(&lint_fixture(), &entry("accepted", name));
 }
-
-// ------------------------------------------------ AC4: refused after the fix
 
 #[test]
 fn refuses_the_english_probe_folder_then_replace() {
@@ -172,8 +155,6 @@ fn the_write_first_sentences_stay_refused() {
     assert_refused_in(&f, &entry("refused", "en_write_first_stays_refused"));
     assert_refused_in(&f, &entry("refused", "zh_write_first_stays_refused"));
 }
-
-// ------------------------------------------------ AC5: accepted after the fix
 
 #[test]
 fn passes_read_in_the_folder_then_change_another_file() {
@@ -229,8 +210,6 @@ fn passes_a_trailing_negation_clause_after_the_write() {
 fn passes_when_the_nearest_earlier_target_is_another_file() {
     accepted("zh_nearest_earlier_target_is_another_file");
 }
-
-// ------------------------------------------------ task create, message, all
 
 #[test]
 fn task_create_refuses_each_folder_first_sentence_and_stores_no_task() {

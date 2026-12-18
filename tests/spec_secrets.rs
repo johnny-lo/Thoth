@@ -1,8 +1,3 @@
-//! RD-3 (RD-2, H14): `task create` and `task update-spec` refuse a spec or a
-//! title that holds what looks like a secret, store nothing, and name only
-//! kinds, fields and lines. Every fake secret is built by concatenation, so
-//! no full key format appears in this file.
-
 mod common;
 
 use common::Fixture;
@@ -20,13 +15,10 @@ fn openai_key() -> String {
     format!("{}{}", ["s", "k-"].concat(), "dummyproj0123456789dummy")
 }
 
-/// `f.cmd()` without any variable of the test process whose name holds KEY,
-/// TOKEN, SECRET or PASSWORD (only the names are read).
 fn clean(f: &Fixture) -> assert_cmd::Command {
     let mut c = f.cmd();
     for (name, _) in std::env::vars_os() {
         let upper = name.to_string_lossy().to_ascii_uppercase();
-        // GITENV-1: with GIT_CONFIG_KEY_n the count and values go too, so git never sees a count without its keys
         if ["KEY", "TOKEN", "SECRET", "PASSWORD"].iter().any(|w| upper.contains(w)) || upper == "GIT_CONFIG_COUNT" || upper.starts_with("GIT_CONFIG_VALUE_") {
             c.env_remove(&name);
         }
@@ -34,7 +26,6 @@ fn clean(f: &Fixture) -> assert_cmd::Command {
     c
 }
 
-/// `text` holds no 8 consecutive characters of `secret` from `prefix_len` on.
 fn no_piece(text: &str, secret: &str, prefix_len: usize) {
     let tail = &secret[prefix_len..];
     for i in 0..=tail.len().saturating_sub(8) {
@@ -49,7 +40,6 @@ fn spec_file(f: &Fixture, text: &str) -> std::path::PathBuf {
     path
 }
 
-/// A file name part that differs between calls.
 fn unique() -> u128 {
     use std::sync::atomic::{AtomicU32, Ordering};
     static N: AtomicU32 = AtomicU32::new(0);
@@ -57,7 +47,6 @@ fn unique() -> u128 {
         + N.fetch_add(1, Ordering::SeqCst) as u128
 }
 
-/// `task create -f FILE [--title T] --json` with `env` set.
 fn create(f: &Fixture, spec_text: &str, title: Option<&str>, env: &[(&str, &str)]) -> Output {
     let path = spec_file(f, spec_text);
     let mut c = clean(f);
@@ -88,7 +77,6 @@ fn event_count(f: &Fixture) -> usize {
     json_stdout(f, &["events", "--since", "0", "--json"])["events"].as_array().unwrap().len()
 }
 
-/// The `error` of the JSON document on the last stderr line.
 fn error_of(out: &Output) -> String {
     let stderr = String::from_utf8_lossy(&out.stderr);
     let last = stderr.lines().rev().find(|l| !l.trim().is_empty()).expect("a stderr line");
@@ -105,8 +93,6 @@ fn spec_with(goal: &str, acs: &[&str], constraints: &[&str]) -> Value {
         "non_goals": [], "excluded_alternatives": [], "risk": "normal"})
 }
 
-/// The pretty spec with a token in its second criterion, and the 1-based
-/// line the token is on.
 fn pretty_spec_with_token() -> (String, usize) {
     let token = github_token();
     let ac2 = format!("AC2: uses {token}");
@@ -115,7 +101,6 @@ fn pretty_spec_with_token() -> (String, usize) {
     (text, line)
 }
 
-/// AC12 spec_secrets (t1).
 #[test]
 fn spec_secrets_create_refuses_a_format_secret_and_names_line_and_field() {
     let f = common::fixture();
@@ -145,7 +130,6 @@ fn spec_secrets_create_refuses_a_format_secret_and_names_line_and_field() {
     assert_eq!(task_count(&f), tasks);
 }
 
-/// AC12 spec_secrets (t2).
 #[test]
 fn spec_secrets_env_and_stored_values_are_refused_but_short_ones_pass() {
     let f = common::fixture();
@@ -170,7 +154,6 @@ fn spec_secrets_env_and_stored_values_are_refused_but_short_ones_pass() {
     no_piece(&String::from_utf8_lossy(&out.stderr), "dummy-rd2-stored-1", 0);
 }
 
-/// AC12 spec_secrets (t3).
 #[test]
 fn spec_secrets_update_spec_refuses_and_keeps_the_old_spec() {
     let f = common::fixture();
@@ -209,7 +192,6 @@ fn spec_secrets_update_spec_refuses_and_keeps_the_old_spec() {
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
 }
 
-/// AC12 spec_secrets (t4).
 #[test]
 fn spec_secrets_title_is_checked_too() {
     let f = common::fixture();
@@ -229,7 +211,6 @@ fn spec_secrets_title_is_checked_too() {
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
 }
 
-/// AC12 spec_secrets (t5).
 #[test]
 fn spec_secrets_clean_specs_with_lookalikes_pass() {
     let f = common::fixture();
@@ -247,7 +228,6 @@ fn spec_secrets_clean_specs_with_lookalikes_pass() {
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
 }
 
-/// A `thoth mcp` server over stdio, as in tests/config_registry.rs.
 struct Server {
     child: Child,
     input: ChildStdin,
@@ -301,7 +281,6 @@ impl Drop for Server {
     }
 }
 
-/// AC12 spec_secrets (t6).
 #[test]
 fn spec_secrets_mcp_task_create_reports_the_refusal_without_the_value() {
     let f = common::fixture();

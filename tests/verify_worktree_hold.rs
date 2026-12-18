@@ -1,11 +1,3 @@
-//! SMALL-11 (5): a finished task's worktree is not removed while a `thoth
-//! verify` is running its checks in it, and that verify removes it when it
-//! ends. A verify that was killed holds nothing.
-//!
-//! The approved check is a script committed to the fixture repo that tells
-//! the test when it started and then waits for a release file, so the order
-//! of events is driven by the test instead of raced.
-
 mod common;
 
 use common::Fixture;
@@ -29,8 +21,6 @@ fn release(f: &Fixture) -> PathBuf {
     f.home_path().join("verify-release")
 }
 
-/// Commits `waitcheck`: it creates the started file, waits for the release
-/// file (at most a minute), then reads a tracked file.
 fn commit_script(f: &Fixture) -> String {
     let repo = f.repo_path();
     let (started, release) = (started(f), release(f));
@@ -70,8 +60,6 @@ struct Setup {
     worktree: PathBuf,
 }
 
-/// init, the committed script as an approved check, and a `hooks`
-/// implementer run waiting in review.
 fn setup(f: &Fixture) -> Setup {
     let cmd = commit_script(f);
     f.cmd().arg("init").assert().success();
@@ -95,9 +83,6 @@ fn setup(f: &Fixture) -> Setup {
     }
 }
 
-/// `thoth verify RUN --json` as a child process of the test, with the same
-/// environment `f.cmd()` gives. Killed when dropped, so a failing test leaves
-/// nothing running.
 struct Verify(Option<Child>);
 
 impl Drop for Verify {
@@ -144,8 +129,6 @@ fn wait_until_gone(path: &Path, secs: u64) {
     }
 }
 
-/// Lets the check go on, waits for verify to exit, and returns its exit code
-/// and `--json` document.
 fn finish_verify(f: &Fixture, mut verify: Verify) -> (i32, Value) {
     std::fs::write(release(f), "go").unwrap();
     let out = verify.0.take().unwrap().wait_with_output().unwrap();
@@ -190,7 +173,6 @@ fn a_pass_recorded_while_verify_runs_keeps_the_worktree_and_verify_removes_it_wh
     let kept = kept_for_verify(&f, &s.task_id, &s.worktree);
     assert_eq!(kept.len(), 1, "{kept:?}");
     assert_eq!(kept[0]["source"], "review_record");
-    // a prune keeps it too, lists it, and writes nothing more (deduplicated)
     let p = f.cmd().args(["worktrees", "prune", "--json"]).output().unwrap();
     let p: Value = serde_json::from_slice(&p.stdout).unwrap();
     let listed: Vec<&Value> = p["kept"]
@@ -235,7 +217,6 @@ fn the_runners_sweep_after_a_reviewer_pass_keeps_it_too() {
         .assert()
         .success();
     assert_eq!(f.task_status(&s.task_id), "pass");
-    // the runner sweeps just after it settles the task
     let deadline = Instant::now() + Duration::from_secs(30);
     while kept_for_verify(&f, &s.task_id, &s.worktree).is_empty() {
         assert!(Instant::now() < deadline, "no worktree_kept event: {:?}", f.events_of(&s.task_id));
@@ -267,11 +248,6 @@ fn a_verify_that_was_killed_holds_nothing_and_the_next_sweep_removes_the_worktre
     let path = s.worktree.display().to_string();
     let p = prune(&f);
     assert!(!kept_for(&p, &path, "verify_running"), "the killed verify still holds the worktree: {p}");
-    // WTLEFT-1: on Windows the check script the killed verify started is not
-    // ended with it and still runs with the worktree as its working
-    // directory, which Windows does not delete: this sweep may keep it as
-    // `remove_failed` (git has dropped it by then), and the first sweep after
-    // the script has ended deletes it.
     #[cfg(windows)]
     {
         assert!(removed_by(&p, &path) || kept_for(&p, &path, "remove_failed"), "{p}");
@@ -288,29 +264,23 @@ fn a_verify_that_was_killed_holds_nothing_and_the_next_sweep_removes_the_worktre
     #[cfg(not(windows))]
     assert!(removed_by(&p, &path), "{p}");
     assert!(!s.worktree.exists());
-    // let the orphaned check script end
     std::fs::write(release(&f), "go").unwrap();
 }
 
-/// `thoth worktrees prune --json`'s answer.
 fn prune(f: &Fixture) -> Value {
     let p = f.cmd().args(["worktrees", "prune", "--json"]).output().unwrap();
     serde_json::from_slice(&p.stdout)
         .unwrap_or_else(|e| panic!("prune printed no JSON ({e}): {}", String::from_utf8_lossy(&p.stderr)))
 }
 
-/// Whether a prune answer lists `path` in `removed`.
 fn removed_by(p: &Value, path: &str) -> bool {
     p["removed"].as_array().unwrap().iter().any(|r| r["path"] == path)
 }
 
-/// Whether a prune answer lists `path` in `kept` with `reason`.
 fn kept_for(p: &Value, path: &str, reason: &str) -> bool {
     p["kept"].as_array().unwrap().iter().any(|k| k["path"] == path && k["reason"] == reason)
 }
 
-/// `thoth verify RUN --json` as a child of the test, like `start_verify`, but
-/// with extra environment and without waiting for the check's started file.
 fn spawn_verify(f: &Fixture, run_id: &str, env: &[(&str, &Path)]) -> Verify {
     let mut c = common::scrubbed(Command::new(env!("CARGO_BIN_EXE_thoth")));
     for var in ["THOTH_RUN_ID", "THOTH_INBOX_DIR", "THOTH_EXE", "CLAUDE_CONFIG_DIR", "CODEX_HOME"] {
@@ -330,15 +300,11 @@ fn spawn_verify(f: &Fixture, run_id: &str, env: &[(&str, &Path)]) -> Verify {
     Verify(Some(c.spawn().unwrap()))
 }
 
-// SMALL-12 (1): the hold is locked before it has its final name, so a sweep
-// that runs while a verify is taking its hold never finds an unlocked one.
 #[test]
 fn a_sweep_while_a_verify_takes_its_hold_never_removes_that_verifys_worktree() {
     let f = common::fixture();
     let s = setup(&f);
 
-    // A second finished task whose worktree is kept (uncommitted changes), so
-    // every later sweep reaches the hold check.
     let (y_task, _) = f.create_task(Fixture::SPEC_TWO_AC);
     let y = f.dispatch(&y_task, "claude-b", "hooks", &[]);
     assert_eq!(f.wait_for(&y_task, "180s").1, "in_review", "{}", f.explain_task(&y_task));
@@ -347,7 +313,6 @@ fn a_sweep_while_a_verify_takes_its_hold_never_removes_that_verifys_worktree() {
     record_pass(&f, &y_task);
     assert!(y_worktree.is_dir(), "Y's worktree with uncommitted changes was removed");
 
-    // The verify pauses right after it made its hold file.
     let pause = f.home_path().join("verify-hold-pause");
     let verify = spawn_verify(&f, &s.run_id, &[("THOTH_TEST_VERIFY_HOLD_PAUSE_FILE", &pause)]);
     wait_for_file(&pause, 60);
@@ -375,14 +340,6 @@ fn a_sweep_while_a_verify_takes_its_hold_never_removes_that_verifys_worktree() {
     assert_eq!(removed[0]["source"], "verify");
 }
 
-// ---------------------------------------------------------------------------
-// REVFIX-3 (AC2): a sweep's removal and a verify's taking of its hold exclude
-// each other through one lock per worktree (`verify-holds/KEY.sweep`).
-// ---------------------------------------------------------------------------
-
-/// `setup`, then the task finished with a clean worktree: a PASS recorded
-/// while the worktree holds an untracked file (kept as uncommitted_changes),
-/// then that file deleted. No sweep has removed the worktree yet.
 fn finished_clean(f: &Fixture) -> Setup {
     let s = setup(f);
     let sentinel = s.worktree.join("sentinel.txt");
@@ -399,7 +356,6 @@ fn finished_clean(f: &Fixture) -> Setup {
     s
 }
 
-/// A thoth child process of the test; killed when dropped.
 struct Running(Option<Child>);
 
 impl Drop for Running {
@@ -411,8 +367,6 @@ impl Drop for Running {
     }
 }
 
-/// `thoth worktrees prune --json` as a child process, with `f.cmd()`'s
-/// environment plus `env`.
 fn spawn_prune(f: &Fixture, env: &[(&str, &std::ffi::OsStr)]) -> Running {
     let mut c = f.std_cmd_of(env!("CARGO_BIN_EXE_thoth"));
     c.args(["worktrees", "prune", "--json"]).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -422,7 +376,6 @@ fn spawn_prune(f: &Fixture, env: &[(&str, &std::ffi::OsStr)]) -> Running {
     Running(Some(c.spawn().unwrap()))
 }
 
-/// Waits (at most 60 s) for a spawned prune; its exit code and document.
 fn finish_prune(mut p: Running) -> (i32, Value) {
     let mut child = p.0.take().unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -440,7 +393,6 @@ fn finish_prune(mut p: Running) -> (i32, Value) {
     (out.status.code().unwrap(), doc)
 }
 
-/// `PATH.reached` / `PATH.go` for a pause file prefix.
 fn pause_files(p: &Path) -> (PathBuf, PathBuf) {
     let with = |ext: &str| {
         let mut s = p.as_os_str().to_os_string();
@@ -450,8 +402,6 @@ fn pause_files(p: &Path) -> (PathBuf, PathBuf) {
     (with(".reached"), with(".go"))
 }
 
-/// What a spawned verify did first, waited for at most 60 s: it exited (its
-/// exit code, stdout and stderr), or its check started.
 enum First {
     Exited(i32, String, String),
     CheckStarted,
@@ -477,7 +427,6 @@ fn exit_or_check_start(f: &Fixture, verify: &mut Verify) -> First {
     }
 }
 
-/// The `verify_ran` events of `run_id`.
 fn verify_ran(f: &Fixture, task_id: &str, run_id: &str) -> Vec<Value> {
     f.events_json(task_id)
         .into_iter()
@@ -485,7 +434,6 @@ fn verify_ran(f: &Fixture, task_id: &str, run_id: &str) -> Vec<Value> {
         .collect()
 }
 
-/// The `kept` entries of a prune answer for `path`.
 fn kept_entries(p: &Value, path: &Path) -> Vec<Value> {
     p["kept"]
         .as_array()
@@ -496,7 +444,6 @@ fn kept_entries(p: &Value, path: &Path) -> Vec<Value> {
         .collect()
 }
 
-/// The `worktree_removed` events for `path`.
 fn removed_events(f: &Fixture, task_id: &str, path: &Path) -> Vec<Value> {
     events(f, task_id, "worktree_removed")
         .into_iter()
@@ -504,7 +451,6 @@ fn removed_events(f: &Fixture, task_id: &str, path: &Path) -> Vec<Value> {
         .collect()
 }
 
-/// The absolute path of the real `git` on PATH.
 #[cfg(unix)]
 fn real_git() -> PathBuf {
     let path = std::env::var_os("PATH").expect("PATH is set");
@@ -514,11 +460,6 @@ fn real_git() -> PathBuf {
         .expect("git must be on PATH")
 }
 
-/// AC2 (a), AC1 (c)'s first order: the sweep looked at the holds before the
-/// verify took its hold (a `git` in front of the real one pauses prune at its
-/// `status --porcelain`), then reaches the lock after it: the worktree is
-/// kept as `verify_running`, the verify's check runs on it, and the verify's
-/// own sweep removes it when it ends.
 #[cfg(unix)]
 #[test]
 fn a_sweep_that_looked_before_a_verify_took_its_hold_keeps_the_worktree() {
@@ -582,9 +523,6 @@ fn a_sweep_that_looked_before_a_verify_took_its_hold_keeps_the_worktree() {
     assert_eq!(removed[0]["source"], "verify", "{removed:?}");
 }
 
-/// AC2 (b): a verify started while a sweep is removing the worktree (prune
-/// paused with the lock held) refuses within its bounded wait, before any
-/// check; the sweep then removes the worktree.
 #[test]
 fn a_verify_started_while_a_sweep_removes_its_worktree_refuses_before_any_check() {
     let f = common::fixture();
@@ -625,9 +563,6 @@ fn a_verify_started_while_a_sweep_removes_its_worktree_refuses_before_any_check(
     assert!(!s.worktree.exists(), "{} is still there", s.worktree.display());
 }
 
-/// AC2 (c): a sweep that reaches the lock while a verify holds it (paused
-/// while taking its hold) waits at most 5 s and keeps the worktree; the
-/// verify then runs and its own sweep removes the worktree.
 #[test]
 fn a_sweep_waiting_on_a_verify_taking_its_hold_keeps_the_worktree() {
     let f = common::fixture();
@@ -657,11 +592,8 @@ fn a_sweep_waiting_on_a_verify_taking_its_hold_keeps_the_worktree() {
     assert_eq!(removed[0]["source"], "verify", "{removed:?}");
 }
 
-/// AC2 (d): a sweep or a verify that was killed holds nothing: the system
-/// lets go of their locks. Each half on its own fixture.
 #[test]
 fn a_killed_sweep_or_verify_leaves_nothing_held() {
-    // prune killed while it waits right before the removal
     let f = common::fixture();
     let s = finished_clean(&f);
     let pause = f.home_path().join("remove-pause");
@@ -685,7 +617,6 @@ fn a_killed_sweep_or_verify_leaves_nothing_held() {
     assert_eq!(code, 0, "{doc}");
     assert_eq!(doc["failures"], 0, "{doc}");
 
-    // a verify killed while it takes its hold
     let g = common::fixture();
     let t = finished_clean(&g);
     let pause = g.home_path().join("verify-hold-pause");
@@ -702,9 +633,6 @@ fn a_killed_sweep_or_verify_leaves_nothing_held() {
     assert!(!t.worktree.exists(), "{} is still there", t.worktree.display());
 }
 
-/// AC2 (e): when nothing can be made in the repository's `verify-holds`
-/// (the path is a regular file), the verify stops before any check and the
-/// sweep keeps the worktree.
 #[test]
 fn a_holds_folder_that_cannot_be_used_stops_the_verify_and_keeps_the_worktree() {
     let f = common::fixture();

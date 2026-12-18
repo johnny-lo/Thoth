@@ -1,5 +1,4 @@
-/// `eprintln!` through the masker (RD-4): every line thoth writes to stderr
-/// leaves masked. Defined before the modules so that all of them see it.
+#![cfg_attr(not(test), warn(clippy::undocumented_unsafe_blocks))]
 macro_rules! masked_eprintln {
     ($($arg:tt)*) => {
         $crate::output::eprintln_masked(&format!($($arg)*))
@@ -7,7 +6,10 @@ macro_rules! masked_eprintln {
 }
 
 mod adapter;
+mod aside_fs;
+mod base_compare;
 mod baseline_hold;
+mod batch_review;
 mod blobs;
 mod brief;
 mod checks;
@@ -31,19 +33,25 @@ mod plugin_check;
 mod prior_rejection;
 mod process;
 mod protected;
+mod read_first;
 mod records;
 mod redact;
 mod required_checks;
 mod result_json;
 mod review_fix_edits;
 mod review_json;
+mod review_round;
+mod review_standard;
 mod run_quota;
 mod runner;
 mod spec;
+mod spec_allowance;
+mod spec_change;
 mod spec_edits;
 mod spec_review_json;
 mod spec_review_prompt;
 mod test_scope;
+mod triage;
 mod user_shell;
 mod verify_hold;
 mod worktree;
@@ -53,11 +61,6 @@ pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 use clap::Parser;
 
-/// RD-4: a parse error quotes the arguments as typed, so it is masked like
-/// any other stderr line. The search runs on clap's plain text (on a terminal
-/// clap puts a colour code right before a quoted argument, which would hide
-/// a key format's start). With nothing to mask, or for --help and --version
-/// (stdout, exit 0), clap prints as it always did.
 fn parse_failed(e: clap::Error) -> ! {
     if !e.use_stderr() {
         e.exit()
@@ -71,25 +74,8 @@ fn parse_failed(e: clap::Error) -> ! {
     std::process::exit(e.exit_code())
 }
 
-/// STACK-1: the stack of the thread every command runs on.
 const COMMAND_STACK_BYTES: usize = 8 * 1024 * 1024;
 
-/// STACK-1: thoth runs its whole command, argument parsing included, on a
-/// thread whose stack it sets itself, so it does not depend on the platform's
-/// default for the main thread. Windows gives a program's main thread 1 MB
-/// (Linux 8 MB), and the debug build needs more than that before any command
-/// runs: every test that started thoth on Windows overflowed it. The main
-/// thread only starts that thread and waits. The command thread ends the
-/// process itself with `std::process::exit`, exactly as the main thread did
-/// before, so the exit codes and what is printed stay the same; it is named
-/// `main` so a panic message names the same thread as before, and a panic
-/// ends the process with 101 as a panic on the main thread does.
-///
-/// When the thread cannot be started (a process limit that allows no new
-/// thread, for example), the command runs on the main thread as it did
-/// before this change instead of failing: thoth worked that way everywhere
-/// whose main-thread stack is large enough, and a limit like that is what a
-/// test uses to prove a command starts no program (tests/demo.rs).
 fn main() {
     let started = std::thread::Builder::new()
         .name("main".to_string())
@@ -98,15 +84,12 @@ fn main() {
     match started {
         Ok(command) => match command.join() {
             Ok(never) => match never {},
-            // The panic message is already on stderr (the default hook).
             Err(_) => std::process::exit(101),
         },
         Err(_) => run_command(),
     }
 }
 
-/// The whole command: parse the arguments, run, and end the process with
-/// the command's exit code. Never returns.
 fn run_command() -> ! {
     let parsed = match cli::Cli::try_parse() {
         Ok(parsed) => parsed,
@@ -114,9 +97,6 @@ fn run_command() -> ! {
     };
     #[cfg(debug_assertions)]
     test_panic(&parsed.command);
-    // Read the --json flag before `run` consumes `parsed`, so the top-level
-    // error handler can honor it even when the error happens before `run`
-    // reaches the point where it would otherwise know.
     let json = match &parsed.command {
         cli::Command::Config { action } => match action {
             cli::ConfigAction::List { json } => *json,
@@ -154,6 +134,7 @@ fn run_command() -> ! {
             cli::TaskAction::Create { json, .. } => *json,
             cli::TaskAction::Show { json, .. } => *json,
             cli::TaskAction::UpdateSpec { json, .. } => *json,
+            cli::TaskAction::BatchReview { json, .. } => *json,
             cli::TaskAction::Close { json, .. } => *json,
             cli::TaskAction::Accept { json, .. } => *json,
             cli::TaskAction::Result { json, .. } => *json,
@@ -164,6 +145,7 @@ fn run_command() -> ! {
         cli::Command::Status { json, .. } => *json,
         cli::Command::Events { json, .. } => *json,
         cli::Command::Wait { json, .. } => *json,
+        cli::Command::Watch { json, .. } => *json,
         cli::Command::Cancel { json, .. } => *json,
         cli::Command::Resume { json, .. } => *json,
         cli::Command::Submit { json, .. } => *json,
@@ -175,6 +157,7 @@ fn run_command() -> ! {
         cli::Command::Review { action } => match action {
             cli::ReviewAction::Start { json, .. } => *json,
             cli::ReviewAction::Confirm { json, .. } => *json,
+            cli::ReviewAction::Reopen { json, .. } => *json,
             cli::ReviewAction::Show { json, .. } => *json,
             cli::ReviewAction::Record { json, .. } => *json,
             cli::ReviewAction::Packet { json, .. } => *json,
@@ -218,6 +201,10 @@ fn run_command() -> ! {
                 cli::PipelineDefaultsAction::Clear { json, .. } => *json,
             },
         },
+        cli::Command::Notices { action, json } => match action {
+            None => *json,
+            Some(cli::NoticesAction::Close { json, .. }) => *json,
+        },
         cli::Command::PipelineRun { .. } => false,
     };
     let code = match run(parsed) {
@@ -232,6 +219,10 @@ fn run_command() -> ! {
                     });
                     redact::Masker::current().mask_value(&mut doc);
                     masked_eprintln!("{doc}");
+                } else if let Some(refusal) = e.downcast_ref::<required_checks::StartRefusal>() {
+                    let mut doc = refusal.doc();
+                    redact::Masker::current().mask_value(&mut doc);
+                    masked_eprintln!("{doc}");
                 } else {
                     output::emit_err(true, &format!("{e:#}"));
                 }
@@ -244,12 +235,6 @@ fn run_command() -> ! {
     std::process::exit(code);
 }
 
-/// Test seam (REVFIX-2), for tests/stack_limit.rs only; debug builds only, so
-/// a release build has no such switch. With `THOTH_TEST_PANIC` set to a
-/// non-empty value, every command but `thoth hook` (which must always exit 0
-/// and print nothing) panics once its arguments are parsed, before it reads
-/// or creates anything, so a test can see what a panic leaves on the command
-/// thread and on the main thread.
 #[cfg(debug_assertions)]
 fn test_panic(command: &cli::Command) {
     if matches!(command, cli::Command::Hook { .. }) {
@@ -260,10 +245,6 @@ fn test_panic(command: &cli::Command) {
     }
 }
 
-/// Hands back a state-changing command's own result unchanged after
-/// rewriting report.html (only if it already exists; errors ignored, nothing
-/// printed). Every such command has committed its writes by the time it
-/// returns, so the page never sees a half-applied change.
 fn refreshing(paths: &config::Paths, result: anyhow::Result<i32>) -> anyhow::Result<i32> {
     commands::report::refresh_if_present(paths);
     result
@@ -305,28 +286,21 @@ fn run(parsed: cli::Cli) -> anyhow::Result<i32> {
             mcp::run(mcp::Options { default_repo, max_wait, max_result_bytes, plugin_root })
         }
         cli::Command::Guide { json } => guide::run(json),
-        // No `Paths::from_env()`: doctor reports the old-directory case that
-        // it would refuse (see `config::probe_state_dir`).
         cli::Command::Doctor { shell, json } => {
             commands::settings::command_reports_the_file();
             let cwd = std::env::current_dir()?;
             commands::doctor::run(&cwd, shell.as_deref(), json)
         }
-        // Same as doctor: setup stops on the old-directory case itself.
         cli::Command::Setup { shell } => {
             let cwd = std::env::current_dir()?;
             commands::setup::run(&cwd, shell.as_deref())
         }
-        // No `Paths::from_env()`: the demo makes and uses its own state
-        // directory, and prints its own errors (masked with that directory,
-        // never with the user's).
         cli::Command::Demo { no_open, remove, shell, json } => Ok(commands::demo::run(commands::demo::Options {
             no_open,
             remove,
             shell: shell.as_deref(),
             json,
         })),
-        // A worker: no database, evidence only through `thoth evidence show`.
         cli::Command::DemoAgent { session_id, resume, settings } => {
             adapter::demo::agent::run(adapter::demo::agent::Args { session_id, resume, settings })
         }
@@ -398,8 +372,6 @@ fn run(parsed: cli::Cli) -> anyhow::Result<i32> {
         },
         cli::Command::Recommend { role, task, model, tables, compact, json } => {
             let paths = config::Paths::from_env()?;
-            // RJ-2: recommend reads the score caches, so like `report` it may
-            // refresh them once a day.
             commands::models::with_auto_refresh(|| {
                 commands::usage::recommend(
                     &paths,
@@ -440,9 +412,13 @@ fn run(parsed: cli::Cli) -> anyhow::Result<i32> {
                     commands::pipeline::ownership_gate(&paths, &cwd, commands::pipeline::Target::Task(&task), "task update-spec")?;
                     refreshing(&paths, commands::task::update_spec(&paths, &cwd, &task, &file, json))
                 }
-                cli::TaskAction::Close { task, reason, json } => {
+                cli::TaskAction::BatchReview { task, reason, json } => refreshing(
+                    &paths,
+                    commands::batch_review::mark(&paths, &cwd, &task, &reason, json),
+                ),
+                cli::TaskAction::Close { task, reason, merged, json } => {
                     commands::pipeline::ownership_gate(&paths, &cwd, commands::pipeline::Target::Task(&task), "task close")?;
-                    refreshing(&paths, commands::task::close(&paths, &cwd, &task, &reason, json))
+                    refreshing(&paths, commands::task::close(&paths, &cwd, &task, &reason, merged.as_deref(), json))
                 }
                 cli::TaskAction::Accept { task, reason, json } => refreshing(
                     &paths,
@@ -454,17 +430,12 @@ fn run(parsed: cli::Cli) -> anyhow::Result<i32> {
             }
         }
         cli::Command::RunWorker { run, supervised } => {
-            // Linux: a runner outside its own systemd unit re-runs itself
-            // inside one and exits with that run's code (see
-            // `process::ensure_supervised`). Windows: always `None`.
             let args = ["run-worker".to_string(), run.clone()];
             match process::ensure_supervised(&args, supervised)? {
                 Some(code) => Ok(code),
                 None => runner::run_worker(&run),
             }
         }
-        // No `Paths::from_env()`, no database, no output: see the module doc.
-        // `--agy-pre` prints its one decision line and nothing else.
         cli::Command::Hook { agy_pre: true } => Ok(adapter::antigravity::hook::run_agy_pre()),
         cli::Command::Hook { .. } => Ok(commands::hook::run()),
         cli::Command::Dispatch {
@@ -510,6 +481,15 @@ fn run(parsed: cli::Cli) -> anyhow::Result<i32> {
             let cwd = std::env::current_dir()?;
             commands::events::run(&paths, &cwd, since, task.as_deref(), json)
         }
+        cli::Command::Watch { tasks, since, timeout, json } => {
+            let paths = config::Paths::from_env()?;
+            let cwd = std::env::current_dir()?;
+            commands::watch::run(
+                &paths,
+                &cwd,
+                commands::watch::WatchArgs { tasks: &tasks, since, timeout: timeout.as_deref(), json },
+            )
+        }
         cli::Command::Wait {
             task,
             run,
@@ -519,9 +499,6 @@ fn run(parsed: cli::Cli) -> anyhow::Result<i32> {
             let paths = config::Paths::from_env()?;
             let cwd = std::env::current_dir()?;
             match (task, run) {
-                // clap's `required_unless_present` / `conflicts_with` pair makes
-                // exactly one of these reachable; the fallthrough is for the
-                // reader, not for clap.
                 (_, Some(run)) => commands::wait::for_run(&paths, &cwd, &run, timeout, json),
                 (Some(task), None) => commands::wait::run(&paths, &cwd, &task, timeout, json),
                 (None, None) => anyhow::bail!("wait needs either a task id or --run <run_id>"),
@@ -587,7 +564,6 @@ fn run(parsed: cli::Cli) -> anyhow::Result<i32> {
                     json,
                 } => {
                     commands::pipeline::ownership_gate(&paths, &cwd, commands::pipeline::Target::Task(&task), "review start")?;
-                    // RFIX-2: neither flag leaves the mode to the task type.
                     let edit = match (edit, no_edit) {
                         (true, _) => Some(true),
                         (false, true) => Some(false),
@@ -607,6 +583,9 @@ fn run(parsed: cli::Cli) -> anyhow::Result<i32> {
                             json,
                         },
                     );
+                    if result.as_ref().is_err_and(|e| e.is::<required_checks::StartRefusal>()) {
+                        return result;
+                    }
                     refreshing(&paths, result)
                 }
                 cli::ReviewAction::Confirm {
@@ -633,6 +612,11 @@ fn run(parsed: cli::Cli) -> anyhow::Result<i32> {
                         },
                     );
                     refreshing(&paths, result)
+                }
+                cli::ReviewAction::Reopen { task, reason, json } => {
+                    let code = commands::review_reopen::run(&paths, &cwd, &task, reason.as_deref(), json)?;
+                    commands::report::refresh_if_present(&paths);
+                    Ok(code)
                 }
                 cli::ReviewAction::Show { task, full, json } => {
                     commands::review::show(&paths, &cwd, &task, full, json)
@@ -668,6 +652,7 @@ fn run(parsed: cli::Cli) -> anyhow::Result<i32> {
                         effort,
                         reason,
                         edit,
+                        consistency,
                         json,
                     } => {
                         let result = commands::spec_review::start(
@@ -681,6 +666,7 @@ fn run(parsed: cli::Cli) -> anyhow::Result<i32> {
                                 effort: effort.as_deref(),
                                 reason: reason.as_deref(),
                                 edit,
+                                consistency,
                                 json,
                             },
                         );
@@ -827,6 +813,8 @@ fn run(parsed: cli::Cli) -> anyhow::Result<i32> {
                     task,
                     implementers,
                     reviewers,
+                    spec_reviewers,
+                    spec_authors,
                     max_attempts,
                     timeout,
                     review_timeout,
@@ -845,6 +833,8 @@ fn run(parsed: cli::Cli) -> anyhow::Result<i32> {
                             task: &task,
                             implementers: &implementers,
                             reviewers: &reviewers,
+                            spec_reviewers: &spec_reviewers,
+                            spec_authors: &spec_authors,
                             max_attempts: max_attempts.as_deref(),
                             timeout: timeout.as_deref(),
                             review_timeout: review_timeout.as_deref(),
@@ -863,6 +853,8 @@ fn run(parsed: cli::Cli) -> anyhow::Result<i32> {
                     base,
                     implementers,
                     reviewers,
+                    spec_reviewers,
+                    spec_authors,
                     quota_threshold,
                     fold_on_reject,
                     max_attempts,
@@ -887,6 +879,8 @@ fn run(parsed: cli::Cli) -> anyhow::Result<i32> {
                                 task: "",
                                 implementers: &implementers,
                                 reviewers: &reviewers,
+                                spec_reviewers: &spec_reviewers,
+                                spec_authors: &spec_authors,
                                 max_attempts: max_attempts.as_deref(),
                                 timeout: timeout.as_deref(),
                                 review_timeout: review_timeout.as_deref(),
@@ -917,10 +911,16 @@ fn run(parsed: cli::Cli) -> anyhow::Result<i32> {
                 },
             }
         }
+        cli::Command::Notices { action, json } => {
+            let paths = config::Paths::from_env()?;
+            match action {
+                None => commands::notices::list(&paths, json),
+                Some(cli::NoticesAction::Close { notice, reason, json }) => {
+                    refreshing(&paths, commands::notices::close(&paths, &notice, reason.as_deref(), json))
+                }
+            }
+        }
         cli::Command::PipelineRun { pipeline, supervised } => {
-            // Linux: outside a runner unit, re-run inside one (as run-worker
-            // does), so verify can be killed as a whole and a dead pipeline
-            // takes its verify with it. Windows: always `None`.
             let args = ["pipeline-run".to_string(), pipeline.clone()];
             match process::ensure_supervised(&args, supervised)? {
                 Some(code) => Ok(code),

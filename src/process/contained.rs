@@ -99,8 +99,16 @@ impl Contained {
         if self.reaped {
             return Ok(true);
         }
+        // SAFETY: libc defines `siginfo_t` as a plain C struct of integer
+        // fields and integer padding, for which all zero bytes is a valid
+        // value; the zero `si_pid` is also what tells "no child changed state"
+        // apart after `waitid` below.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
         let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        // SAFETY: `&mut info` points to a live `siginfo_t` on this stack that
+        // outlives the call and is the only memory waitid writes; the other
+        // arguments are plain integers, and WNOWAIT leaves the child unreaped
+        // for the `Child::wait` in `stop_by`.
         let r = unsafe { libc::waitid(libc::P_PID, self.child.id(), &mut info, flags) };
         if r != 0 {
             let e = io::Error::last_os_error();
@@ -109,6 +117,11 @@ impl Contained {
             }
             return Err(e);
         }
+        // SAFETY: `si_pid` reads a union field that is meaningful only for
+        // child-status reports; `info` was zeroed before the successful
+        // `waitid` above, which either filled it for a child that changed
+        // state or left `si_pid` 0, so the read sees initialised memory with a
+        // meaningful value either way.
         Ok(unsafe { info.si_pid() } != 0)
     }
 
@@ -119,6 +132,19 @@ impl Contained {
             return Err(format!("its process id {} cannot name a process group", self.child.id()));
         }
         if !self.reaped {
+            // SAFETY: kill takes plain integers and touches no memory of
+            // ours. `group` is greater than 1 (checked above), so `-group`
+            // names one process group, never every process (-1) or our own
+            // (0); it is the child's pid, and `spawn` made the child lead its
+            // own group. thoth does not set SIGCHLD to ignored, so with the
+            // default disposition the unreaped child keeps the group's number
+            // reserved. A parent can start thoth with SIGCHLD ignored: the
+            // kernel then reaps the leader itself, the group can still hold
+            // its other original members, and once they are gone the number
+            // can be reused, so this kill can find no group or another one.
+            // That start mode also makes the waits for the child fail with
+            // ECHILD, `Command::output`'s included, so a guard here alone
+            // would not make it work.
             if unsafe { libc::kill(-group, libc::SIGKILL) } != 0 {
                 let e = io::Error::last_os_error();
                 if e.raw_os_error() != Some(libc::ESRCH) {
@@ -197,6 +223,19 @@ impl Drop for Contained {
     fn drop(&mut self) {
         let group = self.group();
         if !self.reaped && group > 1 {
+            // SAFETY: kill takes plain integers and touches no memory of
+            // ours. `group` is greater than 1 (checked just above), so
+            // `-group` names one process group, never every process (-1) or
+            // our own (0); it is the child's pid, and `spawn` made the child
+            // lead its own group. thoth does not set SIGCHLD to ignored, so
+            // with the default disposition the unreaped child keeps the
+            // group's number reserved. A parent can start thoth with SIGCHLD
+            // ignored: the kernel then reaps the leader itself, the group can
+            // still hold its other original members, and once they are gone
+            // the number can be reused, so this kill can find no group or
+            // another one. That start mode also makes the waits for the
+            // child fail with ECHILD, `Command::output`'s included, so a
+            // guard here alone would not make it work.
             unsafe {
                 libc::kill(-group, libc::SIGKILL);
             }
@@ -221,6 +260,9 @@ mod job {
 
     impl Job {
         pub(super) fn new() -> io::Result<Job> {
+            // SAFETY: both pointer arguments are optional and null here: default
+            // security attributes and an unnamed job. The call reads no memory
+            // of ours, and its result is checked for null before use.
             let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
             if handle.is_null() {
                 return Err(io::Error::last_os_error());
@@ -228,6 +270,11 @@ mod job {
             let job = Job(handle);
             let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
             info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // SAFETY: `job.0` is the open handle CreateJobObjectW just returned,
+            // owned by `job`. The pointer and length describe `info`, a live
+            // JOBOBJECT_EXTENDED_LIMIT_INFORMATION on this stack, which is the
+            // struct the JobObjectExtendedLimitInformation class takes; the
+            // call only reads it during the call.
             let ok = unsafe {
                 SetInformationJobObject(
                     job.0,
@@ -243,6 +290,9 @@ mod job {
         }
 
         pub(super) fn assign(&self, child: &Child) -> io::Result<()> {
+            // SAFETY: `self.0` is the job handle this `Job` owns, open until its
+            // drop; the process handle is borrowed from `child`, which owns it
+            // and keeps it open for the whole call. The call takes no pointers.
             if unsafe { AssignProcessToJobObject(self.0, child.as_raw_handle() as HANDLE) } == 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -250,6 +300,8 @@ mod job {
         }
 
         pub(super) fn terminate(&self) -> io::Result<()> {
+            // SAFETY: `self.0` is the job handle this `Job` owns, open until its
+            // drop; the call takes that handle and an exit code, no pointers.
             if unsafe { TerminateJobObject(self.0, 1) } == 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -259,6 +311,11 @@ mod job {
         pub(super) fn active(&self) -> io::Result<u32> {
             let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
             let mut returned: u32 = 0;
+            // SAFETY: `self.0` is the job handle this `Job` owns, open until its
+            // drop. The pointer and length describe `info`, a live
+            // JOBOBJECT_BASIC_ACCOUNTING_INFORMATION on this stack, which is the
+            // struct the JobObjectBasicAccountingInformation class fills, and
+            // `returned` is a live u32; the call writes only into those two.
             let ok = unsafe {
                 QueryInformationJobObject(
                     self.0,
@@ -277,6 +334,9 @@ mod job {
 
     impl Drop for Job {
         fn drop(&mut self) {
+            // SAFETY: a `Job` is only built in `new` from a non-null handle that
+            // CreateJobObjectW returned; it is its only owner (nothing copies
+            // or clones it), so the handle is still open here and closed once.
             unsafe {
                 CloseHandle(self.0);
             }

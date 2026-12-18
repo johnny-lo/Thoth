@@ -1,9 +1,3 @@
-//! SR-3: `thoth spec review start --edit` (the reviewer proposes structured
-//! edits, Thoth applies them into a proposed spec kept in the REVISE event),
-//! `thoth spec review confirm` (the author judges only those edits; an
-//! APPROVE replaces the spec), `spec review show`'s `pending_edits` and
-//! `--proposed-out`, and the dispatch gate's hint.
-
 mod common;
 
 use common::Fixture;
@@ -12,24 +6,15 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-/// Two constraints' worth of lists to edit: the fakes replace the first
-/// criterion, append a constraint and delete the last non_goal.
 const EDITABLE: &str = r#"{"goal":"guard the ledger","acceptance_criteria":["AC1: rejects a double spend","AC2: logs the rejection"],"constraints":["no new crate"],"non_goals":["rewriting the transport","changing the log format"],"excluded_alternatives":[],"risk":"important"}"#;
 const REWRITTEN: &str = r#"{"goal":"guard the ledger, rejecting a double spend before it is written","acceptance_criteria":["AC1: rejects a double spend","AC2: logs the rejection"],"constraints":["no new crate"],"non_goals":["rewriting the transport","changing the log format"],"excluded_alternatives":[],"risk":"important"}"#;
-/// The first criterion holds a run of spaces and a newline, and the edit
-/// fake-claude builds from it is longer than the 60 characters a human edit
-/// line shows.
 const WHITESPACE: &str = r#"{"goal":"guard the ledger","acceptance_criteria":["AC1: rejects a  double\nspend  before the write","AC2: logs the rejection"],"constraints":["no new crate"],"non_goals":["rewriting the transport"],"excluded_alternatives":[],"risk":"low"}"#;
-/// A spec review document for `spec review record` on EDITABLE.
 const EXTERNAL_APPROVE: &str = r#"{"verdict":"APPROVE","criteria":[{"id":"AC1","verdict":"ok","findings":[]},{"id":"AC2","verdict":"ok","findings":[]}]}"#;
-
-// --- everything below reads Thoth through its CLI, never the database ------
 
 fn parse_stdout(out: Vec<u8>) -> Value {
     serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap()
 }
 
-/// `thoth events --since 0 --task TASK --json`: the task's events, seq order.
 fn events(f: &Fixture, task_id: &str) -> Vec<Value> {
     let mut c = f.cmd();
     c.args(["events", "--since", "0", "--task", task_id, "--json"]);
@@ -44,7 +29,6 @@ fn events_of_type(f: &Fixture, task_id: &str, event_type: &str) -> Vec<Value> {
         .collect()
 }
 
-/// The task's event types in seq order (what `events --json` lists).
 fn event_types(f: &Fixture, task_id: &str) -> Vec<String> {
     events(f, task_id).iter().map(|e| s(&e["type"])).collect()
 }
@@ -53,7 +37,6 @@ fn count_events(f: &Fixture, task_id: &str, event_type: &str) -> usize {
     events_of_type(f, task_id, event_type).len()
 }
 
-/// (`run_id`, `detail`) of the newest event of `event_type`.
 fn last_event(f: &Fixture, task_id: &str, event_type: &str) -> (Option<String>, Value) {
     let e = events_of_type(f, task_id, event_type)
         .pop()
@@ -61,7 +44,6 @@ fn last_event(f: &Fixture, task_id: &str, event_type: &str) -> (Option<String>, 
     (e["run_id"].as_str().map(str::to_string), e["detail"].clone())
 }
 
-/// `thoth status TASK --json`.
 fn status_json(f: &Fixture, task_id: &str) -> Value {
     let mut c = f.cmd();
     c.args(["status", task_id, "--json"]);
@@ -72,13 +54,10 @@ fn task_status(f: &Fixture, task_id: &str) -> String {
     s(&status_json(f, task_id)["status"])
 }
 
-/// The task's runs as `status --json` lists them.
 fn runs(f: &Fixture, task_id: &str) -> Vec<Value> {
     status_json(f, task_id)["runs"].as_array().unwrap().clone()
 }
 
-/// The task's spec bytes as stored, read back through `thoth task show`
-/// (its human output prints them after `spec:`, then one newline).
 fn stored_spec(f: &Fixture, task_id: &str) -> String {
     let mut c = f.cmd();
     c.args(["task", "show", task_id]);
@@ -147,11 +126,6 @@ fn update_spec_json(f: &Fixture, task: &str, file: &Path) -> Value {
     parse_stdout(f.run_ok(c, "task update-spec"))
 }
 
-/// Makes the task `failed` the way a task becomes failed: its implementer
-/// runs past its timeout (the same route as tests/handoff.rs). The spec
-/// review gate is skipped for that one dispatch (the newest spec review is
-/// an edit REVISE), which writes no `spec_review` event, so the pending
-/// edits are still pending afterwards.
 fn fail_task(f: &Fixture, task: &str) {
     f.dispatch(
         task,
@@ -210,7 +184,6 @@ fn launch_cmd(
     c
 }
 
-/// `spec review start TASK --profile P --json` plus `extra`, exit 0.
 fn spec_start(f: &Fixture, task: &str, profile: &str, scenario: &str, extra: &[&str], envs: &[(&str, &str)]) -> Value {
     let mut c = launch_cmd(f, "start", task, profile, scenario, extra, envs);
     c.arg("--json");
@@ -218,7 +191,6 @@ fn spec_start(f: &Fixture, task: &str, profile: &str, scenario: &str, extra: &[&
     serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap()
 }
 
-/// `spec review confirm TASK --profile P --json` plus `extra`, exit 0.
 fn spec_confirm(f: &Fixture, task: &str, profile: &str, scenario: &str, extra: &[&str], envs: &[(&str, &str)]) -> Value {
     let mut c = launch_cmd(f, "confirm", task, profile, scenario, extra, envs);
     c.arg("--json");
@@ -226,7 +198,6 @@ fn spec_confirm(f: &Fixture, task: &str, profile: &str, scenario: &str, extra: &
     serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap()
 }
 
-/// `spec review confirm` that must fail; returns its stderr.
 fn spec_confirm_err(f: &Fixture, task: &str, profile: &str, extra: &[&str]) -> String {
     let out = launch_cmd(f, "confirm", task, profile, "crash", extra, &[])
         .assert()
@@ -244,7 +215,6 @@ fn wait_run(f: &Fixture, run: &str) -> Value {
     serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap()
 }
 
-/// One run's status as `status TASK --json` lists it.
 fn run_status(f: &Fixture, task: &str, run: &str) -> String {
     let rows = runs(f, task);
     let row = rows
@@ -274,7 +244,6 @@ fn s(v: &Value) -> String {
     v.as_str().unwrap().to_string()
 }
 
-/// `spec review show TASK --proposed-out FILE`: (exit code, stderr).
 fn proposed_out(f: &Fixture, task: &str, file: &Path) -> (i32, String) {
     let out = f
         .cmd()
@@ -285,7 +254,6 @@ fn proposed_out(f: &Fixture, task: &str, file: &Path) -> (i32, String) {
     (out.status.code().unwrap_or(-1), String::from_utf8(out.stderr).unwrap())
 }
 
-/// The ids before the first `:` of each acceptance criterion.
 fn ac_heads(spec: &Value) -> Vec<String> {
     spec["acceptance_criteria"]
         .as_array()
@@ -295,8 +263,6 @@ fn ac_heads(spec: &Value) -> Vec<String> {
         .collect()
 }
 
-/// The edit-mode REVISE of fake-claude on EDITABLE: (run id, the spec_review
-/// event's detail).
 fn edit_review(f: &Fixture, task: &str, profile: &str, scenario: &str, extra: &[&str], envs: &[(&str, &str)]) -> (String, Value) {
     let mut args = vec!["--edit"];
     args.extend_from_slice(extra);
@@ -309,8 +275,6 @@ fn edit_review(f: &Fixture, task: &str, profile: &str, scenario: &str, extra: &[
     assert_eq!(ev_run.as_deref(), Some(run.as_str()));
     (run, d)
 }
-
-// --- the MCP server, with extra environment --------------------------------
 
 struct Server {
     child: Child,
@@ -371,17 +335,11 @@ impl Drop for Server {
     }
 }
 
-// --- the tests ----------------------------------------------------------------
-
-/// AC1, AC3, AC4, AC5, AC6 (the APPROVE path): a Claude edit review, the
-/// proposed spec taken out, the gate's hint, the author's APPROVE replacing
-/// the spec, and the dispatch that follows.
 #[test]
 fn a_claude_edit_review_and_the_authors_approve_replace_the_spec() {
     let f = standard();
     let (task, _) = f.create_task(EDITABLE);
 
-    // The run itself is a spec review in edit mode.
     let r = spec_start(&f, &task, "claude-a", "spec_review_edit", &["--model", "haiku", "--edit"], &[]);
     assert_eq!(r["mode"], "edit");
     assert_eq!(r["spec_sha256"], sha(EDITABLE));
@@ -400,7 +358,6 @@ fn a_claude_edit_review_and_the_authors_approve_replace_the_spec() {
     let prompt = std::fs::read_to_string(run_dir.join("prompt.txt")).unwrap();
     assert!(prompt.contains("## You may edit the spec"), "{prompt}");
 
-    // AC3: the REVISE carries the applied edits and the proposed spec.
     let (ev_run, d) = last_event(&f, &task, "spec_review");
     assert_eq!(ev_run.as_deref(), Some(run.as_str()));
     assert_eq!(d["verdict"], "REVISE");
@@ -437,7 +394,6 @@ fn a_claude_edit_review_and_the_authors_approve_replace_the_spec() {
     assert_eq!(proposed["risk"], "important");
     assert!(proposed_text.starts_with("{\n  \"goal\": "), "{proposed_text}");
 
-    // AC4: show, the proposed spec written out, and the gate's hint.
     let shown = show_json(&f, &task);
     assert_eq!(shown["revise_streak"], 1);
     assert_eq!(shown["approved"], false);
@@ -469,7 +425,6 @@ fn a_claude_edit_review_and_the_authors_approve_replace_the_spec() {
     );
     assert_eq!(implementer_run_count(&f, &task), 0);
 
-    // AC5: the author's check starts in the same worktree.
     let c = spec_confirm(&f, &task, "claude-a", "spec_confirm_approve", &["--model", "haiku"], &[]);
     assert_eq!(c["mode"], "confirm");
     assert_eq!(c["confirms_spec_review_id"], edit_id);
@@ -503,7 +458,6 @@ fn a_claude_edit_review_and_the_authors_approve_replace_the_spec() {
     .unwrap();
     assert_eq!(confirm_schema["required"], json!(["verdict", "edits"]));
 
-    // AC6: the spec is replaced, the APPROVE is bound to the new bytes.
     let shown = show_json(&f, &task);
     assert_eq!(shown["approved"], true, "{shown}");
     assert_eq!(shown["revise_streak"], 0);
@@ -554,8 +508,6 @@ fn a_claude_edit_review_and_the_authors_approve_replace_the_spec() {
     assert_eq!(approve["bytes_before"], EDITABLE.len());
     assert_eq!(approve["bytes_after"], proposed_text.len());
     assert_eq!(count_events(&f, &task, "spec_review_invalid"), 0);
-    // The human output of an author's check: one line per criterion (from
-    // the summary Thoth wrote), then one per edit with the author's answer.
     let human = String::from_utf8(
         f.cmd().args(["spec", "review", "show", &task]).assert().success().get_output().stdout.clone(),
     )
@@ -567,7 +519,6 @@ fn a_claude_edit_review_and_the_authors_approve_replace_the_spec() {
     assert!(human.find("  AC2    ok").unwrap() < human.find("edit 0  ").unwrap(), "{human}");
     assert!(!human.contains("await the author check"), "{human}");
 
-    // The gate lets the task go.
     let disp = f.dispatch(&task, "claude-b", "crash", &[]);
     assert_eq!(disp["spec_review"]["approved"], true, "{disp}");
     assert_eq!(disp["spec_review"]["required"], true);
@@ -575,9 +526,6 @@ fn a_claude_edit_review_and_the_authors_approve_replace_the_spec() {
     f.wait_for(&task, "120s");
 }
 
-/// AC6 (the REVISE path) and AC4: a codex edit review, an agy author who
-/// refuses the first edit; the spec stays, the proposed spec is still
-/// available to the commander.
 #[test]
 fn a_codex_edit_review_and_an_agy_authors_revise_keep_the_spec() {
     let f = standard();
@@ -618,7 +566,6 @@ fn a_codex_edit_review_and_an_agy_authors_revise_keep_the_spec() {
         &[("FAKE_AGY_DATA_DIR", &data)],
     );
     assert_eq!(c["mode"], "confirm");
-    // AGY-1 (master): `read_file` beside `view_file`; still no write or shell name.
     assert_eq!(c["allowed_tools"], "read_file,view_file,list_dir,find_by_name,grep_search,finish,wait,wait_5_seconds");
     let confirm_run = s(&c["run_id"]);
     let w = wait_run(&f, &confirm_run);
@@ -666,25 +613,21 @@ fn a_codex_edit_review_and_an_agy_authors_revise_keep_the_spec() {
     assert!(human.contains("author: revise (fake author: keep the original wording of this entry)"), "{human}");
     assert!(human.find("  AC2    ok").unwrap() < human.find("edit 0  ").unwrap(), "{human}");
 
-    // AC4: the proposed spec of the edit review is still there to take.
     let out_file = f.home_path().join("proposed-after-revise.json");
     let (code, err) = proposed_out(&f, &task, &out_file);
     assert_eq!(code, 0, "{err}");
     assert_eq!(sha_file(&out_file), s(&d["proposed_sha256"]));
-    // The gate names a plain REVISE now: nothing awaits the author.
     let refused = dispatch_err(&f, &task, &[]);
     assert!(refused.contains(" is REVISE)"), "{refused}");
     assert!(!refused.contains("await the author check"), "{refused}");
     let _ = run;
 }
 
-/// AC4, AC5, AC6: what `confirm` and `--proposed-out` refuse, writing nothing.
 #[test]
 fn confirm_refuses_without_pending_edits_a_changed_spec_and_a_failed_task() {
     let f = standard();
     let (task, _) = f.create_task(EDITABLE);
 
-    // No spec review at all.
     let err = spec_confirm_err(&f, &task, "claude-a", &["--model", "haiku"]);
     assert!(err.contains("has no spec review"), "{err}");
     assert!(err.contains("--edit"), "{err}");
@@ -696,7 +639,6 @@ fn confirm_refuses_without_pending_edits_a_changed_spec_and_a_failed_task() {
     assert!(err.contains("has no proposed spec to take"), "{err}");
     assert!(!missing.exists());
 
-    // A review-mode REVISE: no edits to confirm.
     let r = spec_start(&f, &task, "claude-a", "spec_review_revise", &["--model", "haiku"], &[]);
     assert_eq!(r["mode"], "review");
     wait_run(&f, &s(&r["run_id"]));
@@ -710,7 +652,6 @@ fn confirm_refuses_without_pending_edits_a_changed_spec_and_a_failed_task() {
     assert!(err.contains("proposes no edits"), "{err}");
     assert!(!missing.exists());
 
-    // Edits proposed, then the spec rewritten by hand: the edits are stale.
     let (_, d) = edit_review(&f, &task, "claude-a", "spec_review_edit", &["--model", "haiku"], &[]);
     assert_eq!(show_json(&f, &task)["pending_edits"], true);
     let rewritten = write_json(&f, "rewritten.json", REWRITTEN);
@@ -729,7 +670,6 @@ fn confirm_refuses_without_pending_edits_a_changed_spec_and_a_failed_task() {
     assert!(!missing.exists());
     let _ = d;
 
-    // A failed task: `start --edit` may run, `confirm` may not.
     let (task2, _) = f.create_task(EDITABLE);
     edit_review(&f, &task2, "claude-a", "spec_review_edit", &["--model", "haiku"], &[]);
     fail_task(&f, &task2);
@@ -740,8 +680,6 @@ fn confirm_refuses_without_pending_edits_a_changed_spec_and_a_failed_task() {
     assert_eq!(run_count(&f, &task2), runs_before);
     assert_eq!(task_status(&f, &task2), "failed");
 
-    // Inside a run, and `auto`: refused like `start`, before the status is
-    // looked at.
     let out = launch_cmd(&f, "confirm", &task2, "claude-a", "crash", &["--model", "haiku"], &[])
         .env("THOTH_RUN_ID", "X")
         .assert()
@@ -756,12 +694,6 @@ fn confirm_refuses_without_pending_edits_a_changed_spec_and_a_failed_task() {
     assert_eq!(run_count(&f, &task2), runs_before);
 }
 
-/// AC7: an edit that makes the spec too large is `spec_review_invalid` and
-/// leaves no `spec_review`. SR-4 changed the first half: an edit on a field
-/// that cannot be edited used to refuse the whole review at stage `edits`;
-/// now it is refused alone, and the REVISE (here with no edit left) is kept
-/// with that refusal in `refused_edits`. The oversized proposal keeps its
-/// whole-review refusal at stage `lint`.
 #[test]
 fn bad_and_oversized_edits_are_refused_without_a_spec_review_event() {
     let f = standard();
@@ -805,8 +737,6 @@ fn bad_and_oversized_edits_are_refused_without_a_spec_review_event() {
     assert!(refused.contains(" is REVISE)"), "{refused}");
 }
 
-/// AC6: an edit REVISE, an author's REVISE and another edit REVISE are three
-/// in a row; the author's APPROVE ends the streak.
 #[test]
 fn edit_and_author_revises_count_toward_the_streak_and_an_approve_ends_it() {
     let f = standard();
@@ -849,13 +779,10 @@ fn edit_and_author_revises_count_toward_the_streak_and_an_approve_ends_it() {
     f.wait_for(&task, "120s");
 }
 
-/// AC7, AC8: the MCP round trip, and the tool list.
 #[test]
 fn mcp_edit_review_and_author_confirm() {
     let f = common::fixture();
     f.add_profile("claude-a");
-    // One server, two scenarios: the first launch is the edit review, the
-    // later ones the author's APPROVE (fake-claude's FAKE_FIRST_SCENARIO).
     let attempts = f.home_path().join("attempts.txt");
     let attempts_s = attempts.display().to_string();
     let mut srv = Server::start(
@@ -874,10 +801,6 @@ fn mcp_edit_review_and_author_confirm() {
 
     let list = srv.send(&json!({"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}));
     let tools = list["result"]["tools"].as_array().unwrap();
-    // thoth_review_confirm sits after thoth_review_start, one place before
-    // these.
-    // AUTO-1a: no hard-coded total (the pipeline tools were added); every
-    // tool is listed once and thoth_guide stays last.
     let unique: std::collections::BTreeSet<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(unique.len(), tools.len());
     assert_eq!(tools.last().unwrap()["name"], "thoth_guide");
@@ -931,7 +854,6 @@ fn mcp_edit_review_and_author_confirm() {
     assert_eq!(shown["result"]["structuredContent"]["pending_edits"], false);
     assert_eq!(shown["result"]["structuredContent"]["newest"]["source"], "author_check");
 
-    // A non-edit start through MCP is still mode review.
     let (task2, _) = f.create_task(EDITABLE);
     let plain = srv.call(
         41,
@@ -943,8 +865,6 @@ fn mcp_edit_review_and_author_confirm() {
     srv.wait_run(42, &s(&plain["result"]["structuredContent"]["run_id"]));
 }
 
-/// AC7: a cancelled author check leaves the task and the pending edits
-/// alone, and the worktree is reused by the next check.
 #[test]
 fn cancelling_an_author_check_leaves_the_pending_edits_alone() {
     let f = standard();
@@ -982,7 +902,6 @@ fn cancelling_an_author_check_leaves_the_pending_edits_alone() {
     assert_eq!(show_json(&f, &task)["spec_sha256"], d["proposed_sha256"]);
 }
 
-/// `spec review show TASK` without `--json`: the human lines.
 fn show_human(f: &Fixture, task: &str) -> String {
     let out = f
         .cmd()
@@ -995,9 +914,6 @@ fn show_human(f: &Fixture, task: &str) -> String {
     String::from_utf8(out).unwrap()
 }
 
-/// AC3, AC4: a review-mode run and `spec review record` say their mode and
-/// carry no edits and no proposed spec, in the event and in `show --json`'s
-/// `newest`.
 #[test]
 fn a_review_mode_run_and_a_recorded_review_show_their_mode_without_edits() {
     let f = standard();
@@ -1011,7 +927,6 @@ fn a_review_mode_run_and_a_recorded_review_show_their_mode_without_edits() {
         assert_eq!(d["bytes_after"], EDITABLE.len(), "{d}");
     };
 
-    // A start without --edit: mode review.
     let r = spec_start(&f, &task, "claude-a", "spec_review_revise", &["--model", "haiku"], &[]);
     assert_eq!(r["mode"], "review");
     let run = s(&r["run_id"]);
@@ -1033,7 +948,6 @@ fn a_review_mode_run_and_a_recorded_review_show_their_mode_without_edits() {
     assert!(!human.contains("edit 0"), "{human}");
     assert!(!human.contains("await the author check"), "{human}");
 
-    // A document recorded from outside: mode external.
     let doc = write_json(&f, "external-approve.json", EXTERNAL_APPROVE);
     let mut c = f.cmd();
     c.args(["spec", "review", "record", &task, "-f"]).arg(&doc).arg("--json");
@@ -1057,34 +971,24 @@ fn a_review_mode_run_and_a_recorded_review_show_their_mode_without_edits() {
     assert!(err.contains("proposes no edits"), "{err}");
 }
 
-/// The debug-build switch under which every writer of a `spec_review` event
-/// leaves out the keys SR-3 added, as a thoth from before SR-3 did
-/// (`review_detail` in src/commands/spec_review.rs).
 const PRE_SR3: (&str, &str) = ("THOTH_TEST_SPEC_REVIEW_PRE_SR3", "1");
 
-/// AC4: a `spec_review` event written before SR-3 has no `mode` and none of
-/// SR-3's other keys. `show` takes its mode from its `source` - `review` for
-/// a reviewer run's, `external` for a recorded one - with no edits and
-/// nothing proposed, so it never awaits an author check.
 #[test]
 fn an_event_without_a_mode_reads_its_mode_from_its_source() {
     let f = standard();
     let (task, _) = f.create_task(EDITABLE);
     let written_before_sr3 = |d: &Value| {
-        // SR-4: `refused_edits` is newer still, so such an event lacks it too
         for k in ["mode", "edits", "edit_count", "proposed_spec", "proposed_sha256", "bytes_before", "bytes_after", "refused_edits"] {
             assert!(d.get(k).is_none(), "{k} in {d}");
         }
     };
     let no_edits = |shown: &Value| {
         assert_eq!(shown["newest"]["edit_count"], 0, "{shown}");
-        // SR-4 (AC3): an older review reads as no refused edits
         assert_eq!(shown["newest"]["refused_edits"], json!([]), "{shown}");
         assert!(shown["newest"]["proposed_sha256"].is_null(), "{shown}");
         assert_eq!(shown["pending_edits"], false, "{shown}");
     };
 
-    // A reviewer run's REVISE: source reviewer_run, read as mode review.
     let r = spec_start(&f, &task, "claude-a", "spec_review_revise", &["--model", "haiku"], &[PRE_SR3]);
     let run = s(&r["run_id"]);
     assert_eq!(wait_run(&f, &run)["verdict"], "REVISE", "{}", f.explain_run(&run));
@@ -1104,7 +1008,6 @@ fn an_event_without_a_mode_reads_its_mode_from_its_source() {
     assert!(err.contains("is not an edit review with edits"), "{err}");
     assert!(err.contains("mode review"), "{err}");
 
-    // A recorded review: no run, source external, read as mode external.
     let doc = write_json(&f, "external-approve.json", EXTERNAL_APPROVE);
     let mut c = f.cmd();
     c.env(PRE_SR3.0, PRE_SR3.1)
@@ -1127,9 +1030,6 @@ fn an_event_without_a_mode_reads_its_mode_from_its_source() {
     assert!(err.contains("proposes no edits"), "{err}");
 }
 
-/// AC4: the human `show` prints each edit's `after` folded onto one line and
-/// cut at 60 characters; a shorter one whole, a delete as `(deleted)`. The
-/// event keeps the text as the reviewer wrote it.
 #[test]
 fn show_folds_and_clips_a_long_edit_text_on_its_human_line() {
     let f = standard();
@@ -1185,16 +1085,6 @@ fn help_lists_the_edit_flag_confirm_and_proposed_out() {
     assert!(show.contains("--proposed-out"), "{show}");
 }
 
-// --- SR-4: short anchors and edits refused one by one ---------------------
-//
-// Every command below goes through `sr4_cmd`, which drops each inherited
-// variable whose name holds KEY, TOKEN, SECRET or PASSWORD (names only), and
-// reads Thoth through its CLI and the files the fakes consume.
-
-/// Five criteria, so a short `AC5: Docs` prefix and a criterion found by a
-/// middle substring are both there; constraints with two entries starting
-/// with `n` and one holding `zzz` (overlapping `zz`); two non_goals that both
-/// hold `the`.
 const SR4_SPEC: &str = r#"{"goal":"guard the ledger against a double spend","acceptance_criteria":["AC1: rejects a double spend","AC2: logs the rejection","AC3: exits zero","AC4: names the rejected entry","AC5: Docs describe the rejection in docs/usage.md"],"constraints":["no new crate","nothing else","keep the log format","a zzz marker stays"],"non_goals":["rewriting the transport","renaming the ledger"],"excluded_alternatives":[],"risk":"important"}"#;
 const SR4_IDS: [&str; 5] = ["AC1", "AC2", "AC3", "AC4", "AC5"];
 
@@ -1202,7 +1092,6 @@ fn sr4_cmd(f: &Fixture) -> assert_cmd::Command {
     let mut c = f.cmd();
     for (name, _) in std::env::vars_os() {
         let upper = name.to_string_lossy().to_ascii_uppercase();
-        // GITENV-1: with GIT_CONFIG_KEY_n the count and values go too, so git never sees a count without its keys
         if ["KEY", "TOKEN", "SECRET", "PASSWORD"].iter().any(|w| upper.contains(w)) || upper == "GIT_CONFIG_COUNT" || upper.starts_with("GIT_CONFIG_VALUE_") {
             c.env_remove(&name);
         }
@@ -1220,7 +1109,6 @@ fn sr4_json(f: &Fixture, args: &[&str]) -> Value {
     parse_stdout(sr4_ok(f, args))
 }
 
-/// init and one Claude profile, `claude-b`.
 fn sr4_fixture() -> Fixture {
     let f = common::fixture();
     sr4_ok(&f, &["init"]);
@@ -1240,7 +1128,6 @@ fn sr4_task(f: &Fixture, spec: &str) -> String {
     s(&sr4_json(f, &["task", "create", "-f", &file, "--json"])["task_id"])
 }
 
-/// The task's stored spec, from `thoth task show TASK`.
 fn sr4_task_spec(f: &Fixture, task: &str) -> String {
     let text = String::from_utf8(sr4_ok(f, &["task", "show", task])).unwrap();
     let (_, spec) = text
@@ -1257,7 +1144,6 @@ fn sr4_show_human(f: &Fixture, task: &str) -> String {
     String::from_utf8(sr4_ok(f, &["spec", "review", "show", task])).unwrap()
 }
 
-/// `thoth events --task TASK --json`, the events of run `run` only.
 fn sr4_run_events(f: &Fixture, task: &str, run: &str) -> Vec<Value> {
     sr4_json(f, &["events", "--since", "0", "--task", task, "--json"])["events"]
         .as_array()
@@ -1278,21 +1164,16 @@ fn sr4_wait(f: &Fixture, run: &str) -> Value {
     sr4_json(f, &["wait", "--run", run, "--timeout", "180s", "--json"])
 }
 
-/// One edit; `criterion` AC1 and a reason unless the test overrides them.
 fn sr4_edit(field: &str, op: &str, at: usize, anchor: &str, text: &str) -> Value {
     json!({"field": field, "op": op, "at": at, "anchor": anchor, "text": text,
            "criterion": "AC1", "reason": "fixture: says what to change"})
 }
 
-/// A REVISE with every criterion of `ids` ok, and `edits`.
 fn sr4_doc(ids: &[&str], edits: Vec<Value>) -> Value {
     let criteria: Vec<Value> = ids.iter().map(|id| json!({"id": id, "verdict": "ok", "findings": []})).collect();
     json!({"verdict": "REVISE", "criteria": criteria, "edits": edits})
 }
 
-/// `spec review start TASK --edit` (or `confirm TASK`) with the fake handing
-/// in `doc` as it is; the prompt it was handed goes to `prompt.txt` in the
-/// fixture's home under `name`. Returns the start's `--json`.
 fn sr4_launch(f: &Fixture, verb: &str, task: &str, name: &str, doc: &Value, envs: &[(&str, &str)]) -> Value {
     let doc_file = write_json(f, &format!("{name}-doc.json"), &serde_json::to_string_pretty(doc).unwrap());
     let prompt_file = f.home_path().join(format!("{name}-prompt.txt"));
@@ -1312,8 +1193,6 @@ fn sr4_launch(f: &Fixture, verb: &str, task: &str, name: &str, doc: &Value, envs
     parse_stdout(f.run_ok(c, &format!("spec review {verb}")))
 }
 
-/// An edit review the ingest keeps: (run id, its `spec_review` detail, the
-/// prompt the fake was handed). No `spec_review_invalid` on the run.
 fn sr4_review(f: &Fixture, task: &str, name: &str, doc: &Value) -> (String, Value, String) {
     let r = sr4_launch(f, "start", task, name, doc, &[]);
     assert_eq!(r["mode"], "edit", "{r}");
@@ -1328,8 +1207,6 @@ fn sr4_review(f: &Fixture, task: &str, name: &str, doc: &Value) -> (String, Valu
     (run, d, prompt)
 }
 
-/// A review the ingest refuses whole: the `spec_review_invalid` detail. No
-/// `spec_review` on the run, and `show --json` is as it was before.
 fn sr4_refused_whole(f: &Fixture, task: &str, name: &str, doc: &Value) -> Value {
     let before = sr4_show(f, task);
     let r = sr4_launch(f, "start", task, name, doc, &[]);
@@ -1343,7 +1220,6 @@ fn sr4_refused_whole(f: &Fixture, task: &str, name: &str, doc: &Value) -> Value 
     sr4_one(&events, "spec_review_invalid")
 }
 
-/// (index, field, reason) of each refused edit.
 fn sr4_refused(d: &Value) -> Vec<(u64, String, String)> {
     d["refused_edits"]
         .as_array()
@@ -1363,11 +1239,6 @@ fn sr4_proposed(d: &Value) -> Value {
     serde_json::from_str(&text).unwrap()
 }
 
-/// SR-4 AC1 (and AC6 for the reviewer's prompt): a short prefix of the entry
-/// at `at`, a one-character prefix shared by two entries, a unique middle
-/// substring with a stale `at`, a unique substring with `at` out of range,
-/// and an insert. Each edit replaces or deletes the whole entry and records
-/// the position it resolved to.
 #[test]
 fn sr4_short_and_unique_anchors_name_whole_entries() {
     let f = sr4_fixture();
@@ -1414,7 +1285,6 @@ fn sr4_short_and_unique_anchors_name_whole_entries() {
     assert_eq!(shown["newest"]["refused_edits"], json!([]));
     assert_eq!(shown["pending_edits"], true);
     assert_eq!(sr4_task_spec(&f, &task), SR4_SPEC, "an edit review never writes the spec");
-    // AC6: the reviewer was told the rule it was judged by
     assert!(prompt.contains("A prefix of the entry at \"at\" names that entry, however short."), "{prompt}");
     assert!(prompt.contains("but only when it occurs at exactly one place"), "{prompt}");
     assert!(prompt.contains("no Unicode normalization"), "{prompt}");
@@ -1422,11 +1292,6 @@ fn sr4_short_and_unique_anchors_name_whole_entries() {
     assert!(!prompt.contains("10 characters"), "{prompt}");
 }
 
-/// SR-4 AC2: anchors are counted in Unicode scalar values and compared as
-/// written. One-character Chinese prefixes, a Chinese prefix of 4 scalar
-/// values and 12 UTF-8 bytes, a supplementary character and an exact
-/// combining-character anchor all name their entries; the precomposed
-/// spelling and a whitespace-only anchor are refused alone.
 #[test]
 fn sr4_unicode_anchors_count_scalar_values_without_normalizing() {
     let f = sr4_fixture();
@@ -1440,7 +1305,6 @@ fn sr4_unicode_anchors_count_scalar_values_without_normalizing() {
     }))
     .unwrap();
     let task = sr4_task(&f, &spec);
-    // "守住帳本": 4 scalar values, 12 UTF-8 bytes
     let doc = sr4_doc(
         &["AC1", "AC2"],
         vec![
@@ -1461,10 +1325,6 @@ fn sr4_unicode_anchors_count_scalar_values_without_normalizing() {
     assert_eq!(refused.iter().map(|r| (r.0, r.1.as_str())).collect::<Vec<_>>(), [(1, "constraints"), (2, "constraints")]);
     assert!(refused[0].2.contains("occurs nowhere in constraints"), "{refused:?}");
     assert!(refused[1].2.starts_with("anchor is blank"), "{refused:?}");
-    // AC6: the reviewer was told the rules these outcomes follow: the
-    // whitespace-only anchor (edit 2) is refused, the one-character and
-    // four-character Chinese prefixes (edits 0, 3, 7) and the emoji (edit 4)
-    // are long enough, and the precomposed spelling (edit 1) matches nothing
     assert!(prompt.contains("A blank or whitespace-only anchor names nothing."), "{prompt}");
     assert!(prompt.contains("There is no minimum length"), "{prompt}");
     assert!(prompt.contains("length is counted in Unicode scalar values, not bytes"), "{prompt}");
@@ -1492,10 +1352,6 @@ fn sr4_unicode_anchors_count_scalar_values_without_normalizing() {
     assert_eq!(shown["newest"]["edit_count"], 6);
 }
 
-/// The AC3 document: a valid replacement, an ambiguous non-prefix anchor, a
-/// valid insertion, a deletion whose anchor is nowhere, a later valid
-/// replacement whose `at` counts only the applied edits, and an overlapping
-/// match.
 fn sr4_mixed_doc() -> Value {
     sr4_doc(
         &SR4_IDS,
@@ -1510,9 +1366,6 @@ fn sr4_mixed_doc() -> Value {
     )
 }
 
-/// SR-4 AC3: refused edits change nothing and are listed, in input order,
-/// in the event, `show --json` and the human `show`; the applied ones keep
-/// their original indices across the gaps.
 #[test]
 fn sr4_refused_edits_are_listed_and_the_rest_keep_their_indices() {
     let f = sr4_fixture();
@@ -1533,10 +1386,6 @@ fn sr4_refused_edits_are_listed_and_the_rest_keep_their_indices() {
                 "anchor 'zz' does not start constraints entry 0 and occurs 2 times in constraints (entries 3), so it does not say which entry; write the start of the entry at at, or more text".to_string()),
         ]
     );
-    // AC6: the reviewer was told that overlapping occurrences count one by
-    // one ('zz' in 'a zzz marker stays', edit 5) and that a repeated or
-    // missing anchor names nothing (edits 1 and 3), and that a later at
-    // counts only applied edits (edit 4)
     assert!(prompt.contains("overlapping occurrences count separately (\"zz\" occurs twice in \"zzz\")"), "{prompt}");
     assert!(prompt.contains("text that occurs twice or more, or nowhere, names nothing"), "{prompt}");
     assert!(prompt.contains("A later \"at\" counts only the edits that were applied"), "{prompt}");
@@ -1544,7 +1393,6 @@ fn sr4_refused_edits_are_listed_and_the_rest_keep_their_indices() {
     expected["constraints"][0] = json!("no new crate, not even a small one");
     expected["non_goals"] = json!(["changing the exit codes", "rewriting the transport", "renaming the ledger file"]);
     assert_eq!(sr4_proposed(&d), expected);
-    // the reviewer's document is kept as written, all six edits
     assert_eq!(d["document"]["edits"].as_array().unwrap().len(), 6);
 
     let shown = sr4_show(&f, &task);
@@ -1566,17 +1414,11 @@ fn sr4_refused_edits_are_listed_and_the_rest_keep_their_indices() {
     assert!(!human.contains("  edit 1  "), "{human}");
 }
 
-/// SR-4 AC4 (and AC6 for the author's prompt): a REVISE whose every edit is
-/// refused is kept with nothing pending; a mixed one goes to the author with
-/// only its applied indices, a confirmation naming a refused index is
-/// refused at stage `coverage`, and the author's APPROVE writes only the
-/// applied edits.
 #[test]
 fn sr4_an_all_refused_review_is_kept_and_a_mixed_one_confirms_only_its_applied_edits() {
     let f = sr4_fixture();
     let task = sr4_task(&f, SR4_SPEC);
 
-    // every edit refused
     let mut all_refused = sr4_doc(
         &SR4_IDS,
         vec![sr4_edit("non_goals", "delete", 0, "the", ""), sr4_edit("risk", "replace", 0, "important", "low")],
@@ -1605,13 +1447,11 @@ fn sr4_an_all_refused_review_is_kept_and_a_mixed_one_confirms_only_its_applied_e
     assert!(human.contains("fixture: say which command shows the rejection"), "{human}");
     assert!(!human.contains("await the author check"), "{human}");
 
-    // mixed: applied 0, 2, 4; refused 1, 3, 5
     let (_, mixed, _) = sr4_review(&f, &task, "mixed", &sr4_mixed_doc());
     assert_eq!(sr4_indices(&mixed), [0, 2, 4]);
     assert_eq!(sr4_show(&f, &task)["pending_edits"], true);
     assert_eq!(sr4_task_spec(&f, &task), SR4_SPEC);
 
-    // a confirmation that answers the refused index 1 is refused whole
     let answers: Vec<Value> = [0, 1, 2, 4].iter().map(|i| json!({"index": i, "verdict": "ok", "note": ""})).collect();
     let naming_refused = json!({"verdict": "APPROVE", "edits": answers});
     let before = sr4_show(&f, &task);
@@ -1627,7 +1467,6 @@ fn sr4_an_all_refused_review_is_kept_and_a_mixed_one_confirms_only_its_applied_e
     assert!(!events.iter().any(|e| e["type"] == "spec_review" || e["type"] == "spec_updated"));
     assert_eq!(sr4_show(&f, &task), before);
 
-    // the fake author answers exactly the indices in edits.json: APPROVE
     let mut c = sr4_cmd(&f);
     c.env("FAKE_SCENARIO", "spec_confirm_approve")
         .env("FAKE_TASK_ID", &task)
@@ -1661,11 +1500,6 @@ fn sr4_an_all_refused_review_is_kept_and_a_mixed_one_confirms_only_its_applied_e
     assert_eq!(sr4_task_spec(&f, &task), s(&mixed["proposed_spec"]));
 }
 
-/// SR-4 AC5: each individual failure beside valid edits is listed in
-/// `refused_edits` while the valid edits survive; a malformed document, an
-/// APPROVE with edits, a criteria list that misses an id, an oversized final
-/// proposal and a spec changed under the run still refuse the whole review
-/// at their old stage and leave `show` as it was.
 #[test]
 fn sr4_individual_refusals_leave_document_and_proposal_safeguards_whole() {
     let f = sr4_fixture();
@@ -1709,7 +1543,6 @@ fn sr4_individual_refusals_leave_document_and_proposal_safeguards_whole() {
     assert_eq!(p["risk"], "important");
     assert!(!s(&d["proposed_spec"]).contains("[redacted:"), "{d}");
 
-    // whole-review refusals: each leaves show as it was
     let valid = sr4_edit("constraints", "insert", 0, "", "no network calls");
     let mut missing = valid.clone();
     missing.as_object_mut().unwrap().remove("anchor");
@@ -1734,7 +1567,6 @@ fn sr4_individual_refusals_leave_document_and_proposal_safeguards_whole() {
     assert_eq!(invalid["stage"], "lint");
     assert!(s(&invalid["reason"]).contains("too_large"), "{invalid}");
 
-    // the spec changed while the fake waited at its gate
     let before = sr4_show(&f, &task);
     let gate = f.home_path().join("sr4-gate");
     let gate_s = gate.display().to_string();

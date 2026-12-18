@@ -1,10 +1,3 @@
-//! SMALL-10 (B): every implementer worker prompt (Claude Code, codex and
-//! Antigravity/agy) tells the worker how to wait for a command that is still
-//! running: by its process id or the shell's `wait`, never with `pgrep -f` on
-//! the command's own text. Observed through the prompt.txt of a run of each
-//! fake worker, found with `status TASK --json`. Fake workers only, in a
-//! temporary THOTH_HOME and repo.
-
 mod common;
 
 use common::Fixture;
@@ -14,14 +7,12 @@ use std::path::{Path, PathBuf};
 const REASON: &str = "wait note fixture: fake worker in a temporary repo";
 const SPEC: &str = r#"{"goal":"say hello","acceptance_criteria":["AC1: prints hello"],"constraints":[],"non_goals":[],"excluded_alternatives":[],"risk":"normal"}"#;
 
-/// The sentence every implementer prompt carries, exactly.
 const WAIT_SENTENCE: &str = "If you ever have to wait for a command that is still running, wait for it by its process id (`wait PID`, or `kill -0 PID` in a loop) or with the shell's `wait`; never look for it with `pgrep -f` on the command's own text, because that also matches the waiting loop itself and the wait never ends.";
 
 fn s(v: &Value) -> String {
     v.as_str().unwrap_or_else(|| panic!("not a string: {v}")).to_string()
 }
 
-/// Runs `args` with `envs`, which must exit 0, and returns its stdout as JSON.
 fn ok(f: &Fixture, args: &[&str], envs: &[(&str, &str)]) -> Value {
     let mut c = f.cmd();
     for (k, v) in envs {
@@ -41,7 +32,6 @@ fn add_profile(f: &Fixture, id: &str, provider: &str, harness: &str) -> PathBuf 
     cfg
 }
 
-/// prompt.txt of a run, found through `status TASK --json`'s `runs[].run_dir`.
 fn prompt_of(f: &Fixture, task: &str, run: &str) -> String {
     let status = ok(f, &["status", task, "--json"], &[]);
     let row = status["runs"]
@@ -87,7 +77,6 @@ fn every_implementer_prompt_says_how_to_wait_for_a_running_command() {
         assert_eq!(prompt.matches(WAIT_SENTENCE).count(), 1, "{profile}: the sentence must appear once\n{prompt}");
         let protected = prompt.find("\n## Protected files\n").unwrap_or_else(|| panic!("{profile}: no protected section\n{prompt}"));
         assert!(at < protected, "{profile}: the sentence comes after the protected files section\n{prompt}");
-        // it sits in the single-run note: after the foreground rule, before the finish rule
         let rule = prompt.find("run every command in the foreground.").unwrap();
         let finish = prompt.find(" Finish everything").unwrap();
         assert!(rule < at && at < finish, "{profile}: the sentence is not between the foreground rule and the finish rule\n{prompt}");

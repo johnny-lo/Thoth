@@ -1,10 +1,3 @@
-//! REVFIX-1: `thoth status` rewrites an existing report.html when it settles
-//! the run of a dead runner, and leaves the page alone (same bytes, same
-//! modification time) when it settles nothing. Driven only through the CLI
-//! with fake-claude: `report --json` writes the page, `status` settles, and
-//! `profile usage --json` (which writes nothing) waits until the dead run is
-//! no longer counted live. No heartbeat is aged by hand.
-
 mod common;
 
 use common::Fixture;
@@ -26,7 +19,6 @@ fn report_path(f: &Fixture) -> PathBuf {
     f.home_path().join("report.html")
 }
 
-/// The page's bytes and modification time.
 fn page_state(f: &Fixture) -> (Vec<u8>, SystemTime) {
     let p = report_path(f);
     (fs::read(&p).unwrap(), fs::metadata(&p).unwrap().modified().unwrap())
@@ -36,8 +28,6 @@ fn page(f: &Fixture) -> String {
     fs::read_to_string(report_path(f)).unwrap()
 }
 
-/// The markup `thoth report` writes for one task row: the status pill, then
-/// the title (as tests/report_refresh.rs matches rows).
 fn row(label: &str, class: &str, title: &str) -> String {
     format!("<span class=\"pill {class}\">{label}</span><div><p class=\"ttitle\">{title}</p>")
 }
@@ -67,8 +57,6 @@ fn run_in<'a>(status: &'a Value, run_id: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no run {run_id} in {status}"))
 }
 
-/// Polls `status TASK --json` until the run is `running` with a recorded
-/// runner pid (a live runner: these calls settle nothing); returns the pid.
 fn wait_running(f: &Fixture, task_id: &str, run_id: &str) -> u32 {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -84,8 +72,6 @@ fn wait_running(f: &Fixture, task_id: &str, run_id: &str) -> u32 {
     }
 }
 
-/// Polls `profile usage --json` until `profile` has no live run; it does once
-/// the heartbeat of a run whose runner is gone is 15 seconds old.
 fn wait_live_runs_zero(f: &Fixture, profile: &str) {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
@@ -104,10 +90,6 @@ fn wait_live_runs_zero(f: &Fixture, profile: &str) {
     }
 }
 
-/// A titled task with a `slow` run whose runner has been killed and whose
-/// heartbeat is now stale; nothing has settled it yet. With `report` the page
-/// is written while the run is live (showing it 進行中) before the kill.
-/// Returns (task id, run id).
 fn dead_run(f: &Fixture, report: bool) -> (String, String) {
     f.cmd().arg("init").assert().success();
     f.add_profile("claude-b");
@@ -128,8 +110,6 @@ fn dead_run(f: &Fixture, report: bool) -> (String, String) {
     (task_id, run_id)
 }
 
-/// The page shows the task interrupted, with the resume step for `run_id`,
-/// and no longer running.
 fn assert_page_shows_the_crash(f: &Fixture, run_id: &str) {
     let p = page(f);
     assert!(p.contains(&row("中斷", "bad", TITLE)), "no 中斷 row for {TITLE}:\n{p}");
@@ -149,7 +129,6 @@ fn status_task_json_that_settles_a_run_rewrites_the_page_and_a_second_status_doe
     assert_eq!(v["status"], "interrupted", "{v}");
     assert_page_shows_the_crash(&f, &run_id);
 
-    // the run is settled now: a second look settles nothing and leaves the page
     let (bytes, mtime) = page_state(&f);
     std::thread::sleep(Duration::from_millis(1100));
     let again = json(&f, &["status", &task_id, "--json"]);
@@ -214,8 +193,6 @@ fn a_status_that_settles_nothing_leaves_the_page_alone() {
     }
 }
 
-/// SMALL-18 T1: settling the run of a reviewer whose runner is gone rewrites
-/// the page, and the task keeps its 等審查 row (it stays in_review).
 #[test]
 fn status_that_settles_a_reviewer_run_rewrites_the_page_and_keeps_the_task_waiting_for_review() {
     let f = common::fixture();

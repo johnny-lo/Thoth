@@ -1,7 +1,3 @@
-//! SMALL-11 (2): the review packet shows a check's stderr when its stdout is
-//! empty, instead of `(no stored output)`; the evidence file a codex reviewer
-//! reads for such a row starts with a header line and holds the whole stderr.
-
 mod common;
 
 use common::Fixture;
@@ -13,14 +9,9 @@ const SHELL: &str = "cmd";
 #[cfg(not(windows))]
 const SHELL: &str = "sh";
 
-/// The value `config set-secret` stores; the check that prints it to stderr
-/// must show it masked everywhere.
 const SECRET: &str = "dummy-asl-key-stderr-4242";
 const ASL: &str = "aistupidlevel-api-key";
 
-/// (stem, Windows body, Unix body). cmd prints the space before a trailing
-/// redirection (`echo x 1>&2` prints `x `), so a body whose line a test
-/// compares exactly puts the redirection first.
 const SCRIPTS: &[(&str, &str, &str)] = &[
     (
         "onlyerr",
@@ -81,9 +72,6 @@ fn text(f: &Fixture, args: &[&str]) -> String {
     String::from_utf8(f.run_ok(c, &args.join(" "))).unwrap()
 }
 
-/// A task with a `hooks` candidate at in_review, four approved checks
-/// (stderr only, both streams, silent, a secret on stderr) and `verify`
-/// run once. Returns the task id.
 fn verified(f: &Fixture) -> String {
     commit_scripts(f);
     f.cmd().arg("init").assert().success();
@@ -122,8 +110,6 @@ fn row<'a>(packet: &'a Value, stem: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no evidence row {label}: {packet}"))
 }
 
-/// The Markdown lines of one index entry: its line and everything indented
-/// under it.
 fn entry(markdown: &str, code: &str) -> String {
     let mut out = Vec::new();
     let mut inside = false;
@@ -161,7 +147,6 @@ fn the_json_packet_gives_the_stderr_tail_and_names_the_stream() {
     assert_eq!(silent["output_tail"], "", "{silent}");
     assert_eq!(silent["output_stream"], Value::Null, "{silent}");
 
-    // a row that is not a command has a null stream
     let diff = p["evidence"]
         .as_array()
         .unwrap()

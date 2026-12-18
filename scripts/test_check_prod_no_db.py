@@ -1,11 +1,4 @@
 #!/usr/bin/env python3
-"""Tests for scripts/check_prod_no_db.py. Run: python3 scripts/test_check_prod_no_db.py
-
-Only temporary directories are used, and the script is always run as a
-subprocess through its command line. Every red case is a real violation the
-check has to catch; the last test is the candidate proof: the real src/ of
-this repository is green, and one call put back outside src/db/ turns it red.
-"""
 import os
 import shutil
 import stat
@@ -34,7 +27,6 @@ def cli(*args, cwd=None):
 
 
 def snapshot(root):
-    """Every file under root with its bytes, so a run can be proven read-only."""
     return {
         p.relative_to(root).as_posix(): p.read_bytes()
         for p in sorted(root.rglob("*"))
@@ -255,7 +247,6 @@ class InputErrorTests(TmpCase):
         self.assertEqual(snapshot(self.root), before)
 
     def test_root_defaults_to_the_parent_of_scripts(self):
-        # a copy of the script placed in <tmp>/scripts scans <tmp>/src
         (self.root / "scripts").mkdir()
         shutil.copy(TOOL, self.root / "scripts" / "check_prod_no_db.py")
         self.write("src/a.rs", CALL)

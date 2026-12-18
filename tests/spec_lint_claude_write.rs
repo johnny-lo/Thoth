@@ -1,10 +1,3 @@
-//! SPECLINT-1: the `claude_write` rule of `thoth spec lint` no longer refuses
-//! the specs of its measured false blocks (a source named in a clause apart
-//! from the write, a read-only marker, a quoted ban, a bare list entry) and
-//! still refuses every true block. Driven only through `thoth spec lint FILE
-//! --json` on spec files in an initialised `common::fixture()` repository: no
-//! database is opened.
-
 mod common;
 
 use common::Fixture;
@@ -26,8 +19,6 @@ fn write_spec(f: &Fixture, name: &str, spec: &Value) -> PathBuf {
     p
 }
 
-/// A spec with `text` in `field` (`goal`, `acceptance_criteria` or
-/// `constraints`) and neutral text everywhere else.
 fn spec_with(field: &str, text: &str) -> Value {
     match field {
         "goal" => json!({"goal": text, "acceptance_criteria": ["AC1: x"]}),
@@ -37,7 +28,6 @@ fn spec_with(field: &str, text: &str) -> Value {
     }
 }
 
-/// The exit code and the `--json` output of `thoth spec lint` on `spec`.
 fn run_lint(f: &Fixture, name: &str, spec: &Value) -> (i32, Value) {
     let file = write_spec(f, name, spec);
     let out = f.cmd().args(["spec", "lint"]).arg(&file).arg("--json").assert().get_output().clone();
@@ -50,8 +40,6 @@ fn claude_write_errors(report: &Value) -> Vec<&Value> {
     report["errors"].as_array().unwrap().iter().filter(|e| e["rule"] == "claude_write").collect()
 }
 
-/// The `claude_write` errors of one spec with each of `forms` as its own
-/// constraint: one refused flag per form, read from the error's `location`.
 fn refused_forms(f: &Fixture, forms: &[&str]) -> Vec<bool> {
     let spec = json!({"goal": "g", "acceptance_criteria": ["AC1: x"], "constraints": forms});
     let (code, report) = run_lint(f, "forms.json", &spec);
@@ -90,8 +78,6 @@ fn blocks(list: &str) -> Vec<Value> {
     v[list].as_array().unwrap().clone()
 }
 
-/// The false block of the fixture with this name, linted as the field it
-/// came from: exit 0, `ok`, and no `claude_write` in `errors`.
 fn assert_false_block_passes(name: &str) {
     let block = blocks("false_blocks")
         .into_iter()
@@ -104,8 +90,6 @@ fn assert_false_block_passes(name: &str) {
     assert_eq!(report["ok"], json!(true), "{name}: {report}");
     assert_eq!(code, 0, "{name}: {report}");
 }
-
-// (a) one test per false form
 
 #[test]
 fn measured_copy_source_after_a_clause_comma_passes() {
@@ -202,30 +186,22 @@ fn small_list_entry_comma_form_passes() {
     assert_false_block_passes("list_entry_comma_clauses");
 }
 
-// (b) one test per rule, with its own passing and refused forms
-
 #[test]
 fn ac2_clauses_split_at_commas_and_judge_each_clause_alone() {
     assert_passes(&[
         "read a file in .claude/x, then change src/a.rs",
         "讀 .claude/skills/x，改 plugins/y",
-        // an ASCII comma with no space after it does not split: the negation covers the write
         "不改 a.txt,改 .claude/x",
-        // `、` does not split
         "不改 plugins/x、.claude/y",
-        // no separator splits inside a pair of backticks
         "改完那行是 `never touch ~/.claude. then stop; 勿動, ok`",
-        // the clauses of one parenthetical aside share their negation
         "不改 Cargo.toml、plugins/thoth/（含 skills，由指揮官改）、.claude/",
         "do not edit src/a.rs (see b, c), .claude/x",
     ]);
     assert_refused(&[
-        // a negation in one clause no longer covers a write in another
         "不改 a.txt，改 .claude/x",
         "not a.txt, edit .claude/x",
         "改 plugins/x、.claude/y",
         "改 a.txt,.claude/y",
-        // the shared negation stops at the end of the aside; an opener with no closer shares nothing
         "不改 a.txt（見 b，c），改 .claude/x",
         "不改 a（b，改 .claude/x",
     ]);
@@ -240,17 +216,11 @@ fn ac2_a_trailing_negation_clause_covers_the_clauses_before_it() {
         "改 a.txt，改 .claude/x，這件不碰",
     ]);
     assert_refused(&[
-        // the negation clause has a write word of its own: it is not a plain "do not touch"
         "改 .claude/x，不改 src/a.rs",
-        // the negation clause names a target of its own
         "改 .claude/x，不碰 .claude/y",
-        // only the last clause of the sentence covers; a negation in the middle does not
         "改 .claude/x，這件不碰，另外改 .claude/y",
-        // a negation in the first clause covers nothing after it
         "不改 a.txt，改 .claude/x",
-        // the sentence ends before the negation clause
         "改 .claude/x。這件不碰",
-        // a read-only marker counts only in its own clause: a trailing source clause covers nothing
         "改 .claude/skills/x/SKILL.md，內容取自 plugins/x/SKILL.md",
         "edit .claude/x, copy it from a.txt (read-only)",
         "改 .claude/x，只讀 a.txt",
@@ -269,7 +239,6 @@ fn ac3_a_clause_that_starts_with_the_name_takes_the_verdict_before_it() {
     assert_passes(&[
         "read src/a.rs, .claude/x",
         "不改 plugins/x，.claude/y",
-        // the name is later in the clause: not a continuation
         "edit src/a.rs, then see .claude/x",
         "改 plugins/x，內容見 .claude/y",
     ]);
@@ -285,15 +254,12 @@ fn ac4_read_only_markers_are_negations_in_their_clause() {
         "edit .claude/x (readonly)",
         "edit .claude/x (read only)",
         "edit .claude/x (READ-ONLY)",
-        // the existing negation words still work inside their clause
         "never edit .claude/skills",
         "plugins/、.claude/、scripts/ 不碰",
     ]);
     assert_refused(&[
-        // the marker stands in another clause
         "只讀 a.txt，改 .claude/x",
         "read-only a.txt, edit .claude/x",
-        // not a whole word
         "edit .claude/x (readonlyish)",
     ]);
 }
@@ -307,12 +273,9 @@ fn ac5_a_quoted_ban_is_not_a_write_target() {
         "update the comment to `read only ~/.claude`",
     ]);
     assert_refused(&[
-        // no whitespace: a path
         "update `.claude/skills/x/SKILL.md`",
         "改 `.claude/never/x`",
-        // whitespace but no negation word: a command
         "刪 `rm -rf ~/.claude/x`",
-        // the ban stands in another fragment than the name
         "update `.claude/x` like `do not hurry`",
     ]);
 }
@@ -363,8 +326,6 @@ fn rule_keeps_one_finding_per_field_and_skips_non_goals() {
     assert!(claude_write_errors(&report).is_empty());
 }
 
-// (c) the fixture, one spec file per sentence
-
 #[test]
 fn fixture_true_blocks_are_refused_and_false_blocks_pass() {
     let f = lint_fixture();
@@ -389,8 +350,6 @@ fn fixture_true_blocks_are_refused_and_false_blocks_pass() {
     }
 }
 
-// (d) the message
-
 #[test]
 fn message_quotes_only_the_refused_clause_behind_the_prefix() {
     let f = lint_fixture();
@@ -409,7 +368,6 @@ fn message_quotes_only_the_refused_clause_behind_the_prefix() {
     );
     assert!(!message.contains("src/a.rs") && !message.contains("b.txt"), "{message}");
 
-    // a continuation clause is quoted alone too
     let (_, report) = run_lint(&f, "message2.json", &spec_with("goal", "edit src/a.rs, .claude/y"));
     let errors = claude_write_errors(&report);
     assert_eq!(errors.len(), 1, "{report}");

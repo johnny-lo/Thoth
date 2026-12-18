@@ -1,7 +1,3 @@
-//! `thoth doctor` (SETUP-1). Every run uses the fake CLIs, a temporary
-//! THOTH_HOME and a temporary repo; nothing here reaches a real claude, codex
-//! or agy, or the network.
-
 mod common;
 
 use serde_json::{json, Value};
@@ -12,7 +8,6 @@ use std::process::{Command, Stdio};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The shell-detection variables, cleared so each test decides them.
 const SHELL_VARS: [&str; 7] = [
     "MSYSTEM",
     "SHLVL",
@@ -31,9 +26,6 @@ fn plugin_list(version: &str, enabled: bool) -> String {
     .to_string()
 }
 
-/// `init`, profile `claude-a`, and approved check `t1` (`git --version`),
-/// once per fixture; then a `doctor` command with the fakes, a thoth plugin
-/// of this version and a clean shell environment, without arguments.
 fn healthy_base(f: &common::Fixture) -> assert_cmd::Command {
     if !f.state_db().exists() {
         f.cmd().arg("init").assert().success();
@@ -52,7 +44,6 @@ fn healthy_base(f: &common::Fixture) -> assert_cmd::Command {
     c
 }
 
-/// `healthy_base` with `doctor --json`.
 fn healthy(f: &common::Fixture) -> assert_cmd::Command {
     let mut c = healthy_base(f);
     c.args(["doctor", "--json"]);
@@ -87,7 +78,6 @@ fn statuses(v: &Value) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// Step (1) of every perturbation test: the healthy run, exit 0, all ok.
 fn baseline(f: &common::Fixture) -> BTreeMap<String, String> {
     let (code, v) = run(healthy(f));
     assert_eq!(code, 0, "{v:#}");
@@ -96,7 +86,6 @@ fn baseline(f: &common::Fixture) -> BTreeMap<String, String> {
     s
 }
 
-/// Step (3): every item of the baseline other than `changed` kept its status.
 fn others_unchanged(base: &BTreeMap<String, String>, v: &Value, changed: &[&str]) {
     let now = statuses(v);
     for (id, st) in base {
@@ -135,6 +124,7 @@ fn all_ok() {
             "profile:claude-a",
             "repo",
             "checks",
+            "first_turn",
             "config",
             "plugin"
         ]
@@ -168,7 +158,6 @@ fn missing_cli() {
     assert_eq!(it["profile:claude-a"]["status"], "unknown");
     others_unchanged(&base, &v, &["cli_claude", "plugin", "profile:claude-a"]);
 
-    // No agy profile: a missing agy only warns.
     let mut c = healthy(&f);
     c.env("THOTH_AGY_BIN", f.home.path().join("no-such-dir").join("agy-missing"));
     let (code, v) = run(c);
@@ -214,7 +203,6 @@ fn profile_logged_out() {
     assert_eq!(items(&v)["profile:claude-a"]["status"], "ok");
 }
 
-/// Every path under `dir`, relative, sorted.
 fn tree(dir: &Path) -> Vec<PathBuf> {
     fn walk(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
         for e in std::fs::read_dir(dir).unwrap() {
@@ -247,7 +235,6 @@ fn old_agentctl_dir_only() {
         .env("HOME", home.path())
         .env_remove("THOTH_HOME")
         .env_remove("AGENTCTL_HOME")
-        // Never the real CLIs.
         .env("THOTH_CLAUDE_BIN", env!("CARGO_BIN_EXE_fake-claude"))
         .env("THOTH_CODEX_BIN", env!("CARGO_BIN_EXE_fake-codex"))
         .env("THOTH_AGY_BIN", env!("CARGO_BIN_EXE_fake-agy"))
@@ -346,7 +333,6 @@ fn plugin() {
     others_unchanged(&base, &v, &["plugin", "cli_claude", "profile:claude-a"]);
 }
 
-/// The healthy fixture plus approved check `t3`, whose program is nowhere.
 fn add_missing_program_check(f: &common::Fixture) {
     f.cmd()
         .args(["checks", "add", "t3", "--cmd", "nosuchexe-zz a.txt"])
@@ -442,8 +428,6 @@ fn checks_missing_program_named_once_when_not_adjacent_in_the_list() {
     assert_eq!(fix(ch).matches("nosuchexe-yy").count(), 1, "{ch}");
 }
 
-/// A state directory that is not there, and a half-set AGENTCTL_HOME: the
-/// detail names the path and where it came from.
 fn doctor_in(home: &Path, f: &common::Fixture, vars: &[(&str, &Path)]) -> Value {
     let mut c = common::scrubbed(Command::new(env!("CARGO_BIN_EXE_thoth")));
     c.args(["doctor", "--json"])
@@ -670,15 +654,12 @@ fn lang() {
 #[test]
 fn checks_path_only_is_reported_without_changing_the_status() {
     let f = common::fixture();
-    // 1.
     let base = baseline(&f);
-    // 2.
     f.cmd()
         .args(["checks", "add", "t2", "--cmd", "git --version", "--exe-pin", "path"])
         .assert()
         .success();
     f.cmd().args(["checks", "approve", "--reason", "test approval"]).assert().success();
-    // 3.
     let (code, v) = run(healthy(&f));
     assert_eq!(code, 0, "{v:#}");
     let checks = &items(&v)["checks"];
@@ -695,7 +676,6 @@ fn checks_path_only_is_reported_without_changing_the_status() {
     assert!(detail.contains("t2: program pinned by path only"), "{detail}");
     assert!(!detail.contains("t1: program pinned"), "{detail}");
     others_unchanged(&base, &v, &[]);
-    // 4.
     let mut c = healthy_base(&f);
     c.env("THOTH_LANG", "zh-TW").arg("doctor");
     let out = c.output().unwrap();
@@ -759,8 +739,6 @@ fn mcp() {
     assert_eq!(init["result"]["serverInfo"]["name"], "thoth");
     let list = s.send(2, "tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().unwrap();
-    // AUTO-1a: no hard-coded total (the pipeline tools were added); every
-    // tool is listed once and thoth_guide stays last.
     let unique: std::collections::BTreeSet<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(unique.len(), tools.len());
     assert_eq!(tools.last().unwrap()["name"], "thoth_guide");
@@ -785,21 +763,15 @@ fn mcp() {
     assert_eq!(r["structuredContent"]["shell_source"], "flag");
 }
 
-// SMALL-19 AC2: a value holding `$`, a backtick or `'` is taken literally ---
-
-/// A folder name the shell would expand inside double quotes: `$HOME`, a
-/// command substitution that creates MARK, and a single quote.
 #[cfg(unix)]
 const V: &str = "v$HOME`touch MARK`'q";
 
-/// The text of `fix` from the first `start` to the end of its line.
 #[cfg(unix)]
 fn from_to_line_end(fix: &str, start: &str) -> String {
     let at = fix.find(start).unwrap_or_else(|| panic!("no {start:?} in {fix:?}"));
     fix[at..].lines().next().unwrap().to_string()
 }
 
-/// `script` run by `sh -c` in `dir`; its stdout, after asserting it exited 0.
 #[cfg(unix)]
 fn sh_in(dir: &Path, script: &str) -> String {
     let out = Command::new("sh").arg("-c").arg(script).current_dir(dir).output().unwrap();
@@ -811,8 +783,6 @@ fn sh_in(dir: &Path, script: &str) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
-/// `doctor --json --shell SHELL` with the fakes and a clean shell
-/// environment, from `cwd`, with `vars` on top.
 #[cfg(unix)]
 fn doctor_with(f: &common::Fixture, cwd: &Path, shell: &str, vars: &[(&str, &std::ffi::OsStr)]) -> Value {
     let mut c = f.cmd_in(cwd);
@@ -893,7 +863,6 @@ fn the_checks_path_fix_puts_a_folder_with_shell_characters_first_on_path() {
     let empty = tempfile::tempdir().unwrap();
     let printed = sh_in(empty.path(), &format!("{line}; printf %s \"$PATH\""));
     let want = format!("{}:", bin.display());
-    // Only the start of PATH is shown on failure, not the whole value.
     let shown: String = printed.chars().take(want.chars().count() + 20).collect();
     assert!(printed.starts_with(&want), "{line} gave a PATH starting {shown}, want it to start with {want}");
     assert!(!empty.path().join("MARK").exists(), "{line} ran the backticks");
@@ -932,9 +901,6 @@ fn the_plugin_fix_names_a_repository_with_shell_characters_exactly() {
     assert!(!empty.path().join("MARK").exists(), "{source} ran the backticks");
 }
 
-/// SMALL-21 (AC2): the plugin fix quotes a repository folder holding a `'`
-/// or a character a shell acts on, under bash, sh and PowerShell; a folder of
-/// only letters, digits, `.` and `-` stays bare.
 #[cfg(unix)]
 #[test]
 fn the_plugin_fix_quotes_a_repository_with_a_single_quote_or_shell_characters() {
@@ -943,7 +909,6 @@ fn the_plugin_fix_quotes_a_repository_with_a_single_quote_or_shell_characters() 
     let none = std::ffi::OsStr::new("[]");
     let start = "claude plugin marketplace add ";
     for folder in ["it's", "a;b", "a&b(c)", "plain_1.2-x"] {
-        // The set-up of the_plugin_fix_names_a_repository_with_shell_characters_exactly.
         let r = top.path().join(folder);
         std::fs::create_dir(&r).unwrap();
         common::git(&r, &["init", "--initial-branch=main"]);
@@ -988,10 +953,6 @@ fn the_plugin_fix_quotes_a_repository_with_a_single_quote_or_shell_characters() 
         }
     }
 }
-
-// SMALL-20 T1: the quoting branches of SMALL-19 that no test ran. No
-// PowerShell runs here, so its lines are compared with the text the rule
-// gives: single quotes, each `'` (and each typographic single quote) doubled.
 
 #[cfg(unix)]
 #[test]
@@ -1069,8 +1030,6 @@ fn the_powershell_remove_line_doubles_the_typographic_single_quotes() {
     let v = doctor_with(&f, f.repo.path(), "powershell", &[("THOTH_HOME", home.as_os_str())]);
     let config = &items(&v)["config"];
     assert_eq!(config["status"], "warn", "{config}");
-    // The temporary folder holds no quote; V's `'` and the four after it
-    // are each written twice.
     let want = format!(
         "Remove-Item '{}/v$HOME`touch MARK`''q\u{2018}\u{2018}\u{2019}\u{2019}\u{201A}\u{201A}\u{201B}\u{201B}/config.json'",
         top.path().display()
@@ -1078,13 +1037,6 @@ fn the_powershell_remove_line_doubles_the_typographic_single_quotes() {
     assert!(fix(config).contains(&want), "want {want:?} in {config}");
 }
 
-// REVFIX-2 (AC4): one PowerShell rule for every value a fix line quotes. No
-// PowerShell runs here, so its lines are compared with the text the rule gives.
-
-/// REVFIX-2 (AC4 a): under PowerShell the `Remove-Item` lines of a broken
-/// config.json and secrets.json and the `$env:Path` line of a missing check
-/// program single-quote a folder holding a typographic double quote, which
-/// ends a double-quoted PowerShell string; the bash lines stay as they were.
 #[cfg(unix)]
 #[test]
 fn the_powershell_fix_lines_single_quote_a_value_with_a_typographic_double_quote() {
@@ -1092,9 +1044,6 @@ fn the_powershell_fix_lines_single_quote_a_value_with_a_typographic_double_quote
     for piece in ["\u{201C}q\u{201D}x", "\u{201E}qx"] {
         let f = common::fixture();
         let top = tempfile::tempdir().unwrap();
-        // A THOTH_HOME of that name, with the approved check of a missing
-        // program (the set-up of add_missing_program_check), then a broken
-        // config.json and a broken secrets.json.
         let home = top.path().join(format!("home{piece}"));
         std::fs::create_dir(&home).unwrap();
         for args in [
@@ -1106,8 +1055,6 @@ fn the_powershell_fix_lines_single_quote_a_value_with_a_typographic_double_quote
         }
         std::fs::write(home.join("config.json"), "broken").unwrap();
         std::fs::write(home.join("secrets.json"), "broken").unwrap();
-        // A HOME of that name whose .cargo/bin holds the missing program (the
-        // set-up of the_powershell_path_fix_takes_a_folder_with_shell_characters_literally).
         let user = top.path().join(format!("user{piece}"));
         let bin = user.join(".cargo").join("bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -1140,9 +1087,6 @@ fn the_powershell_fix_lines_single_quote_a_value_with_a_typographic_double_quote
     }
 }
 
-/// REVFIX-2 (AC4 b, SMALL-21's reviewer's request): under PowerShell the
-/// plugin source is single-quoted when it holds a typographic double quote,
-/// and double-quoted when it holds only white space.
 #[cfg(unix)]
 #[test]
 fn the_plugin_fix_under_powershell_single_quotes_a_source_with_a_typographic_double_quote() {
@@ -1151,7 +1095,6 @@ fn the_plugin_fix_under_powershell_single_quotes_a_source_with_a_typographic_dou
     let none = std::ffi::OsStr::new("[]");
     let start = "claude plugin marketplace add ";
     for (folder, single) in [("my \u{201C}q\u{201D} repo", true), ("my repo", false)] {
-        // The set-up of the_plugin_fix_names_a_repository_with_shell_characters_exactly.
         let r = top.path().join(folder);
         std::fs::create_dir(&r).unwrap();
         common::git(&r, &["init", "--initial-branch=main"]);

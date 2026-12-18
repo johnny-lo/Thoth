@@ -1,10 +1,3 @@
-//! IMP-C6: `thoth recommend --json` keeps the failed refreshes out of stderr
-//! (the document already reports them), and `--compact` (MCP `compact`)
-//! sends a smaller document: each model keeps only `model`, `names` and
-//! `no_effort`, and `usage_other_models` is empty. Always the fakes and a
-//! temporary THOTH_HOME; the score caches and the usage history (a shared
-//! records file) are written by the test; nothing reaches a network.
-
 mod common;
 
 use common::Fixture;
@@ -20,9 +13,6 @@ fn now() -> String {
     time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).unwrap()
 }
 
-/// init, a claude-code and a codex account, the three score caches (all
-/// fresh, so no automatic refresh is due), and a shared records file with
-/// codex-a runs on a listed model and on a model gone from the list.
 fn fixture() -> Fixture {
     let f = common::fixture();
     f.cmd().arg("init").assert().success();
@@ -66,8 +56,6 @@ fn fixture() -> Fixture {
         .to_string(),
     )
     .unwrap();
-    // The usage history: shared-folder lines, the way tests/recommend_facts.rs
-    // writes another computer's runs.
     let dir = f.home_path().join("records");
     fs::create_dir_all(&dir).unwrap();
     let line = |run: &str, model: &str| {
@@ -116,14 +104,12 @@ fn ids(v: &Value) -> Vec<String> {
     v["candidates"].as_array().unwrap().iter().map(|c| c["profile_id"].as_str().unwrap().to_string()).collect()
 }
 
-/// AC6: the compact document against the full one.
 #[test]
 fn compact_keeps_every_key_and_candidate_and_trims_the_model_detail() {
     let f = fixture();
     let full = recommend_json(&f, &[]);
     let compact = recommend_json(&f, &["--compact"]);
 
-    // The fixture really has the detail --compact drops.
     let codex = full["candidates"].as_array().unwrap().iter().find(|c| c["profile_id"] == "codex-a").unwrap();
     let luna = codex["models"].as_array().unwrap().iter().find(|m| m["model"] == CODEX_MODEL).unwrap();
     assert_eq!(luna["usage"].as_array().unwrap().len(), 1, "{full}");
@@ -162,21 +148,17 @@ fn compact_keeps_every_key_and_candidate_and_trims_the_model_detail() {
     }
     assert!(compact.to_string().len() < full.to_string().len());
 
-    // --compact with --tables is refused, naming both flags.
     let out = recommend(&f, &["--compact", "--tables", "--json"]);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("--compact") && stderr.contains("--tables"), "{stderr}");
 
-    // Without --json, --compact changes nothing.
     let plain = recommend(&f, &[]);
     let plain_compact = recommend(&f, &["--compact"]);
     assert!(plain.status.success() && plain_compact.status.success());
     assert_eq!(String::from_utf8_lossy(&plain_compact.stdout), String::from_utf8_lossy(&plain.stdout));
 }
 
-/// The fixture with AI Stupid Level's cache two days old, so the automatic
-/// refresh is due; the test points its source at a file that does not exist.
 fn failing_score_fixture() -> Fixture {
     let f = fixture();
     let old = (time::OffsetDateTime::now_utc() - time::Duration::hours(48))
@@ -191,9 +173,6 @@ fn failing_score_fixture() -> Fixture {
     f
 }
 
-/// AC5: a failing automatic score refresh with --json: stdout then stderr,
-/// as a shell that merges the two streams would show them, is one document,
-/// and that document reports the failure.
 #[test]
 fn a_failed_score_refresh_leaves_stdout_and_stderr_one_json_document() {
     let f = failing_score_fixture();
@@ -210,8 +189,6 @@ fn a_failed_score_refresh_leaves_stdout_and_stderr_one_json_document() {
         .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&merged)));
     assert_eq!(v["score_refresh"]["failed"][0]["source"], "AI Stupid Level", "{v}");
 
-    // Without --json the warning is still on stderr (a fixture of its own:
-    // the failed source is in its back-off after the first call).
     let f = failing_score_fixture();
     let out = f
         .cmd()
@@ -271,8 +248,6 @@ impl Drop for Server {
     }
 }
 
-/// AC7: with `compact` true, a server whose limit is between the compact and
-/// the full document's sizes returns the compact document inline.
 #[test]
 fn the_mcp_compact_parameter_fits_under_a_limit_the_full_document_does_not() {
     let f = fixture();

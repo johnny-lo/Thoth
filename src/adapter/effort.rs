@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-/// The effort levels, from least to most reasoning.
 pub const EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max", "ultra"];
 
 pub fn parse_level(text: &str) -> Result<String, String> {
@@ -33,18 +32,8 @@ pub fn supported_levels(harness: &str, model: &str, config_dir: &Path) -> Suppor
     }
 }
 
-/// AGY-1: the levels agy's own `--effort` takes (`agy --help`: `low|medium|
-/// high|xhigh|max`; `ultra` is not among them, so the downgrade rule lowers
-/// it to `max`).
 const AGY_EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
-/// AGY-1: the level an agy model name carries itself. `agy models` lists
-/// effort variants as names ending in `-low`, `-medium`, `-high`, `-xhigh` or
-/// `-max` (`gemini-3.8-flash-high`); such a name is already one effort, and
-/// giving agy `--effort` as well fails with `--model X conflicts with
-/// --effort=Y`. The suffix is read after trimming, without regard to letter
-/// case; the level is returned in lower case. `None` for every other name
-/// (`claude-sonnet-4-6`) and for every other harness.
 pub fn carried_level(harness: &str, model: &str) -> Option<String> {
     if harness != "antigravity" {
         return None;
@@ -56,8 +45,6 @@ pub fn carried_level(harness: &str, model: &str) -> Option<String> {
         .map(|level| (*level).to_string())
 }
 
-/// AGY-1: a name that carries its level supports exactly that one; any other
-/// name takes the five levels agy's flag accepts.
 fn antigravity_levels(model: &str) -> SupportedLevels {
     match carried_level("antigravity", model) {
         Some(level) => SupportedLevels::Levels(vec![level]),
@@ -152,10 +139,6 @@ pub fn resolve(
 ) -> EffortResolution {
     let requested = requested.map(str::to_string);
     let Some(requested_level) = requested.clone() else {
-        // AGY-1: nothing asked for, but an agy name that carries its level
-        // is that level; it is recorded as sent (the launch adds no flag,
-        // see `antigravity::build_command`) with a note saying where it
-        // came from.
         if let Some(level) = carried_level(harness, model) {
             return EffortResolution {
                 requested,
@@ -210,17 +193,11 @@ pub fn launch_args(harness: &str, sent: Option<&str>) -> Vec<String> {
     match harness {
         "claude-code" => vec!["--effort".to_string(), sent.to_string()],
         "codex" => vec!["-c".to_string(), format!("model_reasoning_effort=\"{sent}\"")],
-        // AGY-1: agy's own flag; `antigravity::build_command` leaves it out
-        // when the model name already carries the level.
         "antigravity" => vec!["--effort".to_string(), sent.to_string()],
         _ => Vec::new(),
     }
 }
 
-/// SMALL-9b: the wall-clock limit, in seconds, of a launch given no
-/// `--timeout`, by the effort actually sent (after lowering; `None` for a
-/// model without an effort setting). The one table: `status`'s timeout next
-/// step reads it too.
 pub fn default_timeout_secs(sent: Option<&str>) -> u64 {
     match sent {
         Some("high") => 3 * 3600,
@@ -361,7 +338,6 @@ mod tests {
         assert_eq!(launch_args("other", Some("high")), Vec::<String>::new());
     }
 
-    /// AGY-1 (AC4): a name ending in one of agy's five levels carries it.
     #[test]
     fn carried_level_reads_only_an_agy_level_suffix() {
         assert_eq!(carried_level("antigravity", "gemini-3.8-flash-high").as_deref(), Some("high"));
@@ -372,13 +348,10 @@ mod tests {
         for model in ["claude-sonnet-4-6", "claude-opus-4-6-thinking", "flash-ultra", "high", "low-x", ""] {
             assert_eq!(carried_level("antigravity", model), None, "{model}");
         }
-        // only agy names carry a level; a Claude or codex name never does
         assert_eq!(carried_level("claude-code", "claude-sonnet-4-6-high"), None);
         assert_eq!(carried_level("codex", "gpt-5.6-luna-low"), None);
     }
 
-    /// AGY-1 (AC4): a carried level is the only supported one; a bare name
-    /// takes agy's five.
     #[test]
     fn supported_levels_covers_antigravity_rules() {
         assert_eq!(supported_levels("antigravity", "gemini-3.8-flash-high", Path::new(".")), levels(&["high"]));
@@ -390,8 +363,6 @@ mod tests {
         assert_eq!(supported_levels("antigravity", "", Path::new(".")), levels(&["low", "medium", "high", "xhigh", "max"]));
     }
 
-    /// AGY-1 (AC4): the existing downgrade rule against `Levels([one])`, the
-    /// carried level when nothing was asked for, and `ultra` lowered to `max`.
     #[test]
     fn resolve_applies_antigravity_rules() {
         let dir = tempdir().unwrap();
@@ -414,11 +385,8 @@ mod tests {
         let ultra = resolve("antigravity", "claude-sonnet-4-6", dir.path(), Some("ultra"));
         assert_eq!(ultra.sent.as_deref(), Some("max"));
         assert!(ultra.note.as_deref().unwrap().contains("ultra is not supported by claude-sonnet-4-6"), "{ultra:?}");
-        // nothing asked for and nothing carried: nothing sent, no note (the
-        // launch commands refuse this case before it gets here)
         assert_eq!(resolve("antigravity", "claude-sonnet-4-6", dir.path(), None),
             EffortResolution { requested: None, sent: None, note: None });
-        // the other harnesses are untouched by the carried-level branch
         assert_eq!(resolve("claude-code", "claude-sonnet-4-6-high", dir.path(), None),
             EffortResolution { requested: None, sent: None, note: None });
     }
@@ -453,8 +421,6 @@ mod tests {
         let mixed = parse_launch(r#"{"launch":{"effort":"High","effort_requested":""}}"#).unwrap();
         assert_eq!(mixed.effort, Some("high".to_string()));
         assert_eq!(mixed.effort_requested, None);
-        // an older run's launch keys (S3-8's `reasons` and the three flags)
-        // are still read; only the effort fields are kept
         let kept = parse_launch(
             r#"{"launch":{"effort":"high","profile_auto":true,"model_auto":false,"effort_auto":true,"reasons":["x"]}}"#,
         )

@@ -1,8 +1,32 @@
+macro_rules! codex_windows_encoding_text {
+    () => {
+        "Encoding on Windows: in this setup your commands run in Windows PowerShell 5.1 in ConstrainedLanguage mode on a console that uses the system code page, not UTF-8, and setting [Console]::OutputEncoding has failed there, so non-ASCII text that PowerShell itself prints, Chinese included, has come back garbled: Get-Content, cat, type and gc with or without -Encoding UTF8, Select-String, Get-ChildItem listings, a program's output piped into a cmdlet or stored in a variable, and PowerShell's own error messages. Read files with rg -n '^' FILE (the whole file with line numbers) or rg -n -C N PATTERN FILE, and history with git show, git diff or git log, each as the only or last command of its pipeline with nothing piped after it: what rg and git print directly has come back intact. In a garbled PowerShell error the CategoryInfo and FullyQualifiedErrorId lines are still in English."
+    };
+}
+
 pub mod antigravity;
 pub mod claude_code;
 pub mod codex;
 pub mod demo;
 pub mod effort;
+
+pub const CODEX_WINDOWS_ENCODING_NOTE: &str = codex_windows_encoding_text!();
+
+pub fn codex_windows_encoding_paragraph() -> String {
+    if cfg!(windows) {
+        format!("{CODEX_WINDOWS_ENCODING_NOTE}\n\n")
+    } else {
+        String::new()
+    }
+}
+
+pub fn codex_read_command_phrase(unix: &'static str, windows: &'static str) -> &'static str {
+    if cfg!(windows) {
+        windows
+    } else {
+        unix
+    }
+}
 
 use crate::config::Paths;
 use crate::db::state;
@@ -10,48 +34,23 @@ use anyhow::Result;
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 
-/// Everything the adapter needs to build one harness invocation.
 pub struct LaunchRequest<'a> {
     pub prompt: String,
     pub model: &'a str,
-    /// Pre-generated uuid v4 handed to `--session-id` on a fresh run.
     pub session_id: &'a str,
-    /// When set, the run is a resume: `--resume <id>` replaces `--session-id`.
     pub resume_session_id: Option<&'a str>,
     pub allowed_tools: &'a str,
     pub config_dir: &'a str,
     pub cwd: PathBuf,
-    /// brief §4: the per-run `hooks-settings.json` handed to `--settings`.
-    /// `None` for a run that is not hooked (a reviewer run — Open question 4).
     pub settings_path: Option<PathBuf>,
-    /// Extra environment for the child, appended after `CLAUDE_CONFIG_DIR`:
-    /// `THOTH_RUN_ID`, `THOTH_EXE`, and for hooked runs
-    /// `THOTH_INBOX_DIR`.
     pub extra_env: Vec<(String, String)>,
-    /// A reviewer run that reads the review packet
-    /// (`HarnessAdapter::reads_review_packet`): its verdict is the final
-    /// message, shaped by `schema`. Codex writes it to `output` itself (scope
-    /// §2.4, E3b); an adapter without an output-file flag leaves `output` to
-    /// `HarnessAdapter::write_review_output`. `None` for every other run;
-    /// Claude Code ignores it.
     pub review_output: Option<ReviewOutput>,
-    /// The run's wall-clock limit in seconds (`runs.timeout_seconds`). Only
-    /// agy uses it, to size its own `--print-timeout` above this one.
     pub timeout_seconds: i64,
-    /// The effort level actually sent (`effort::resolve`'s `sent`), or `None`
-    /// to leave the harness default alone.
     pub effort: Option<String>,
-    /// A worker or source-check reviewer of a research task (`spec::is_research_task` on the
-    /// run's spec copy); always `false` for a spec reviewer. Codex reads it,
-    /// to enable web search (and the worker sandbox's network), and Claude Code for a reviewer's
-    /// `--tools`; otherwise Claude Code and agy get their web tools through `runs.allowed_tools`.
     pub research: bool,
     pub reviewer: bool,
 }
 
-/// The comma-separated tool `list` with `extra` appended, skipping any already
-/// present (compared after trimming). An empty `list` stays empty: it means
-/// "no tool lock" to Claude Code, so it must never become "only these".
 pub fn with_tools(list: &str, extra: &[&str]) -> String {
     if list.is_empty() {
         return String::new();
@@ -66,16 +65,18 @@ pub fn with_tools(list: &str, extra: &[&str]) -> String {
     out
 }
 
-/// Source checking deliberately has no diff, evidence index or acceptance
-/// criteria rules: the independent judgement is about each cited page.
 pub fn source_check_prompt(
     task_id: &str,
     harness: &str,
     sources: &[crate::review_json::SourceToCheck],
 ) -> String {
+    let encoding = if harness == "codex" { codex_windows_encoding_paragraph() } else { String::new() };
     let (open, output) = match harness {
         "codex" => (
-            "Use web_search to open each URL. For file:// URLs, use cat to read the local path.",
+            codex_read_command_phrase(
+                "Use web_search to open each URL. For file:// URLs, use cat to read the local path.",
+                "Use web_search to open each URL. For file:// URLs, read the local path with rg -n '^' followed by the path.",
+            ),
             "Your final message is the source-check document, constrained by --output-schema.".to_string(),
         ),
         "antigravity" => (
@@ -98,12 +99,14 @@ pub fn source_check_prompt(
          unreachable: the page cannot be opened, times out, or requires login.\n\
          Give a nonblank reason for every not_supported or unreachable judgement.\n\n\
          ## Sources to check\n{}\n\n\
-         ## Output\n{output}\n\
+         {encoding}## Output\n{output}\n\
          Use this shape (no criteria):\n\
          {{\"verdict\":\"PASS\",\"findings\":{{\"sources\":[{{\"id\":\"S1\",\"url\":\"...\",\"verdict\":\"supported\",\"reason\":\"\"}}],\"extra_findings\":[]}}}}\n\
          Judge each listed id exactly once; do not add ids. Copy its url back unchanged.\n\
          Verdict: any not_supported means REJECT; otherwise any unreachable means UNVERIFIED; otherwise all supported means PASS.\n\
-         extra_findings use severity, note, evidence, fix_size and category.\n{}",
+         extra_findings use severity, note, evidence, fix_size and category.\n\
+         In an extra finding, evidence holds only this task's evidence codes (the letter E and digits, as thoth evidence list names them); you are given none, so leave it [].\n\
+         Refer to a source only by its id and its url copied unchanged. A file:// source is a page like any other: read its local path, judge its quote against claim_text with the same three verdicts (a path that cannot be read is unreachable), and write any place in the file, such as a path with line numbers, in that source's reason or in an extra finding's note, never in evidence.\n{}",
         serde_json::to_string(sources).expect("source list serializes"),
         crate::review_json::source_check_labels_prompt(),
     )
@@ -111,9 +114,7 @@ pub fn source_check_prompt(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewOutput {
-    /// `--output-schema`: the review.json schema, in the run dir.
     pub schema: PathBuf,
-    /// `-o`: `.agent/review.json` in the review worktree.
     pub output: PathBuf,
 }
 
@@ -123,31 +124,19 @@ pub struct CommandPlan {
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
     pub cwd: PathBuf,
-    /// Bytes the runner writes to the child's stdin (then closes it), or
-    /// `None` for a null stdin. Claude and codex take the prompt here so it
-    /// stays off the command line (W3).
     pub stdin: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AuthStatus {
     pub logged_in: bool,
-    /// The CLI itself said this profile is not logged in (FC-1). `false` when
-    /// the check could not run or its answer was unclear, so a network
-    /// failure is never read as a logout.
     pub signed_out: bool,
     pub email: Option<String>,
     pub subscription_type: Option<String>,
     pub config_directory: Option<String>,
-    /// MODELS-1: the models the account can use right now, when the login
-    /// check itself lists them (antigravity's `agy models`). `Some` only
-    /// when logged in and at least one model was read; `None` for the other
-    /// harnesses, whose check says nothing about models.
     pub models: Option<Vec<ModelEntry>>,
 }
 
-/// One model an account can use: the id a launch passes and the name the
-/// CLI shows for it (MODELS-1). Stored on the profile row as JSON.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ModelEntry {
     pub model: String,
@@ -159,57 +148,27 @@ pub struct ResultEvent {
     pub session_id: Option<String>,
     pub is_error: bool,
     pub subtype: Option<String>,
-    /// The `result` field: the harness's final text, or its error message.
     pub text: Option<String>,
-    /// `api_error_status` stringified, because the real field is a number or null.
     pub api_error_status: Option<String>,
-    /// Claude Code's structured error names (MODELS-1): the result line's
-    /// `api_error` (`usage_limit_reached`, `model_requires_usage_credits`,
-    /// ...) and `api_error_code` (`credits_required`, ...). `None` when the
-    /// line has none, and always `None` for the other harnesses.
     pub api_error: Option<String>,
     pub api_error_code: Option<String>,
     pub input_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
-    /// Tokens read from the prompt cache (DT-1). Claude's `input_tokens`
-    /// excludes them; codex's includes them.
     pub cache_read_tokens: Option<i64>,
-    /// Tokens written to the prompt cache (DT-1); `None` where the harness
-    /// reports no such kind (antigravity).
     pub cache_write_tokens: Option<i64>,
-    /// Thinking / reasoning tokens (DT-1), a subset of `output_tokens`.
     pub reasoning_tokens: Option<i64>,
-    /// Every token of the usage once: `input + output` for codex and
-    /// antigravity (their input already holds the cached part), plus the two
-    /// cache kinds for Claude. `None` when both `input_tokens` and
-    /// `output_tokens` are.
     pub total_tokens: Option<i64>,
-    /// The usage covers the whole thread / conversation so far (codex,
-    /// antigravity): a later result replaces an earlier one. `false` (Claude):
-    /// it covers only the turn that produced this result, so results add up.
     pub usage_cumulative: bool,
-    /// `modelUsage` as (model id, output tokens), sorted by model id. `None`
-    /// when the result event has no `modelUsage` object.
     pub model_usage: Option<Vec<(String, i64)>>,
-    /// `subagent_stats.spawned`; `None` when the event does not carry it.
     pub subagents_spawned: Option<i64>,
-    /// The harness's own error named a usage limit in a form
-    /// `looks_like_quota` does not cover (codex's `usage_limit_reached`,
-    /// `UsageLimitExceeded`). Never set by the Claude Code parser.
     pub quota: bool,
-    /// Antigravity's `result.structured_output`: the object a `--json-schema`
-    /// run answered with (scope §1 E7). `None` for every other harness.
     pub structured_output: Option<serde_json::Value>,
 }
 
-/// One quota window from Claude Code's `rate_limit_event`
-/// (`rate_limit_info.unifiedWindows.<name>`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RateLimitWindow {
-    /// The key, as the harness wrote it (`five_hour`, `seven_day`, ...).
     pub name: String,
     pub utilization: f64,
-    /// `resetsAt`, epoch seconds.
     pub resets_at: Option<i64>,
 }
 
@@ -219,22 +178,19 @@ pub enum StreamEvent {
         session_id: Option<String>,
         model: Option<String>,
         cwd: Option<String>,
-        /// AGY-1 (AC3): the tool names the harness reported on its init line,
-        /// as written. Antigravity reads `init.tools` (see
-        /// `antigravity::init_tools`); Claude Code and codex report none.
-        /// Recorded on `harness_init`, never used to decide anything.
         tools: Option<Vec<String>>,
     },
     Assistant {
         session_id: Option<String>,
+        main_model_call: bool,
+        input_tokens: Option<i64>,
+        cache_creation_input_tokens: Option<i64>,
+        cache_read_input_tokens: Option<i64>,
     },
     RateLimitWarning {
         rate_limit_type: Option<String>,
         utilization: Option<f64>,
         resets_at: Option<i64>,
-        /// Every entry of `rate_limit_info.unifiedWindows` that has a
-        /// `utilization`, keyed by name as the harness reported it; empty
-        /// when the event has no `unifiedWindows`.
         windows: Vec<RateLimitWindow>,
     },
     ApiRetry {
@@ -244,10 +200,7 @@ pub enum StreamEvent {
         error_status: Option<i64>,
     },
     Result(ResultEvent),
-    /// A harness error outside the final result (codex's top-level `error`
-    /// event). It stands in for the result only when no result line follows.
     HarnessError(ResultEvent),
-    /// Codex: one finished shell command, with its real exit code.
     CommandCompleted {
         item_id: Option<String>,
         command: String,
@@ -255,8 +208,6 @@ pub enum StreamEvent {
         exit_code: Option<i64>,
         status: Option<String>,
     },
-    /// Antigravity: a tool step. The runner task will turn completed commands
-    /// into evidence and correlate their exit codes with the transcript.
     ToolStep {
         step_index: i64,
         tool_name: String,
@@ -264,22 +215,17 @@ pub enum StreamEvent {
         command: Option<String>,
         output: Option<String>,
     },
-    /// Antigravity: per-step usage, used by the forthcoming runner support.
     StepUsage {
         step_index: i64,
         output_tokens: i64,
+        input_tokens: Option<i64>,
+        cache_read_tokens: Option<i64>,
     },
-    /// Codex: any other `item.*` event, kept so the runner can count item
-    /// kinds a locked-down worker should never produce.
     Item {
         id: Option<String>,
         item_type: String,
     },
     Other {
-        // Only `unknown_and_broken_lines_do_not_panic` reads this. The runner
-        // deliberately ignores non-signal lines (`user`, `thinking_tokens`,
-        // `hook_started`, ...) after teeing them to stream.jsonl; the field exists
-        // so that test can prove which bucket a line fell into.
         #[allow(dead_code)]
         kind: String,
     },
@@ -291,59 +237,32 @@ pub enum StreamEvent {
 pub trait HarnessAdapter {
     fn build_command(&self, req: &LaunchRequest<'_>) -> CommandPlan;
     fn auth_command(&self, config_dir: &str, cwd: &Path) -> CommandPlan;
-    /// `thoth profile login`: the interactive command that lets a person log
-    /// in to this harness in their own terminal, for `config_dir`.
     fn login_command(&self, config_dir: &str, cwd: &Path) -> CommandPlan;
     fn parse_auth_status(&self, stdout: &str) -> Result<AuthStatus>;
-    /// DEMO-1: the login check's answer when the harness needs no program to
-    /// give one (the demo harness: always logged in); `None` runs
-    /// `auth_command`.
     fn auth_without_program(&self) -> Option<AuthStatus> {
         None
     }
-    /// The whole answer of the auth command. Claude Code reports JSON on
-    /// stdout; codex reports through its exit code and a line of text.
     fn parse_auth_output(&self, _success: bool, stdout: &str, _stderr: &str) -> Result<AuthStatus> {
         self.parse_auth_status(stdout)
     }
     fn parse_stream_line(&self, line: &str) -> StreamEvent;
 
-    /// `dispatch`, `review start`, `spec review start` and `resume`: refuse a
-    /// model this harness cannot run, before anything is written.
-    /// `known_models` is the text the refusal lists as what to pass instead
-    /// (`model_list::known_models_text`): the account's stored list, or a
-    /// sentence saying none is stored.
     fn check_model(&self, _profile_id: &str, _model: &str, _known_models: &str) -> Result<()> {
         Ok(())
     }
-    /// What `runs.allowed_tools` holds for an implementer run dispatched
-    /// with `--allowed-tools given`. `research` is whether the task is a
-    /// research task (`spec::is_research_task`), the only kind whose worker
-    /// gets this harness's web tools.
     fn implementer_allowed_tools(&self, given: &str, research: bool) -> String;
-    /// What `runs.allowed_tools` holds for a reviewer run, given the
-    /// Claude Code reviewer's list.
-    fn reviewer_allowed_tools(&self, default: &str, _research: bool, _thoth_exe: &str) -> String {
+    fn reviewer_allowed_tools(&self, default: &str, _research: bool, _thoth_exe: &str, _worktree: &Path) -> String {
         default.to_string()
     }
-    /// Whether a worker run's commands arrive through `thoth hook` and
-    /// the run's inbox (Claude Code), rather than on the stream.
     fn hooks_through_inbox(&self) -> bool {
         false
     }
-    /// Whether the harness names its own session once the run has started,
-    /// so a fresh run has no session id to pre-generate or record at launch.
     fn names_session_late(&self) -> bool {
         false
     }
-    /// Whether a reviewer run gets its input as files (`.agent/review-input/`)
-    /// and answers with a schema-constrained final message.
     fn reads_review_packet(&self) -> bool {
         false
     }
-    /// The reviewer's prompt. The default is Claude Code's, whose reviewer
-    /// reads the evidence through `thoth evidence show`. `protected_changes`
-    /// is one line per protected file the candidate changed (P7-2).
     #[allow(clippy::too_many_arguments)]
     fn build_review_prompt(
         &self,
@@ -369,8 +288,6 @@ pub trait HarnessAdapter {
             protected_changes,
         )
     }
-    /// A spec reviewer's prompt (SR-2; SR-3: in the run's `mode`). The
-    /// default is Claude Code's, which writes `.agent/spec-review.json` itself.
     fn build_spec_review_prompt(
         &self,
         task_id: &str,
@@ -386,29 +303,17 @@ pub trait HarnessAdapter {
             mode,
         )
     }
-    /// Runs once before the harness is launched (fresh or resumed), after
-    /// the run dir exists. Anything it writes goes into the run's worktree.
     fn prepare_launch(&self, _run: &state::Run, _run_dir: &Path, _thoth_exe: &Path) -> Result<()> {
         Ok(())
     }
-    /// A reviewer run that settled cleanly: write its verdict to `path`
-    /// (`.agent/review.json`) from the result line, for an adapter whose
-    /// harness cannot write the file itself. Best-effort; a missing file
-    /// becomes `review_invalid` in the unchanged ingest. AGYOUT-1: `Some`
-    /// is the reason that ingest gives when it finds no file, in place of
-    /// its read error (the result held no document at all).
     fn write_review_output(&self, _path: &Path, _result: Option<&ResultEvent>, _run_dir: &Path) -> Option<String> {
         None
     }
-    /// The per-launch state the runner feeds while the stream is read.
-    /// `resume_session` is the session a resumed run continues.
     fn launch_hooks(&self, _run: &state::Run, _resume_session: Option<&str>) -> Box<dyn LaunchHooks> {
         Box::new(NoLaunchHooks)
     }
 }
 
-/// Where one run keeps its files and evidence: what the runner's own
-/// recording and a launch's hooks both need besides the DB connection.
 pub struct RunPlace<'a> {
     pub paths: &'a Paths,
     pub repo_id: &'a str,
@@ -416,19 +321,11 @@ pub struct RunPlace<'a> {
     pub worktree: PathBuf,
 }
 
-/// What a harness adds to the runner while one launch's stream is read.
-/// Every method defaults to doing nothing.
 pub trait LaunchHooks {
-    /// The stream named the run's session.
     fn on_session(&mut self, _session_id: &str) {}
-    /// A stream event the runner itself does not act on.
     fn on_event(&mut self, _event: &StreamEvent) {}
-    /// The result line, before the runner reads its usage.
     fn on_result(&mut self, _result: &mut ResultEvent, _requested_model: &str) {}
-    /// Extra keys for the `run_usage` detail.
     fn extend_usage(&self, _usage: &mut serde_json::Value) {}
-    /// Offered the `run_usage` detail and subagent count: returns them to be
-    /// written now, or `None` after keeping them for `after_stream`.
     fn hold_usage(
         &mut self,
         usage: serde_json::Value,
@@ -436,9 +333,6 @@ pub trait LaunchHooks {
     ) -> Option<(serde_json::Value, Option<i64>)> {
         Some((usage, subagents))
     }
-    /// Records the commands whose outcome is now known; with `last` (the
-    /// stream has ended) every remaining one too. Returns the evidence rows
-    /// written.
     fn settle_commands(
         &mut self,
         _conn: &Connection,
@@ -449,25 +343,17 @@ pub trait LaunchHooks {
     ) -> u64 {
         0
     }
-    /// The stream has ended (or the runner is giving up on it): write
-    /// whatever was held back.
     fn after_stream(&mut self, _conn: &Connection, _run: &state::Run, _place: &RunPlace<'_>) {}
 }
 
-/// The hooks of a harness that adds nothing.
 pub struct NoLaunchHooks;
 
 impl LaunchHooks for NoLaunchHooks {}
 
-/// `profiles.harness` values the runner can launch.
 pub const HARNESS_CLAUDE_CODE: &str = "claude-code";
 pub const HARNESS_CODEX: &str = "codex";
 
-/// The sections every code review prompt ends with, after the harness's own
-/// review prompt, for every harness: REV-3's `required_checks` section (as
-/// the caller built it), MEAS-1's `## Previous rejection to mark` for
-/// `prior` (`None` when Thoth could not work it out; `mask` masks each
-/// note), and in edit mode RFIX-1's section on attaching a fix.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn code_review_sections(
     harness: &str,
     required_checks: &str,
@@ -475,24 +361,32 @@ pub fn code_review_sections(
     mode: crate::spec_edits::ReviewMode,
     mask: &mut dyn FnMut(&str) -> String,
 ) -> String {
+    code_review_sections_with_round(harness, required_checks, prior, None, mode, mask)
+}
+
+pub fn code_review_sections_with_round(
+    harness: &str,
+    required_checks: &str,
+    prior: Option<&crate::prior_rejection::Target>,
+    round: Option<&str>,
+    mode: crate::spec_edits::ReviewMode,
+    mask: &mut dyn FnMut(&str) -> String,
+) -> String {
     let mut s = required_checks.to_string();
     s.push_str(&crate::prior_rejection::prompt_section(prior, mask));
+    s.push_str(round.unwrap_or_default());
     if mode == crate::spec_edits::ReviewMode::Edit {
         s.push_str(&crate::review_fix_edits::edit_prompt_section(harness == HARNESS_CLAUDE_CODE));
     }
     s
 }
 
-/// One harness the runner can launch.
 pub struct Harness {
-    /// The `profiles.harness` value.
     pub name: &'static str,
     pub adapter: fn() -> Box<dyn HarnessAdapter>,
-    /// The executable a run launches, as recorded in `runs.harness_bin`.
     pub bin: fn() -> String,
 }
 
-/// Every supported harness, in the order messages list them.
 pub const HARNESSES: &[Harness] = &[
     Harness {
         name: HARNESS_CLAUDE_CODE,
@@ -507,17 +401,12 @@ pub const HARNESSES: &[Harness] = &[
     antigravity::HARNESS,
 ];
 
-/// DEMO-1: harnesses the runner can launch that `profile add` accepts only
-/// where they belong (the demo harness: a state directory `thoth demo`
-/// made), so they are not named among the supported ones.
 pub const BUILT_IN_HARNESSES: &[Harness] = &[demo::HARNESS];
 
 fn find_harness(harness: &str) -> Option<&'static Harness> {
     HARNESSES.iter().chain(BUILT_IN_HARNESSES).find(|h| h.name == harness)
 }
 
-/// The adapter for a profile's harness. Anything unlisted is Claude Code:
-/// `profile add`, `dispatch` and `review start` refuse other values first.
 pub fn for_harness(harness: &str) -> Box<dyn HarnessAdapter> {
     match find_harness(harness) {
         Some(h) => (h.adapter)(),
@@ -525,12 +414,6 @@ pub fn for_harness(harness: &str) -> Box<dyn HarnessAdapter> {
     }
 }
 
-/// The executable a run on `harness` launches, as recorded in `runs.harness_bin`.
-///
-/// The program after Windows shim resolution (e.g. the full path of
-/// `node.exe`), since that is what actually starts. A resolution error is not
-/// raised here: the runner hits the same error before spawning and settles
-/// the run with it, so the raw value is recorded.
 pub fn harness_bin(harness: &str) -> String {
     let raw = match find_harness(harness) {
         Some(h) => (h.bin)(),
@@ -542,25 +425,6 @@ pub fn harness_bin(harness: &str) -> String {
     }
 }
 
-/// Brief section 2.5 specifies the pattern
-/// `(?i)rate.?limit|usage limit|429|quota|overloaded`. Phase 1's dependency list
-/// has no regex crate, so this is a literal expansion rather than a translation:
-/// the `rate.?limit` branch covers the four separators that actually occur
-/// (space, `-`, `_`, `.`) plus the unseparated form, where the regex's `.` would
-/// match any single character. Anything exotic like `rate/limit` falls through to
-/// the `429` / `quota` branches in practice, and if a real sample ever shows a
-/// separator not listed here, add it here rather than reaching for the regex
-/// crate.
-///
-/// (FC-1: `overloaded` moved to `TRANSIENT_MARKERS`. A busy service is not a
-/// used-up quota, and parking a profile that still has quota made `recommend`
-/// skip it.)
-///
-/// Note the cost of the spec's `429` branch, kept deliberately: it is a bare
-/// substring test, so an error message that merely contains "429" (a line number,
-/// part of a hash) classifies the run as a quota interruption and parks an
-/// otherwise healthy profile at `rate_limited`. `thoth profile check` is the
-/// one-command way back, which is why that command exists.
 pub fn looks_like_quota(text: &str) -> bool {
     let t = text.to_lowercase();
     t.contains("ratelimit")
@@ -573,23 +437,6 @@ pub fn looks_like_quota(text: &str) -> bool {
         || t.contains("quota")
 }
 
-/// Lower-case pieces of a harness error that mean a temporary problem (the
-/// network, a busy service), not a used-up quota or a lost login (FC-1). The
-/// one list: FC-2's automatic retry adds to it here.
-///
-/// - `overloaded`: brief section 2.5's pattern; no recording.
-/// - `there was a network issue`, `tls handshake timeout`, `eligibility check
-///   failed`, `the stream was interrupted`: recorded agy failures
-///   (tests/fixtures/antigravity/fc1-*).
-/// - `stream disconnected before completion`: the codex string H5 names; no
-///   recording.
-/// - `failed to refresh oauth token`: a recorded Claude Code failure
-///   (tests/fixtures/stream-oauth-refresh-failed.jsonl), which itself says it
-///   is usually transient.
-/// - `no capacity available for model`: agy 1.5.14's 503 answer of
-///   2026-11-23 (`Our servers are experiencing high traffic right now ...
-///   (UNAVAILABLE (code 503): No capacity available for model M on the
-///   server)`, exit 3), seen on task 01M82081E1GH5Y8KR7NRYZDVNE.
 pub const TRANSIENT_MARKERS: &[&str] = &[
     "overloaded",
     "there was a network issue",
@@ -601,8 +448,6 @@ pub const TRANSIENT_MARKERS: &[&str] = &[
     "no capacity available for model",
 ];
 
-/// Whether a harness error names a temporary problem: `text`, lower-cased,
-/// contains one of `TRANSIENT_MARKERS`.
 pub fn looks_like_transient(text: &str) -> bool {
     let t = text.to_lowercase();
     TRANSIENT_MARKERS.iter().any(|m| t.contains(m))
@@ -612,11 +457,6 @@ pub fn looks_like_transient(text: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// MEAS-1 (AC3): every code review prompt, for each harness and in
-    /// plain and edit mode, carries `## Previous rejection to mark` after
-    /// `## Required checks not run` and before the edit-mode section; with a
-    /// REJECT to mark it lists its findings and the rules, otherwise it says
-    /// there is nothing to mark.
     #[test]
     fn adapter_code_review_prompts_carry_the_previous_rejection_section() {
         use crate::prior_rejection::{target_from, RecordRef};
@@ -678,20 +518,21 @@ mod tests {
         let codex = codex::CodexAdapter { bin: "codex".into() };
         let agy = antigravity::AntigravityAdapter { bin: "agy".into() };
         let exe = r"C:\tools\thoth.exe";
-        let claude_plain = r#"Read,Glob,Grep,Bash("C:\tools\thoth.exe" evidence show *),Write(./.agent/**),Edit(./.agent/**)"#;
-        assert_eq!(claude.reviewer_allowed_tools(default, false, exe), claude_plain);
-        assert_eq!(claude.reviewer_allowed_tools(default, true, exe), format!("{claude_plain},WebFetch,WebSearch"));
+        let wt = Path::new(r"C:\wt\a1");
+        let claude_plain = r#"Read,Glob,Grep,Bash("C:\tools\thoth.exe" evidence show *),Write(//c/wt/a1/.agent/**),Edit(//c/wt/a1/.agent/**)"#;
+        assert_eq!(claude.reviewer_allowed_tools(default, false, exe, wt), claude_plain);
+        assert_eq!(claude.reviewer_allowed_tools(default, true, exe, wt), format!("{claude_plain},WebFetch,WebSearch"));
         for research in [false, true] {
-            let list = claude.reviewer_allowed_tools(default, research, exe);
+            let list = claude.reviewer_allowed_tools(default, research, exe, wt);
             for bare in ["Bash", "Write", "Edit"] {
                 assert!(!list.split(',').any(|t| t == bare), "{list}");
             }
         }
-        assert_eq!(codex.reviewer_allowed_tools(default, true, exe), default);
-        assert_eq!(codex.reviewer_allowed_tools(default, false, exe), default);
+        assert_eq!(codex.reviewer_allowed_tools(default, true, exe, wt), default);
+        assert_eq!(codex.reviewer_allowed_tools(default, false, exe, wt), default);
         let agy_default = antigravity::AGY_REVIEWER_TOOLS.join(",");
-        assert_eq!(agy.reviewer_allowed_tools(default, false, exe), agy_default);
-        assert_eq!(agy.reviewer_allowed_tools(default, true, exe), format!("{agy_default},search_web,read_url_content"));
+        assert_eq!(agy.reviewer_allowed_tools(default, false, exe, wt), agy_default);
+        assert_eq!(agy.reviewer_allowed_tools(default, true, exe, wt), format!("{agy_default},search_web,read_url_content"));
     }
 
     #[test]
@@ -712,9 +553,6 @@ mod tests {
         }
     }
 
-    /// REV-1 (AC2): the source check lists test_incomplete with the other
-    /// categories and their wording, but keeps its own verdict rule: no
-    /// blocking/advisory marks and no code-review verdict rule.
     #[test]
     fn source_prompts_list_test_incomplete_without_the_blocking_split() {
         use crate::review_json::{FindingClass, CATEGORIES, VERDICT_RULE};
@@ -738,8 +576,6 @@ mod tests {
         }
     }
 
-    /// RES-1a AC2/AC4: what each harness stores in `runs.allowed_tools` for
-    /// an implementer, research task or not.
     #[test]
     fn only_a_research_implementer_gets_its_harness_web_tools() {
         let default = crate::cli::DEFAULT_ALLOWED_TOOLS;
@@ -778,7 +614,6 @@ mod tests {
 
     #[test]
     fn looks_like_quota_covers_every_branch_of_the_spec_pattern() {
-        // brief section 2.5: (?i)rate.?limit|usage limit|429|quota|overloaded
         for s in [
             "Rate limit exceeded",
             "rate-limit hit",
@@ -795,7 +630,6 @@ mod tests {
             "the tool call failed",
             "",
             "limit the rate of change later",
-            // FC-1 (H3): a busy service is transient, not quota.
             "Repeated 529 Overloaded errors",
         ] {
             assert!(!looks_like_quota(s), "should not match: {s}");
@@ -804,10 +638,6 @@ mod tests {
 
     #[test]
     fn looks_like_transient_matches_each_listed_marker_and_nothing_else() {
-        // One sentence per marker, in TRANSIENT_MARKERS order. The four agy
-        // sentences and the Claude one are recordings (AC7's fixtures), the
-        // last one agy 1.5.14's no-capacity answer (AGY-1);
-        // `overloaded` and the codex disconnect are the fakes' synthetic text.
         let sentences = [
             "Repeated 529 Overloaded errors",
             "There was a network issue connecting to the server, please try again.",
@@ -829,6 +659,35 @@ mod tests {
             "Request rejected (429): Claude AI usage limit reached",
         ] {
             assert!(!looks_like_transient(s), "should not match: {s}");
+        }
+    }
+
+    #[test]
+    fn windows_encoding_the_codex_source_checker_names_rg_on_windows_only() {
+        let sources = crate::review_json::sources_to_check(&serde_json::json!({"claims":[
+            {"kind":"research", "text":"claim", "sources":[{"url":"file:///page", "quote":"quote"}]}]}));
+        let sentence = CODEX_WINDOWS_ENCODING_NOTE;
+        assert!(sentence.starts_with("Encoding on Windows: in this setup your commands run in Windows PowerShell 5.1 in ConstrainedLanguage mode"));
+        assert!(sentence.ends_with("the CategoryInfo and FullyQualifiedErrorId lines are still in English."));
+        let codex = source_check_prompt("T1", "codex", &sources);
+        if cfg!(windows) {
+            assert_eq!(codex.matches(sentence).count(), 1, "{codex}");
+            assert!(codex.contains("For file:// URLs, read the local path with rg -n '^' followed by the path."), "{codex}");
+            assert!(!codex.contains("use cat to read the local path"), "{codex}");
+            let at = codex.find(sentence).unwrap();
+            assert!(at < codex.find("\n## Output\n").unwrap(), "{codex}");
+            assert!(codex.find("## Sources to check").unwrap() < at, "{codex}");
+        } else {
+            assert!(!codex.contains("Encoding on Windows"), "{codex}");
+            assert!(codex.contains("For file:// URLs, use cat to read the local path."), "{codex}");
+        }
+        let claude = source_check_prompt("T1", "claude-code", &sources);
+        assert!(claude.contains("For file:// URLs, use Read to read the local path."));
+        let agy = source_check_prompt("T1", "antigravity", &sources);
+        assert!(agy.contains("For file:// URLs, use read_file to read the local path."));
+        for other in [&claude, &agy] {
+            assert!(!other.contains("Encoding on Windows") && !other.contains("ConstrainedLanguage"), "{other}");
+            assert!(!other.contains("rg -n '^'"), "{other}");
         }
     }
 }

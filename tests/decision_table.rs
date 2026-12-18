@@ -1,11 +1,3 @@
-//! DT-5: the decision table (`thoth models`' `thoth_breakdown`). RJ-1 took
-//! the automatic pick that read it out of `recommend` and the launch
-//! commands; what is left checks the table itself. Always the fakes and a
-//! temporary THOTH_HOME; nothing here reaches a network or a real harness.
-//!
-//! The helpers are copies of tests/records.rs's, because those files are not
-//! modules.
-
 mod common;
 
 use common::Fixture;
@@ -26,8 +18,6 @@ fn json_out(c: &mut assert_cmd::Command) -> Value {
     serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap()
 }
 
-// --- copied from tests/records.rs ------------------------------------------------
-
 fn records_dir(f: &Fixture) -> PathBuf {
     let dir = f.home_path().join("records");
     fs::create_dir_all(&dir).unwrap();
@@ -47,7 +37,6 @@ fn set_records(f: &Fixture, dir: &Path, machine: &str) {
         .success();
 }
 
-/// A complete line as another computer would have written it.
 fn remote_line(run_id: &str, machine: &str, profile: &str) -> Value {
     j!({
         "v": 1, "machine": machine, "repo_id": "deadbeef0000", "repo": "Thoth",
@@ -71,14 +60,8 @@ fn write_jsonl(path: &Path, lines: &[String]) {
     fs::write(path, text).unwrap();
 }
 
-// --- this file's own -----------------------------------------------------------
-
 static SEEDS: AtomicUsize = AtomicUsize::new(0);
 
-/// One task labelled `task_type` / `difficulty` with `pass + reject` completed
-/// implementer runs of `profile` / `model` at `effort`, the first `pass`
-/// reviewed PASS and the rest REJECT, each with a reliable `run_quota` of
-/// `points` when given. Returns the run ids.
 #[allow(clippy::too_many_arguments)]
 fn seed_cell(
     f: &Fixture,
@@ -140,7 +123,6 @@ fn models_json(f: &Fixture) -> Value {
     json_out(f.cmd().args(["models", "--json"]))
 }
 
-/// `thoth models --json`'s `thoth_breakdown` of `profile` / `model`.
 fn breakdown(v: &Value, profile: &str, model: &str) -> Vec<Value> {
     v["profiles"]
         .as_array()
@@ -157,8 +139,6 @@ fn breakdown(v: &Value, profile: &str, model: &str) -> Vec<Value> {
         .unwrap()
         .clone()
 }
-
-// (h) ---------------------------------------------------------------------------
 
 #[test]
 fn the_table_counts_runs_not_events() {
@@ -187,13 +167,10 @@ fn the_table_counts_runs_not_events() {
     assert_eq!(groups.len(), 1, "{m}");
     assert_eq!(groups[0]["implementer_runs"], 1, "{m}");
     assert_eq!(groups[0]["reviewed"], 1, "{m}");
-    // RJ-3 (AC10): the JSON has no pass count; `reviewed` still counts runs
     assert!(groups[0].get("pass").is_none(), "{m}");
     assert_eq!(groups[0]["quota_runs"], 1, "{m}");
     assert_eq!(groups[0]["quota_points"], 1.0, "{m}");
 }
-
-// (i) ---------------------------------------------------------------------------
 
 #[test]
 fn remote_lines_feed_the_table() {
@@ -217,18 +194,14 @@ fn remote_lines_feed_the_table() {
     let groups = breakdown(&m, "claude-a", "sonnet");
     assert_eq!(groups.len(), 1, "{m}");
     assert_eq!(groups[0]["reviewed"], 5, "{m}");
-    // RJ-3 (AC10): the JSON has no pass count; `reviewed` still counts runs
     assert!(groups[0].get("pass").is_none(), "{m}");
     assert_eq!(groups[0]["machines"], j!(["other"]), "{m}");
 }
-
-// RJ-3 (AC2) ----------------------------------------------------------------------
 
 #[test]
 fn every_launch_is_a_choice_and_the_recent_ones_without_a_reason_are_counted() {
     let f = init();
     f.add_profile("claude-a");
-    // this computer: one run launched with --reason
     let (task, _) = f.create_task(Fixture::SPEC);
     let d = f.dispatch(
         &task,
@@ -238,7 +211,6 @@ fn every_launch_is_a_choice_and_the_recent_ones_without_a_reason_are_counted() {
     );
     let local = d["run_id"].as_str().unwrap().to_string();
     assert_eq!(f.wait_for(&task, "180s").1, "in_review");
-    // the shared folder: one v2 line without a reason, started yesterday
     let dir = records_dir(&f);
     let yesterday = (time::OffsetDateTime::now_utc() - time::Duration::days(1))
         .format(&time::format_description::well_known::Rfc3339)
@@ -263,7 +235,6 @@ fn every_launch_is_a_choice_and_the_recent_ones_without_a_reason_are_counted() {
     assert!(table["summary"].get("deviations").is_none(), "{m}");
     assert!(table["summary"].get("deviations_recent").is_none(), "{m}");
     assert!(table.get("deviations").is_none(), "{m}");
-    // newest first: this computer's run started today
     assert_eq!(choices[0]["run_id"], local.as_str(), "{m}");
     assert_eq!(choices[0]["machine"], "alpha", "{m}");
     assert_eq!(choices[0]["reason"], "tests are many", "{m}");
@@ -314,6 +285,5 @@ fn a_local_run_shows_the_previous_run_of_its_launch_choice() {
     assert_eq!(second["reason"], "step up", "{m}");
     let first = choices.iter().find(|c| c["run_id"] == runs[0].as_str()).unwrap();
     assert_eq!(first["previous_run"], Value::Null, "{m}");
-    // both started in 2026-01: not recent
     assert_eq!(m["decision_table"]["summary"]["choices_recent"], 0, "{m}");
 }

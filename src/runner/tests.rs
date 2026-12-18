@@ -2,8 +2,6 @@ use super::*;
 use crate::adapter::ResultEvent;
 use crate::ingest::IngestOutcome;
 
-/// TEST-2: the test switch only shortens the poll, to 1..=1000 ms; any
-/// other value (or none) leaves it at one second.
 #[test]
 fn poll_interval_is_one_second_unless_the_test_switch_shortens_it() {
     let second = Duration::from_secs(1);
@@ -17,9 +15,6 @@ fn poll_interval_is_one_second_unless_the_test_switch_shortens_it() {
     assert_eq!(parse_poll_every(Some("1000")), Duration::from_millis(1000));
 }
 
-/// TEST-7b: the heartbeat switch is on only for a whole number of
-/// milliseconds from 1 to 5000; with no value (always so in a release build)
-/// it is off and the runner beats every five seconds, as before.
 #[test]
 fn heartbeat_switch_is_off_unless_a_whole_number_of_milliseconds_up_to_5000() {
     assert_eq!(parse_test_heartbeat_ms(None), None);
@@ -72,7 +67,6 @@ fn success_with_a_valid_result_json_goes_to_in_review() {
         &IngestOutcome::Ok { summary: "s".into(), claim_count: 1, brief: "s".into() },
         None,
     );
-    // T10 #39: assert the full Outcome, not just a couple of fields.
     assert_eq!(
         o,
         Outcome {
@@ -92,7 +86,6 @@ fn success_with_an_invalid_result_json_goes_to_unverified() {
         &IngestOutcome::Invalid { reason: "missing task_id".into() },
         None,
     );
-    // T10 #39: assert the full Outcome, not just a couple of fields.
     assert_eq!(
         o,
         Outcome {
@@ -138,12 +131,6 @@ fn an_error_result_that_mentions_rate_limit_is_a_quota_interruption() {
     assert_eq!(o.interrupted_reason, Some(InterruptedReason::Quota));
 }
 
-/// MODELS-1 (AC4, t8): the four result shapes. The recorded
-/// credits_required line (claude-b, run 01M51A3MKH77BG4D65NW8XCE9M) is a
-/// failed run with the model-unavailable note; the recorded real usage
-/// limit (run 01M4T6D9NTDBRJMCH4S4HNEBCV: 429, `usage_limit_reached`, no
-/// code) and fake-claude's `Claude AI usage limit reached` stay quota;
-/// so does a `credits_required` code whose `api_error` is something else.
 #[test]
 fn a_model_requires_usage_credits_result_is_a_failed_run_not_a_quota_stop() {
     let with = |text: &str, status: Option<&str>, api_error: Option<&str>, code: Option<&str>| {
@@ -198,10 +185,6 @@ fn a_bare_numeric_api_error_status_of_429_still_trips_quota() {
     assert_eq!(o.interrupted_reason, Some(InterruptedReason::Quota));
 }
 
-/// T10 #40: `classify_outcome` ignores the exit code entirely once
-/// `is_error` + quota-shaped text match, so a harness that happens to
-/// exit 0 after reporting a quota error must still be classified as an
-/// interruption, not a success.
 #[test]
 fn a_quota_error_that_exits_0_is_still_an_interruption_not_a_success() {
     let o = classify_outcome(
@@ -255,10 +238,6 @@ fn a_clean_result_with_a_nonzero_exit_code_is_a_failure_not_a_success() {
     assert_eq!(o.task_status, TaskStatus::Failed);
 }
 
-/// Scope §2.3 / AC4: a codex usage-limit error in the E6 shape settles
-/// `interrupted`/`quota`, including the marker `looks_like_quota` alone
-/// does not know. Built from the E6 shape and the strings in the codex
-/// binary - unverified against a real codex usage-limit error (scope §3).
 #[test]
 fn a_codex_usage_limit_error_is_a_quota_interruption() {
     use crate::adapter::codex::CodexAdapter;
@@ -281,11 +260,6 @@ fn a_codex_usage_limit_error_is_a_quota_interruption() {
     }
 }
 
-/// A newer codex `error` replaces an older one, so a transient error
-/// followed by a usage-limit error settles `interrupted`/`quota`; a
-/// `turn.*` result keeps precedence over any `error`, before or after it.
-/// The usage-limit line is built in the E6 shape - unverified against a
-/// real codex usage-limit error (scope §3).
 #[test]
 fn the_newest_codex_error_wins_and_a_turn_result_outranks_errors() {
     use crate::adapter::codex::CodexAdapter;
@@ -319,8 +293,6 @@ fn the_newest_codex_error_wins_and_a_turn_result_outranks_errors() {
     assert_eq!(o.run_status, RunStatus::Interrupted);
     assert_eq!(o.interrupted_reason, Some(InterruptedReason::Quota));
 
-    // and the other way round: the later, non-quota error decides; since
-    // FC-1 a stream disconnect is a transient interruption, not a failure
     let mut tally = StreamTally::default();
     note_harness_error(&mut tally, quota.clone());
     note_harness_error(&mut tally, transient.clone());
@@ -329,7 +301,6 @@ fn the_newest_codex_error_wins_and_a_turn_result_outranks_errors() {
     assert_eq!(o.interrupted_reason, Some(InterruptedReason::Transient));
     assert!(o.note.contains("stream disconnected"), "{}", o.note);
 
-    // a turn.* result is not replaced by a later error
     let mut tally = StreamTally {
         result: Some(turn_failed.clone()),
         ..Default::default()
@@ -338,8 +309,6 @@ fn the_newest_codex_error_wins_and_a_turn_result_outranks_errors() {
     assert_eq!(tally.result.as_ref(), Some(&turn_failed));
 }
 
-/// AC4: an ordinary codex failure (E6's bad model) is a plain failure that
-/// carries codex's error text.
 #[test]
 fn a_codex_turn_failed_that_is_not_quota_is_a_failure_with_the_text() {
     use crate::adapter::codex::CodexAdapter;
@@ -361,7 +330,6 @@ fn a_codex_turn_failed_that_is_not_quota_is_a_failure_with_the_text() {
     assert!(o.note.contains("model is not supported"), "{}", o.note);
 }
 
-/// FC-1 (H3): a busy service is a transient interruption, not quota.
 #[test]
 fn an_overloaded_error_is_a_transient_interruption_not_quota() {
     let o = classify_outcome(
@@ -376,7 +344,6 @@ fn an_overloaded_error_is_a_transient_interruption_not_quota() {
     assert!(o.note.starts_with("transient interruption:"), "{}", o.note);
 }
 
-/// FC-1: quota is checked before the transient markers.
 #[test]
 fn a_text_with_429_and_overloaded_is_still_quota() {
     let o = classify_outcome(
@@ -389,9 +356,6 @@ fn a_text_with_429_and_overloaded_is_still_quota() {
     assert_eq!(o.interrupted_reason, Some(InterruptedReason::Quota));
 }
 
-/// FC-1 (H1): the three recorded agy failures (2026-09-29 Linux
-/// acceptance, agy 1.2.12; tests/fixtures/antigravity/README.md), with the
-/// exit codes agy really gave: 3, 1, and 0.
 #[test]
 fn the_recorded_agy_network_failures_are_transient_interruptions() {
     use crate::adapter::antigravity::AntigravityAdapter;
@@ -433,10 +397,6 @@ fn the_recorded_agy_network_failures_are_transient_interruptions() {
     }
 }
 
-/// FC-1 (H1): a real Claude Code result line (2.1.283, Linux, recorded
-/// from a run on the operator's machine in this repo's state directory;
-/// tests/fixtures/stream-oauth-refresh-failed.jsonl). Its own text says
-/// the failure is usually transient.
 #[test]
 fn the_recorded_claude_oauth_refresh_failure_is_transient() {
     let line = include_str!(concat!(
@@ -456,9 +416,6 @@ fn the_recorded_claude_oauth_refresh_failure_is_transient() {
 
 #[test]
 fn our_own_kill_reasons_outrank_whatever_the_child_printed() {
-    // T10 #41: quota-shaped text, not a plain `ok_result`, so this proves
-    // our own kill reasons outrank the classifier's *own* quota
-    // detection specifically - not merely outrank a boring success.
     let quota_text = err_result("Request rejected (429): usage limit reached", Some("429"));
     let cancelled = classify_outcome(
         &quota_text,
@@ -515,14 +472,6 @@ fn demo_run(run_id: &str, task_id: &str, account: &str) -> state::Run {
     }
 }
 
-/// MODELS-1 (AC4): what the bookkeeping of a model-unavailable run
-/// writes, read back through the db modules' public functions: one
-/// `model_unavailable` quota event (model, run, task, both structured
-/// error names, the text and the plan stored at the time), one
-/// `model_unavailable` run event, no `rate_limited` / `quota_exceeded`,
-/// and the profile still `active`. Any other outcome writes nothing; a
-/// global.db failure lands in `status_change_detail` and the run event
-/// is still written.
 #[test]
 fn record_model_unavailable_writes_the_quota_and_run_events_and_leaves_the_profile_alone() {
     let conn = Connection::open_in_memory().unwrap();
@@ -579,7 +528,6 @@ fn record_model_unavailable_writes_the_quota_and_run_events_and_leaves_the_profi
         note: format!("{MODEL_UNAVAILABLE_PREFIX}{credits_text}"),
     };
 
-    // another failure: nothing is written
     let plain = Outcome { note: "harness reported failure".into(), ..unavailable.clone() };
     let mut detail = serde_json::json!({"to": "failed"});
     record_model_unavailable(&conn, &gconn, run_dir.path(), &run, &plain, Some(&result), &mut detail);
@@ -615,13 +563,10 @@ fn record_model_unavailable_writes_the_quota_and_run_events_and_leaves_the_profi
         })
     );
     assert_eq!(global::get_profile(&gconn, "claude-b").unwrap().unwrap().status, "active");
-    // the launch gate and `thoth models` now see the model as unavailable
     let plan = crate::model_list::current_plan(&gconn, "claude-b");
     let u = crate::model_list::unavailable_now(&quota, plan.as_deref(), "FABLE").unwrap();
     assert_eq!((u.reason.as_str(), u.run_id.as_deref()), (credits_text, Some("R1")));
 
-    // no profile row: the quota event cannot be written, the run event
-    // still is, and the failure is in the status_change detail
     let orphan = demo_run("R2", "T1", "ghost-profile");
     state::insert_run(&conn, &orphan).unwrap();
     let mut detail = serde_json::json!({"to": "failed"});
@@ -631,27 +576,17 @@ fn record_model_unavailable_writes_the_quota_and_run_events_and_leaves_the_profi
     assert!(global::list_quota_events(&gconn, "ghost-profile").unwrap().is_empty());
 }
 
-/// I1 (fix round 1): the profile row is gone (or never existed) by the
-/// time the quota interruption is recorded - a plausible race with a
-/// concurrent `profile remove` - so `insert_quota_event`'s FK onto
-/// `profiles` fails. The function must surface that as an `Err`, not
-/// panic.
 #[test]
 fn record_quota_interruption_returns_err_without_panicking_when_the_profile_is_gone() {
     let gconn = Connection::open_in_memory().unwrap();
     crate::db::migrations::migrate_global(&gconn).unwrap();
     gconn.execute("PRAGMA foreign_keys = ON", []).unwrap();
-    // Deliberately no `profiles` row for "ghost-profile".
     let run = demo_run("R1", "T1", "ghost-profile");
 
     let result = record_quota_interruption(&gconn, &run, "quota interruption: 429", None);
     assert!(result.is_err(), "expected an FK error, got Ok");
 }
 
-/// I1 (fix round 1): the caller path (`finish_and_settle`, the tail of
-/// `run_worker_inner`) must tolerate `record_quota_interruption` failing -
-/// the run still has to land `interrupted`/`quota` via `settle_terminal`,
-/// not `failed` with no reason.
 #[test]
 fn finish_and_settle_still_settles_the_run_when_quota_bookkeeping_fails() {
     let conn = Connection::open_in_memory().unwrap();
@@ -673,8 +608,6 @@ fn finish_and_settle_still_settles_the_run_when_quota_bookkeeping_fails() {
     let run = demo_run("R1", "T1", "ghost-profile");
     state::insert_run(&conn, &run).unwrap();
 
-    // A global.db with no `profiles` row at all: `record_quota_interruption`
-    // must fail here too.
     let gconn = Connection::open_in_memory().unwrap();
     crate::db::migrations::migrate_global(&gconn).unwrap();
     gconn.execute("PRAGMA foreign_keys = ON", []).unwrap();
@@ -718,8 +651,6 @@ fn finish_and_settle_still_settles_the_run_when_quota_bookkeeping_fails() {
         .unwrap();
     assert_eq!(tstatus, "interrupted");
 
-    // #46: the bookkeeping failure must be visible in the status_change
-    // event detail, not only in runner-error.log.
     let detail: String = conn
         .query_row(
             "SELECT detail FROM events WHERE type = 'status_change' AND run_id = ?1",
@@ -733,10 +664,6 @@ fn finish_and_settle_still_settles_the_run_when_quota_bookkeeping_fails() {
     );
 }
 
-/// H2: a reviewer run's process outcome must not move `tasks.status`. This is
-/// the `None` path through `settle_terminal` - the run settles, the task does
-/// not budge - and it is what lets `thoth review start` be retried after a
-/// reviewer crash.
 #[test]
 fn settle_terminal_with_no_task_status_settles_the_run_and_leaves_the_task_alone() {
     let conn = Connection::open_in_memory().unwrap();
@@ -788,7 +715,6 @@ fn settle_terminal_with_no_task_status_settles_the_run_and_leaves_the_task_alone
         tstatus, "in_review",
         "a crashed review must leave the task exactly where it was"
     );
-    // and no task-level status_change event was invented
     let task_changes: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM events WHERE type = 'status_change'
@@ -800,11 +726,6 @@ fn settle_terminal_with_no_task_status_settles_the_run_and_leaves_the_task_alone
     assert_eq!(task_changes, 0);
 }
 
-/// Task 5 fix round 1: rule 5 is ingest's only safety rule, so a risk the
-/// runner cannot read must fail **closed**. The happy path returns the task
-/// row's own risk; a task id with no row returns `high` and leaves a line
-/// in `runner-error.log` naming the task, so the degradation is visible
-/// rather than silent.
 #[test]
 fn task_risk_for_ingest_uses_the_task_row_and_fails_closed_when_it_cannot() {
     let conn = Connection::open_in_memory().unwrap();
@@ -825,14 +746,12 @@ fn task_risk_for_ingest_uses_the_task_row_and_fails_closed_when_it_cannot() {
     .unwrap();
     let run_dir = tempfile::tempdir().unwrap();
 
-    // the row is there: its own risk, and nothing logged
     assert_eq!(task_risk_for_ingest(&conn, "T1", run_dir.path()), "low");
     assert!(
         !run_dir.path().join("runner-error.log").exists(),
         "a resolvable risk must not log a degradation"
     );
 
-    // no row for this id on an otherwise healthy state.db
     assert_eq!(
         task_risk_for_ingest(&conn, "T-MISSING", run_dir.path()),
         crate::model::Risk::High.as_str(),
@@ -844,7 +763,6 @@ fn task_risk_for_ingest_uses_the_task_row_and_fails_closed_when_it_cannot() {
     assert!(log.contains("high"), "log was: {log}");
 }
 
-// FC-2 AC1 (u1).
 #[test]
 fn retry_waits_default_to_30_and_120_seconds_unless_the_test_seam_overrides() {
     for raw in [None, Some(""), Some("abc"), Some("1"), Some("1,2,3"), Some("-1,2")] {
@@ -856,7 +774,6 @@ fn retry_waits_default_to_30_and_120_seconds_unless_the_test_seam_overrides() {
     assert_eq!(MAX_RETRIES, 2);
 }
 
-// FC-2 AC1 (u2).
 #[test]
 fn wants_retry_only_for_a_transient_result_without_our_own_kill() {
     let overloaded = err_result("Repeated 529 Overloaded errors", Some("529"));
@@ -873,7 +790,6 @@ fn wants_retry_only_for_a_transient_result_without_our_own_kill() {
     assert!(!wants_retry(&ok_result(), Some(0), None));
 }
 
-// FC-2 AC1 (u3).
 #[test]
 fn wait_fits_requires_the_whole_wait_to_end_before_the_deadline() {
     let s = Duration::from_secs;
@@ -885,7 +801,6 @@ fn wait_fits_requires_the_whole_wait_to_end_before_the_deadline() {
     assert!(wait_fits(s(0), s(0), 1));
 }
 
-// FC-2 AC1 (u4): is_review, names_session_late, session_id, known, seen.
 #[test]
 fn retry_launch_resumes_a_known_session_and_restarts_otherwise() {
     let resume = |s: &str| RetryLaunch::Resume(s.to_string());
@@ -895,34 +810,24 @@ fn retry_launch_resumes_a_known_session_and_restarts_otherwise() {
     assert_eq!(retry_launch(false, true, "S", None, None), RetryLaunch::FreshLateSession);
     assert_eq!(retry_launch(true, false, "S", None, Some("S")), RetryLaunch::FreshNamedSession);
     assert_eq!(retry_launch(true, true, "S", None, Some("T")), RetryLaunch::FreshLateSession);
-    // a resumed run that failed again before `init`
     assert_eq!(retry_launch(false, true, "S", Some("S"), None), resume("S"));
     assert_eq!(retry_launch(false, true, "S", Some("S"), Some("T")), resume("T"));
 }
 
-// REVFIX-3 (AC5): agy's long-prompt file is chosen on the command line the
-// runner starts, after an npm shim has been resolved, not on the one the
-// adapter built.
-
-/// A stand-in npm shim's node.exe.
 const SHIM_NODE: &str = r"C:\U\npm\node.exe";
 
-/// The stand-in shim's script, sized so that node.exe and the script in
-/// place of `agy` make the line 200 units longer.
 fn shim_script() -> String {
     let template = r"C:\U\npm\node_modules\agy\agy.js";
     let pad = 200 + "agy".len() - 1 - SHIM_NODE.len() - template.len();
     format!(r"C:\U\npm\node_modules\agy{}\agy.js", "x".repeat(pad))
 }
 
-/// Resolves like an npm shim: node.exe, then the script before the arguments.
 fn shim_like(_program: &str, args: &[String]) -> Result<(String, Vec<String>)> {
     let mut out = vec![shim_script()];
     out.extend(args.iter().cloned());
     Ok((SHIM_NODE.to_string(), out))
 }
 
-/// The arguments agy's adapter builds around `prompt`.
 fn agy_args(prompt: &str) -> Vec<String> {
     [
         "-p", prompt, "--output-format", "stream-json", "--model", "gemini-3.8-flash-low",
@@ -932,8 +837,6 @@ fn agy_args(prompt: &str) -> Vec<String> {
     .to_vec()
 }
 
-/// An agy plan for `program`, run in `cwd`, whose command line is exactly
-/// `units` long (the prompt holds no space, so it is never quoted).
 fn agy_plan_of(program: &str, units: usize, cwd: &std::path::Path) -> (crate::adapter::CommandPlan, String) {
     let without = crate::process::command_line_len(program, &agy_args("p"));
     let prompt = "p".repeat(units - without + 1);
@@ -983,8 +886,6 @@ fn agy_prompt_that_fits_after_resolution_stays_on_the_command_line() {
     assert!(!work.path().join(".agent").exists());
 }
 
-/// The npm cmd-shim text of src/process/resolve.rs's tests (private there),
-/// its entry pointing at agy.js.
 #[cfg(windows)]
 const AGY_SHIM: &str = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\n\
 SETLOCAL\r\nCALL :find_dp0\r\n\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  \
@@ -1022,4 +923,99 @@ fn agy_prompt_file_is_chosen_on_the_command_line_the_real_resolver_gives() {
     assert_eq!(args, want);
     assert!(std::path::Path::new(&args[0]).ends_with(std::path::Path::new("node_modules").join("agy-cli").join("bin").join("agy.js")));
     assert_eq!(std::fs::read(work.path().join(relative)).unwrap(), prompt.as_bytes());
+}
+
+#[test]
+fn first_turn_classifies_lines_from_the_adapters_own_parsers() {
+    use super::stream::{first_call, FirstCall};
+    let claude = crate::adapter::for_harness(crate::adapter::HARNESS_CLAUDE_CODE);
+    let agy = crate::adapter::for_harness(crate::adapter::antigravity::HARNESS_NAME);
+    let codex = crate::adapter::for_harness(crate::adapter::HARNESS_CODEX);
+    let usage_of = |f: FirstCall| match f {
+        FirstCall::Usage(d) => d,
+        other => panic!("{other:?}"),
+    };
+
+    let sample = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/stream-sample.jsonl"));
+    let first = sample
+        .lines()
+        .map(|l| claude.parse_stream_line(l))
+        .find(|e| matches!(e, StreamEvent::Assistant { .. }))
+        .unwrap();
+    assert_eq!(
+        usage_of(first_call(&first, Some(1234))),
+        serde_json::json!({
+            "harness": "claude-code",
+            "context_tokens": 50_482,
+            "input_tokens": 10,
+            "cache_read_tokens": 50_472,
+            "cache_write_tokens": 0,
+            "prompt_bytes": 1234,
+        })
+    );
+
+    let usage = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/claude-usage-stream.jsonl"));
+    let synthetic = usage
+        .lines()
+        .map(|l| claude.parse_stream_line(l))
+        .find(|e| matches!(e, StreamEvent::Assistant { .. }))
+        .unwrap();
+    assert_eq!(first_call(&synthetic, Some(1)), FirstCall::NotModelCall);
+
+    let exec = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/codex/exec-commit-in-worktree.jsonl"));
+    let completed = exec.lines().find(|l| l.contains("\"turn.completed\"")).unwrap();
+    assert_eq!(first_call(&codex.parse_stream_line(completed), Some(1)), FirstCall::NotModelCall);
+    for line in exec.lines() {
+        assert_eq!(first_call(&codex.parse_stream_line(line), Some(1)), FirstCall::NotModelCall, "{line}");
+    }
+
+    for line in [
+        r#"{"type":"assistant","parent_tool_use_id":null,"message":{"model":"m"}}"#,
+        r#"{"type":"assistant","parent_tool_use_id":null,"message":{"model":"m","usage":{"output_tokens":4}}}"#,
+        r#"{"type":"assistant","parent_tool_use_id":null,"message":{"model":"m","usage":{"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#,
+    ] {
+        assert_eq!(first_call(&claude.parse_stream_line(line), Some(1)), FirstCall::NoUsage, "{line}");
+    }
+    let only_input = claude.parse_stream_line(
+        r#"{"type":"assistant","parent_tool_use_id":null,"message":{"model":"m","usage":{"input_tokens":10}}}"#,
+    );
+    assert_eq!(
+        usage_of(first_call(&only_input, None)),
+        serde_json::json!({
+            "harness": "claude-code",
+            "context_tokens": 10,
+            "input_tokens": 10,
+            "cache_read_tokens": null,
+            "cache_write_tokens": null,
+            "prompt_bytes": null,
+        })
+    );
+    let sub_agent = claude.parse_stream_line(
+        r#"{"type":"assistant","parent_tool_use_id":"toolu_1","message":{"model":"m","usage":{"input_tokens":10}}}"#,
+    );
+    assert_eq!(first_call(&sub_agent, Some(1)), FirstCall::NotModelCall);
+
+    let e4 = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/antigravity/e4-two-commands-stream.jsonl"));
+    let step = e4
+        .lines()
+        .map(|l| agy.parse_stream_line(l))
+        .find(|e| matches!(e, StreamEvent::StepUsage { .. }))
+        .unwrap();
+    assert_eq!(
+        usage_of(first_call(&step, Some(77))),
+        serde_json::json!({
+            "harness": "antigravity",
+            "context_tokens": 12_362,
+            "input_tokens": 12_362,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": null,
+            "prompt_bytes": 77,
+        })
+    );
+    for line in [
+        r#"{"event":"step_update","step_update":{"step_index":1,"usage":{"output_tokens":5,"cache_read_tokens":0}}}"#,
+        r#"{"event":"step_update","step_update":{"step_index":1,"usage":{"output_tokens":5,"input_tokens":0,"cache_read_tokens":0}}}"#,
+    ] {
+        assert_eq!(first_call(&agy.parse_stream_line(line), Some(1)), FirstCall::NoUsage, "{line}");
+    }
 }

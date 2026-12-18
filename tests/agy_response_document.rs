@@ -1,9 +1,3 @@
-//! AGYOUT-1: an Antigravity reviewer or spec reviewer whose result line has
-//! no `structured_output` keeps its answer: Thoth takes the last JSON object
-//! of the response text. Everything is read through the thoth command line
-//! (`--json`), the stand-in agy and the files a run leaves (its run dir's
-//! runner-error.log, its worktree); never a database file.
-
 mod common;
 
 use common::Fixture;
@@ -13,12 +7,9 @@ use std::path::{Path, PathBuf};
 const AGY_MODEL: &str = "gemini-3.8-flash-low";
 const AGY_SPEC_MODEL: &str = "gemini-3.8-flash-high";
 const CODEX_MODEL: &str = "gpt-5.6-luna";
-/// A spec with AC1 and AC2 (tests/spec_review_start.rs's `IMPORTANT`).
 const IMPORTANT: &str = r#"{"goal":"guard the ledger","acceptance_criteria":["AC1: rejects a double spend","AC2: logs the rejection"],"constraints":[],"non_goals":[],"excluded_alternatives":[],"risk":"important"}"#;
 const REVIEW_NO_OBJECT: &str = "agy's result carried no structured_output and its response held no JSON object; no review.json was written";
 const SPEC_NO_OBJECT: &str = "agy's result carried no structured_output and its response held no JSON object; no spec-review.json was written";
-
-// --- helpers ----------------------------------------------------------------
 
 fn s(v: &Value) -> String {
     v.as_str().unwrap_or_else(|| panic!("not a string: {v}")).to_string()
@@ -37,14 +28,12 @@ fn agy_data(f: &Fixture) -> String {
     f.home_path().join("profiles").join("agy-a").display().to_string()
 }
 
-/// A file in the fixture's home holding `text`, for `FAKE_AGY_RESPONSE_FILE`.
 fn response_file(f: &Fixture, name: &str, text: &str) -> String {
     let p = f.home_path().join(name);
     std::fs::write(&p, text).unwrap();
     p.display().to_string()
 }
 
-/// `wait --run RUN --json`, exit 0.
 fn wait_run(f: &Fixture, run: &str) -> Value {
     let mut c = f.cmd();
     c.args(["wait", "--run", run, "--timeout", "180s", "--json"]);
@@ -57,7 +46,6 @@ fn json_cmd(f: &Fixture, args: &[&str]) -> Value {
     json_out(&f.run_ok(c, &args.join(" ")))
 }
 
-/// Every event of `ty` on `run`, oldest first, through `events --json`.
 fn run_events(f: &Fixture, task: &str, run: &str, ty: &str) -> Vec<Value> {
     f.events_json(task)
         .into_iter()
@@ -66,7 +54,6 @@ fn run_events(f: &Fixture, task: &str, run: &str, ty: &str) -> Vec<Value> {
         .collect()
 }
 
-/// The note of the run's own final `status_change`.
 fn run_note(f: &Fixture, task: &str, run: &str) -> String {
     let changes: Vec<Value> = run_events(f, task, run, "status_change")
         .into_iter()
@@ -75,23 +62,19 @@ fn run_note(f: &Fixture, task: &str, run: &str) -> String {
     s(&changes.last().unwrap_or_else(|| panic!("run {run} has no status_change with a note"))["note"])
 }
 
-/// The run's runner-error.log, found through `status TASK --json`.
 fn runner_log(f: &Fixture, task: &str, run: &str) -> String {
     let dir = s(&f.run_of(task, run)["run_dir"]);
     std::fs::read_to_string(Path::new(&dir).join("runner-error.log")).unwrap_or_default()
 }
 
-/// The lines of the run's runner-error.log that hold `needle`.
 fn log_lines_with(f: &Fixture, task: &str, run: &str, needle: &str) -> Vec<String> {
     runner_log(f, task, run).lines().filter(|l| l.contains(needle)).map(String::from).collect()
 }
 
-/// AC1's log line, after its `[TIME] ` prefix.
 fn taken_line(run: &str, file: &str) -> String {
     format!("agy reviewer run {run}: structured_output was missing; {file} was taken from the last JSON object in the response text")
 }
 
-/// Exactly one line of the log is `[TIME] ` and AC1's line.
 fn assert_one_taken_line(f: &Fixture, task: &str, run: &str, file: &str) {
     let want = taken_line(run, file);
     let log = runner_log(f, task, run);
@@ -101,10 +84,6 @@ fn assert_one_taken_line(f: &Fixture, task: &str, run: &str, file: &str) {
     assert!(line.starts_with('[') && line.ends_with(&format!("] {want}")), "{line}\nwanted [TIME] {want}");
 }
 
-// --- the code review set-up (tests/antigravity.rs's `claude_candidate`) ------
-
-/// A fake claude implementer's candidate at `in_review` on a two-criterion
-/// spec, plus an agy profile to review it. Returns (fixture, task_id).
 fn claude_candidate() -> (Fixture, String) {
     let f = common::fixture();
     f.cmd().arg("init").assert().success();
@@ -118,8 +97,6 @@ fn claude_candidate() -> (Fixture, String) {
     (f, task)
 }
 
-/// `review start --profile agy-a` with a fake-agy scenario and `envs`; waits
-/// for the reviewer run. Returns (run_id, worktree, `wait --run --json`).
 fn agy_review(f: &Fixture, task: &str, scenario: &str, extra: &[&str], envs: &[(&str, &str)]) -> (String, PathBuf, Value) {
     let mut c = f.cmd();
     c.env("FAKE_SCENARIO", scenario)
@@ -135,8 +112,6 @@ fn agy_review(f: &Fixture, task: &str, scenario: &str, extra: &[&str], envs: &[(
     (run, PathBuf::from(s(&r["worktree"])), w)
 }
 
-/// T1's final answer: PASS, AC1 and AC2 met citing E001, AC1's note `final
-/// answer`; `"edits": []` in edit mode.
 fn pass_document(edits: bool) -> Value {
     let mut doc = json!({
         "verdict": "PASS",
@@ -154,9 +129,6 @@ fn pass_document(edits: bool) -> Value {
     doc
 }
 
-/// T1's response: a compact REJECT draft, `Second try:`, a pretty-printed
-/// object with verdict DRAFT, the final PASS document, and an unfinished
-/// `{"verdict": `.
 fn several_answers(edits: bool) -> String {
     let reject = json!({"verdict": "REJECT", "findings": {"criteria": [
         {"id": "AC1", "verdict": "unmet", "evidence": ["E001"], "note": "first draft"}], "extra_findings": []}});
@@ -168,8 +140,6 @@ fn several_answers(edits: bool) -> String {
     )
 }
 
-// --- the spec review set-up (tests/spec_review_start.rs) ---------------------
-
 fn spec_fixture() -> Fixture {
     let f = common::fixture();
     f.cmd().arg("init").assert().success();
@@ -180,7 +150,6 @@ fn spec_fixture() -> Fixture {
     f
 }
 
-/// `spec review VERB TASK --profile P --json` plus `extra` and `envs`.
 fn spec_launch(f: &Fixture, verb: &str, task: &str, profile: &str, scenario: &str, extra: &[&str], envs: &[(&str, &str)]) -> Value {
     let mut c = f.cmd();
     c.env("FAKE_SCENARIO", scenario)
@@ -199,7 +168,6 @@ fn spec_show(f: &Fixture, task: &str) -> Value {
     json_cmd(f, &["spec", "review", "show", task, "--json"])
 }
 
-/// The response of the hand-written fixture: four spec review documents.
 fn fixture_response() -> String {
     let line = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -209,8 +177,6 @@ fn fixture_response() -> String {
     assert!(v["result"].get("structured_output").is_none(), "the fixture carries no structured_output");
     s(&v["result"]["response"])
 }
-
-// --- T1 ---------------------------------------------------------------------
 
 #[test]
 fn a_code_review_without_structured_output_records_the_last_document_of_the_response() {
@@ -238,14 +204,11 @@ fn a_code_review_without_structured_output_records_the_last_document_of_the_resp
         let note = run_note(&f, &task, &run);
         assert!(note.starts_with("review verdict PASS: "), "{mode}: {note}");
         assert_one_taken_line(&f, &task, &run, "review.json");
-        // the document was written where structured_output would have gone
         let written: Value =
             serde_json::from_str(&std::fs::read_to_string(wt.join(".agent").join("review.json")).unwrap()).unwrap();
         assert_eq!(written, pass_document(edits), "{mode}");
     }
 }
-
-// --- T2 ---------------------------------------------------------------------
 
 #[test]
 fn a_spec_review_without_structured_output_records_the_last_of_several_documents() {
@@ -282,11 +245,8 @@ fn a_spec_review_without_structured_output_records_the_last_of_several_documents
     assert_one_taken_line(&f, &task, &run, "spec-review.json");
 }
 
-// --- T3 ---------------------------------------------------------------------
-
 #[test]
 fn a_response_without_a_json_object_names_what_was_missing() {
-    // a code review
     let (f, task) = claude_candidate();
     let (run, wt, w) = agy_review(&f, &task, "review_no_output", &[], &[]);
     assert_eq!(w["verdict"], Value::Null, "{w}");
@@ -299,7 +259,6 @@ fn a_response_without_a_json_object_names_what_was_missing() {
     assert!(!wt.join(".agent").join("review.json").exists());
     assert!(log_lines_with(&f, &task, &run, "structured_output").is_empty(), "{}", runner_log(&f, &task, &run));
 
-    // a spec review
     let g = spec_fixture();
     let (task, _) = g.create_task(IMPORTANT);
     let r = spec_launch(&g, "start", &task, "agy-a", "spec_review_no_output", &["--model", AGY_SPEC_MODEL], &[]);
@@ -316,7 +275,6 @@ fn a_response_without_a_json_object_names_what_was_missing() {
     assert!(log_lines_with(&g, &task, &run, "structured_output").is_empty(), "{}", runner_log(&g, &task, &run));
     assert_eq!(g.task_status(&task), "queued");
 
-    // AC4 for another harness: a claude spec reviewer's bad document
     let (task, _) = g.create_task(IMPORTANT);
     let r = spec_launch(&g, "start", &task, "claude-a", "spec_review_bad", &["--model", "haiku"], &[]);
     let run = s(&r["run_id"]);
@@ -326,11 +284,8 @@ fn a_response_without_a_json_object_names_what_was_missing() {
     assert_eq!(run_note(&g, &task, &run), format!("spec-review.json rejected: {}", s(&invalid[0]["reason"])));
 }
 
-// --- T4 ---------------------------------------------------------------------
-
 #[test]
 fn a_present_structured_output_decides_whatever_the_response_holds() {
-    // review_reject's structured_output wins over a PASS in the response
     let (f, task) = claude_candidate();
     let file = response_file(&f, "pass.txt", &serde_json::to_string_pretty(&pass_document(true)).unwrap());
     let (run, _, w) = agy_review(&f, &task, "review_reject", &[], &[("FAKE_AGY_RESPONSE_FILE", &file)]);
@@ -338,7 +293,6 @@ fn a_present_structured_output_decides_whatever_the_response_holds() {
     assert_eq!(json_cmd(&f, &["review", "show", &task, "--json"])["verdict"], "REJECT");
     assert!(log_lines_with(&f, &task, &run, "structured_output").is_empty(), "{}", runner_log(&f, &task, &run));
 
-    // spec_review_revise's structured_output wins over an APPROVE
     let g = spec_fixture();
     let (spec_task, _) = g.create_task(IMPORTANT);
     let approve = json!({"verdict": "APPROVE", "criteria": [
@@ -351,7 +305,6 @@ fn a_present_structured_output_decides_whatever_the_response_holds() {
     assert_eq!(spec_show(&g, &spec_task)["newest"]["verdict"], "REVISE");
     assert!(log_lines_with(&g, &spec_task, &spec_run, "was taken from").is_empty());
 
-    // a non-object structured_output never falls back to the response
     let (f, task) = claude_candidate();
     let file = response_file(&f, "pass.txt", &serde_json::to_string_pretty(&pass_document(true)).unwrap());
     let (run, wt, w) = agy_review(&f, &task, "review_not_object", &[], &[("FAKE_AGY_RESPONSE_FILE", &file)]);
@@ -366,11 +319,6 @@ fn a_present_structured_output_decides_whatever_the_response_holds() {
     assert!(log_lines_with(&f, &task, &run, "was taken from").is_empty(), "{}", runner_log(&f, &task, &run));
 }
 
-// --- T5 ---------------------------------------------------------------------
-
-/// tests/review_fix.rs's set-up, trimmed to the one file its small fix edits:
-/// a task at `in_review` whose candidate holds src/greet.rs (30 numbered
-/// lines), with an approved passing check.
 fn fix_setup() -> (Fixture, String) {
     let f = common::fixture();
     let repo = f.repo_path();
@@ -394,7 +342,6 @@ fn fix_setup() -> (Fixture, String) {
     (f, task)
 }
 
-/// A codex edit review whose one-edit fix of AC1 is applied, then verified.
 fn codex_fix_verified(f: &Fixture, task: &str) {
     let code = s(&f.evidence_rows(task)[0]["code"]);
     let plan = json!({"document": {
@@ -419,8 +366,6 @@ fn codex_fix_verified(f: &Fixture, task: &str) {
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stdout));
 }
 
-/// `review confirm --profile agy-a` with a fake-agy scenario and `envs`;
-/// waits for the run. Returns (run_id, `wait --run --json`).
 fn agy_confirm(f: &Fixture, task: &str, envs: &[(&str, &str)]) -> (String, Value) {
     let mut c = f.cmd();
     c.env("FAKE_SCENARIO", "fix_confirm_revise")
@@ -445,7 +390,6 @@ fn confirm_reads_the_response() {
     assert_eq!(w["pending_fix"], false);
     assert_one_taken_line(&f, &task, &run, "review.json");
 
-    // the same confirm with a prose answer and no structured_output
     let (f, task) = fix_setup();
     codex_fix_verified(&f, &task);
     let prose = response_file(&f, "prose.txt", "I looked at the fix and it reads fine to me.\n");
@@ -461,7 +405,6 @@ fn confirm_reads_the_response() {
     assert_eq!(run_note(&f, &task, &run), format!("review.json rejected: {REVIEW_NO_OBJECT}"));
 }
 
-/// tests/spec_review_edit.rs's `EDITABLE`.
 const EDITABLE: &str = r#"{"goal":"guard the ledger","acceptance_criteria":["AC1: rejects a double spend","AC2: logs the rejection"],"constraints":["no new crate"],"non_goals":["rewriting the transport","changing the log format"],"excluded_alternatives":[],"risk":"important"}"#;
 
 fn spec_confirm_reads_the_response() {
@@ -485,7 +428,6 @@ fn spec_confirm_reads_the_response() {
     assert_one_taken_line(&f, &task, &run, "spec-review.json");
 }
 
-/// tests/source_check.rs's `file_url`.
 fn file_url(path: &Path) -> String {
     let s = path.display().to_string().replace('\\', "/");
     let s = s.replace('%', "%25").replace(' ', "%20").replace('#', "%23");
@@ -498,7 +440,6 @@ fn file_url(path: &Path) -> String {
 
 fn source_check_reads_the_response() {
     let f = spec_fixture();
-    // two pages that each hold their quote (tests/source_check.rs's `pages`)
     let paths: Vec<PathBuf> = (1..=2).map(|i| f.home_path().join(format!("page {i} #%.txt"))).collect();
     for (i, p) in paths.iter().enumerate() {
         std::fs::write(p, format!("prefix\nquote {}\nsuffix", i + 1)).unwrap();
@@ -544,11 +485,6 @@ fn confirm_runs_and_a_source_check_without_structured_output_read_the_response()
     });
 }
 
-// --- REVFIX-3 (AC9): two AGYOUT-1 branches with no test until now -------------
-
-/// An agy spec confirm whose result has no structured_output and whose
-/// response holds no JSON object: no document, one `spec_review_invalid`
-/// naming what was missing, and the pending edits stay pending.
 #[test]
 fn an_agy_spec_confirm_whose_response_holds_no_json_object_is_invalid() {
     let f = spec_fixture();
@@ -580,8 +516,6 @@ fn an_agy_spec_confirm_whose_response_holds_no_json_object_is_invalid() {
     assert_eq!(f.task_status(&task), "queued");
 }
 
-/// The stand-in agy cannot read FAKE_AGY_RESPONSE_FILE: the reviewer run
-/// fails naming the file and the read error, and the task stays in review.
 #[test]
 fn a_response_file_the_stand_in_agy_cannot_read_fails_the_run_naming_it() {
     let (f, task) = claude_candidate();

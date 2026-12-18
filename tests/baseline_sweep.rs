@@ -1,15 +1,3 @@
-//! SWEEP-1: the temporary checkout a `thoth suite run` makes under
-//! `THOTH_HOME/repos/REPO/baseline-worktrees` carries an owner record (a
-//! locked file in `baseline-holds`), so a run that was killed leaves a
-//! checkout the next `suite run` or `thoth worktrees prune` removes, and a
-//! run still going keeps its own. Anything in that folder Thoth did not make
-//! is never touched.
-//!
-//! The slow check is a script committed to the fixture repo that touches a
-//! started file, waits for a release file, then touches a done file, so the
-//! order of events is driven by the test instead of raced. The fast check is
-//! fake-check, run with `--check fast`. Everything goes through the CLI.
-
 mod common;
 
 use common::Fixture;
@@ -25,7 +13,6 @@ const SHELL: &str = "sh";
 
 const REASON: &str = "SWEEP-1 fixture: a waiting script and fake-check in a temporary repo";
 const FAKE_CHECK: &str = env!("CARGO_BIN_EXE_fake-check");
-/// A fixed ULID for a hand-made checkout that has Thoth's name shape.
 const FIXED_ULID: &str = "01M823VE9DYK1HR930H9JRSSFK";
 
 fn started(f: &Fixture) -> PathBuf {
@@ -48,7 +35,6 @@ fn holds_dir(f: &Fixture) -> PathBuf {
     f.home_path().join("repos").join(f.repo_id()).join("baseline-holds")
 }
 
-/// The names in a folder, sorted; none when it does not exist.
 fn names_in(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = match std::fs::read_dir(dir) {
         Ok(rd) => rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect(),
@@ -58,8 +44,6 @@ fn names_in(dir: &Path) -> Vec<String> {
     v
 }
 
-/// Whether `git worktree list --porcelain` names a worktree whose last path
-/// component is `name` (the names carry a fresh ULID, so this is exact).
 fn registered(f: &Fixture, name: &str) -> bool {
     common::git(&f.repo_path(), &["worktree", "list", "--porcelain"])
         .lines()
@@ -67,8 +51,6 @@ fn registered(f: &Fixture, name: &str) -> bool {
         .any(|p| p.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next() == Some(name))
 }
 
-/// Commits `slowcheck`: touches the started file, waits for the release file
-/// (at most a minute), touches the done file, then reads a tracked file.
 fn commit_slow_script(f: &Fixture) -> String {
     let repo = f.repo_path();
     let (started, release, done) = (started(f), release(f), done(f));
@@ -104,8 +86,6 @@ fn commit_slow_script(f: &Fixture) -> String {
     if cfg!(windows) { format!(r".\{name}") } else { format!("./{name}") }
 }
 
-/// init, the slow script as check `slow` and fake-check as check `fast`,
-/// both approved.
 fn setup() -> Fixture {
     let f = common::fixture();
     let slow = commit_slow_script(&f);
@@ -146,8 +126,6 @@ fn prune(f: &Fixture) -> Out {
     json_run(f, &["worktrees", "prune", "--json"])
 }
 
-/// A thoth child process with the environment `f.cmd()` gives; killed when
-/// dropped, so a failing test leaves nothing running.
 struct Thoth(Option<Child>);
 
 impl Drop for Thoth {
@@ -159,7 +137,6 @@ impl Drop for Thoth {
     }
 }
 
-/// Starts `thoth ARGS` and waits until the slow check has started.
 fn start_slow(f: &Fixture, args: &[&str]) -> Thoth {
     let _ = std::fs::remove_file(started(f));
     let mut c = common::scrubbed(Command::new(env!("CARGO_BIN_EXE_thoth")));
@@ -190,7 +167,6 @@ fn wait_for_file(path: &Path, secs: u64) {
     }
 }
 
-/// Waits for `path` for at most `secs`, without failing when it never comes.
 fn wait_a_while_for(path: &Path, secs: u64) {
     let deadline = Instant::now() + Duration::from_secs(secs);
     while !path.exists() && Instant::now() < deadline {
@@ -198,8 +174,6 @@ fn wait_a_while_for(path: &Path, secs: u64) {
     }
 }
 
-/// Kills the child process alone (its check may live on), then lets the
-/// check go on and waits for it to finish or 30 s.
 fn kill_and_release(f: &Fixture, mut t: Thoth) {
     let mut child = t.0.take().unwrap();
     child.kill().unwrap();
@@ -208,7 +182,6 @@ fn kill_and_release(f: &Fixture, mut t: Thoth) {
     wait_a_while_for(&done(f), 30);
 }
 
-/// Releases the check and waits for the child; its exit code and document.
 fn finish(f: &Fixture, mut t: Thoth) -> (i32, Value) {
     std::fs::write(release(f), "go").unwrap();
     let out = t.0.take().unwrap().wait_with_output().unwrap();
@@ -217,14 +190,12 @@ fn finish(f: &Fixture, mut t: Thoth) -> (i32, Value) {
     (out.status.code().unwrap_or(-1), doc)
 }
 
-/// The one `suite-...` entry of the folder.
 fn only_suite_entry(f: &Fixture) -> String {
     let names: Vec<String> = names_in(&baseline_dir(f)).into_iter().filter(|n| n.starts_with("suite-")).collect();
     assert_eq!(names.len(), 1, "{names:?}");
     names[0].clone()
 }
 
-/// A `suite run --check slow` killed in its check: the leftover's name.
 fn leave_leftover(f: &Fixture) -> String {
     let t = start_slow(f, &["suite", "run", "--check", "slow", "--json"]);
     let name = only_suite_entry(f);
@@ -252,8 +223,6 @@ fn removed_line(path: &str) -> String {
     format!("thoth: removed the leftover checkout {path} (its command is no longer running)")
 }
 
-/// AC6 (a): a killed `suite run` leaves its checkout; the next `suite run`
-/// removes it with its registration, says so on stderr, and removes its own.
 #[test]
 fn the_next_suite_run_removes_the_checkout_a_killed_suite_run_left() {
     let f = setup();
@@ -274,13 +243,10 @@ fn the_next_suite_run_removes_the_checkout_a_killed_suite_run_left() {
 
     assert!(!Path::new(&path).exists(), "the leftover is still there");
     assert!(!registered(&f, &name), "the leftover is still registered");
-    // its own checkout and every hold file are gone too
     assert_eq!(names_in(&baseline_dir(&f)), Vec::<String>::new());
     assert_eq!(names_in(&holds_dir(&f)), Vec::<String>::new());
 }
 
-/// AC6 (b): `worktrees prune` removes the same kind of leftover, and a
-/// second prune lists nothing.
 #[test]
 fn worktrees_prune_removes_a_killed_suite_runs_checkout() {
     let f = setup();
@@ -304,9 +270,6 @@ fn worktrees_prune_removes_a_killed_suite_runs_checkout() {
     assert_eq!(list(&again.doc, "kept").len(), 0, "{}", again.doc);
 }
 
-/// AC6 (c): a checkout whose `suite run` is still running is kept as
-/// `in_use` by another `suite run` and by `worktrees prune`, and its own run
-/// removes it with its hold when it ends.
 #[test]
 fn a_running_suite_runs_checkout_is_kept_in_use_until_it_ends() {
     let f = setup();
@@ -342,8 +305,6 @@ fn a_running_suite_runs_checkout_is_kept_in_use_until_it_ends() {
     assert_eq!(names_in(&holds_dir(&f)), Vec::<String>::new());
 }
 
-/// AC6 (d): a directory and a file Thoth did not make, and a Thoth-shaped
-/// checkout with no owner record, are kept and never touched.
 #[test]
 fn entries_thoth_did_not_make_and_checkouts_without_a_record_are_left_alone() {
     let f = setup();
@@ -390,7 +351,6 @@ fn entries_thoth_did_not_make_and_checkouts_without_a_record_are_left_alone() {
     assert!(registered(&f, &old), "the hand-made checkout lost its registration");
     assert_eq!(names_in(&dir), vec!["notes".to_string(), "stray.txt".to_string(), old.clone()]);
 
-    // the human prune names the manual removal for the record-less checkout
     let human = f.cmd().args(["worktrees", "prune"]).output().unwrap();
     let text = String::from_utf8_lossy(&human.stdout).to_string();
     assert!(
@@ -404,9 +364,6 @@ fn entries_thoth_did_not_make_and_checkouts_without_a_record_are_left_alone() {
     assert!(text.contains(&format!("  kept     baseline  {}: not_thoth_checkout", path_of(&f, "notes"))), "{text}");
 }
 
-/// AC6 (e): a leftover that cannot be removed is kept as `remove_failed`
-/// with the error, warned about, never fails the command, and goes once it
-/// can be removed.
 #[cfg(unix)]
 #[test]
 fn a_leftover_that_cannot_be_removed_is_reported_and_removed_later() {
@@ -418,8 +375,6 @@ fn a_leftover_that_cannot_be_removed_is_reported_and_removed_later() {
     std::fs::create_dir(&ro).unwrap();
     std::fs::write(ro.join("inside.txt"), "x\n").unwrap();
     std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
-    // Someone who can write into a read-only directory (root) can also
-    // delete from it: nothing to show then.
     if std::fs::write(ro.join("probe.txt"), "p").is_ok() {
         std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
         eprintln!("skipped: a read-only directory does not stop this user");
@@ -460,7 +415,6 @@ fn a_leftover_that_cannot_be_removed_is_reported_and_removed_later() {
     assert_eq!(names_in(&holds_dir(&f)), Vec::<String>::new());
 }
 
-/// `P.reached` and `P.go` of a test pause `P`.
 fn pause_files(p: &Path) -> (PathBuf, PathBuf) {
     let with = |ext: &str| {
         let mut s = p.as_os_str().to_os_string();
@@ -470,10 +424,6 @@ fn pause_files(p: &Path) -> (PathBuf, PathBuf) {
     (with(".reached"), with(".go"))
 }
 
-/// SMALL-18 C1: a sweep that takes the free lock of a leftover's hold while
-/// the checkout's own command is removing it (here `git worktree remove`
-/// during the sweep's test pause, which sits right after the lock is taken)
-/// reports nothing for it and deletes the hold without a checkout.
 #[test]
 fn a_checkout_removed_after_the_sweep_takes_its_lock_is_not_reported() {
     let f = setup();
@@ -503,7 +453,6 @@ fn a_checkout_removed_after_the_sweep_takes_its_lock_is_not_reported() {
     assert_eq!(names_in(&holds_dir(&f)), Vec::<String>::new());
 }
 
-/// The absolute path of the real `git` on PATH.
 #[cfg(unix)]
 fn real_git() -> PathBuf {
     let path = std::env::var_os("PATH").expect("PATH is set");
@@ -513,8 +462,6 @@ fn real_git() -> PathBuf {
         .expect("git must be on PATH")
 }
 
-/// SMALL-18 C2: the human line of a `remove_failed` baseline checkout carries
-/// the whole detail on one line, each line break as `; `.
 #[cfg(unix)]
 #[test]
 fn the_human_line_of_a_checkout_that_cannot_be_removed_carries_the_whole_detail() {
@@ -532,7 +479,6 @@ fn the_human_line_of_a_checkout_that_cannot_be_removed_carries_the_whole_detail(
         return;
     }
 
-    // A `git` first on PATH whose `worktree remove` fails with two lines.
     let bin = f.home_path().join("fake-git-bin");
     std::fs::create_dir_all(&bin).unwrap();
     let script = bin.join("git");
@@ -561,8 +507,6 @@ fn the_human_line_of_a_checkout_that_cannot_be_removed_carries_the_whole_detail(
     assert!(line.contains("deleting the directory failed: "), "{line}");
 }
 
-/// SMALL-18 T4 (a): a hold with no checkout and an unlocked `.pending` file
-/// are deleted by prune.
 #[test]
 fn prune_deletes_a_hold_without_a_checkout_and_an_unlocked_pending_file() {
     let f = setup();
@@ -579,9 +523,6 @@ fn prune_deletes_a_hold_without_a_checkout_and_an_unlocked_pending_file() {
     assert_eq!(names_in(&holds), Vec::<String>::new());
 }
 
-/// SMALL-18 T4 (b): a `baseline-worktrees` that cannot be read as a folder is
-/// an error of the sweep, shown in --json and the human output, and never
-/// fails prune.
 #[test]
 fn an_unreadable_baseline_folder_is_a_sweep_error_and_prune_still_succeeds() {
     let f = setup();
@@ -606,7 +547,6 @@ fn an_unreadable_baseline_folder_is_a_sweep_error_and_prune_still_succeeds() {
     );
 }
 
-/// SMALL-18 T4 (c): the human prune names a removed leftover and who left it.
 #[test]
 fn the_human_prune_names_a_removed_leftover_of_a_suite_run() {
     let f = setup();
@@ -620,8 +560,6 @@ fn the_human_prune_names_a_removed_leftover_of_a_suite_run() {
     assert!(!Path::new(&path).exists());
 }
 
-/// Sets a folder's mode back to 0755 when dropped, so a failed assertion
-/// leaves nothing the temporary folder's own cleanup cannot remove.
 #[cfg(unix)]
 struct ModeBack(PathBuf);
 
@@ -633,10 +571,6 @@ impl Drop for ModeBack {
     }
 }
 
-/// SMALL-20 C1: once the sweep holds a leftover's free lock, a checkout it
-/// cannot look at (`baseline-worktrees` without its search bit) is not taken
-/// as gone: it is kept as `remove_failed` with the reading error, nothing is
-/// deleted and its record stays, so a later sweep that can look removes it.
 #[cfg(unix)]
 #[test]
 fn a_leftover_whose_checkout_cannot_be_looked_at_keeps_its_hold_and_goes_later() {
@@ -679,11 +613,6 @@ fn a_leftover_whose_checkout_cannot_be_looked_at_keeps_its_hold_and_goes_later()
     assert_eq!(names_in(&holds_dir(&f)), Vec::<String>::new());
 }
 
-/// REVFIX-2 (AC9): a checkout of Thoth's name shape without an owner record
-/// that the sweep cannot look at (`baseline-worktrees` without its search
-/// bit) is not taken as gone: it is kept as `no_owner_record` with the
-/// reading error as its detail, in --json and on the human prune's line,
-/// nothing is deleted and no record is written.
 #[cfg(unix)]
 #[test]
 fn an_entry_without_a_record_that_cannot_be_looked_at_is_reported() {
@@ -724,16 +653,11 @@ fn an_entry_without_a_record_that_cannot_be_looked_at_is_reported() {
     assert!(Path::new(&path).is_dir(), "the checkout was deleted");
 }
 
-/// REVFIX-3 (AC3): a `suite run` whose cleanup cannot look at its checkout
-/// (its check took the search bit off `baseline-worktrees`) keeps the
-/// checkout's owner record, unlocked, so the next sweep that can look at the
-/// checkout removes it as a leftover.
 #[cfg(unix)]
 #[test]
 fn a_cleanup_that_cannot_look_at_its_checkout_keeps_the_record_for_a_later_sweep() {
     use std::os::unix::fs::PermissionsExt;
     let f = setup();
-    // A read-only folder must stop this user, or there is nothing to test.
     let probe = f.home_path().join("probe");
     std::fs::create_dir_all(probe.join("inside")).unwrap();
     let probe_back = ModeBack(probe.clone());

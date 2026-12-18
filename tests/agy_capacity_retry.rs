@@ -1,9 +1,3 @@
-//! AGY-1 (second part): agy's no-capacity answer (`... UNAVAILABLE (code
-//! 503): No capacity available for model M on the server`, exit 3) is a
-//! transient failure, waited on and retried like FC-2's others; an unknown
-//! model and a login failure are still not retried. Everything runs on
-//! fake-agy and a temporary THOTH_HOME, read through the thoth CLI.
-
 mod common;
 
 use common::Fixture;
@@ -43,7 +37,6 @@ fn no_capacity(model: &str) -> String {
     )
 }
 
-/// `dispatch` of `model` on agy-a with fake-agy's switches and `env`.
 fn dispatch(f: &Fixture, cfg: &Path, task: &str, model: &str, env: &[(&str, &str)]) -> String {
     let mut c = f.cmd();
     c.env("FAKE_TASK_ID", task)
@@ -180,7 +173,6 @@ fn a_run_that_only_gets_no_capacity_gives_up_after_the_last_try() {
 
 #[test]
 fn an_unknown_model_and_a_login_failure_still_fail_without_a_retry() {
-    // a fresh home, so no stored model list refuses the unknown model first
     let f = setup();
     let cfg = add_agy_profile(&f, "agy-a");
     let (task, _) = f.create_task(Fixture::SPEC);

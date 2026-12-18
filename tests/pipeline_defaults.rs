@@ -1,12 +1,3 @@
-//! LIGHT-1: `thoth pipeline defaults set | show | clear` stores one default
-//! implementer list and one default reviewer list per THOTH_HOME, and
-//! `thoth pipeline start` on a low or normal risk code task uses a stored
-//! list for a flag that is left out. Everything is observed through the CLI
-//! (`--json` output, exit codes, `status`, `events`), the user-visible file
-//! THOTH_HOME/pipeline-defaults.json and MCP tool calls; fake workers only
-//! (fake-claude implements, fake-codex reviews), temporary homes and
-//! repositories. No test opens a database.
-
 mod common;
 
 use common::Fixture;
@@ -21,16 +12,10 @@ const REVIEW_2: &str = "codex-a:gpt-5.6-luna:high";
 const FAKE_CHECK: &str = env!("CARGO_BIN_EXE_fake-check");
 const FILE: &str = "pipeline-defaults.json";
 
-// --- running thoth ------------------------------------------------------------
-
-/// `f.cmd()` without any inherited variable whose name holds KEY, TOKEN,
-/// SECRET or PASSWORD (names only are read), and without the two benchmark
-/// keys.
 fn cmd(f: &Fixture) -> assert_cmd::Command {
     let mut c = f.cmd();
     for name in std::env::vars_os().map(|(name, _)| name) {
         let upper = name.to_string_lossy().to_uppercase();
-        // GITENV-1: with GIT_CONFIG_KEY_n the count and values go too, so git never sees a count without its keys
         if ["KEY", "TOKEN", "SECRET", "PASSWORD"].iter().any(|w| upper.contains(w)) || upper == "GIT_CONFIG_COUNT" || upper.starts_with("GIT_CONFIG_VALUE_") {
             c.env_remove(&name);
         }
@@ -58,7 +43,6 @@ impl Out {
         serde_json::from_str(self.stdout.trim())
             .unwrap_or_else(|e| panic!("stdout is not JSON ({e}): {}\nstderr: {}", self.stdout, self.stderr))
     }
-    /// The `--json` error document's `error` (the last stderr line).
     fn error(&self) -> String {
         let last = self.stderr.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("");
         let v: Value = serde_json::from_str(last)
@@ -96,7 +80,6 @@ fn ok(f: &Fixture, args: &[&str], envs: &[(&str, &str)]) -> Value {
     ok_in(f, &f.repo_path(), args, envs)
 }
 
-/// Runs `args` and asserts exit 1 with a `--json` error holding every needle.
 fn refused(f: &Fixture, args: &[&str], envs: &[(&str, &str)], needles: &[&str]) -> String {
     let o = exec(f, args, envs);
     assert_eq!(o.code, 1, "{args:?} was not refused\nstdout: {}\nstderr: {}", o.stdout, o.stderr);
@@ -111,8 +94,6 @@ fn s(v: &Value) -> String {
     v.as_str().unwrap_or_else(|| panic!("not a string: {v}")).to_string()
 }
 
-// --- fixtures ---------------------------------------------------------------------
-
 fn add_profile(f: &Fixture, id: &str, provider: &str, harness: &str) {
     let cfg = f.home_path().join("profiles").join(id);
     std::fs::create_dir_all(&cfg).unwrap();
@@ -120,8 +101,6 @@ fn add_profile(f: &Fixture, id: &str, provider: &str, harness: &str) {
     ok(f, &["profile", "add", id, "--provider", provider, "--harness", harness, "--config-dir", &dir, "--json"], &[]);
 }
 
-/// An initialised repository with the given Claude profiles, codex-a and one
-/// approved green check.
 fn setup_with(claude: &[&str]) -> Fixture {
     let f = common::fixture();
     common::git(&f.repo_path(), &["config", "core.autocrlf", "false"]);
@@ -146,7 +125,6 @@ fn spec_of(risk: &str) -> String {
     )
 }
 
-/// A spec without a risk (normal).
 const SPEC_NO_RISK: &str = r#"{"goal":"say hello","acceptance_criteria":["AC1: prints hello"],"constraints":[],"non_goals":[],"excluded_alternatives":[]}"#;
 
 fn create_spec(f: &Fixture, spec: &str) -> String {
@@ -172,7 +150,6 @@ fn defaults_file(f: &Fixture) -> PathBuf {
     f.home_path().join(FILE)
 }
 
-/// `pipeline defaults set` with `flags`, a reason and --json; must exit 0.
 fn set(f: &Fixture, flags: &[&str], reason: &str) -> Value {
     let mut args = vec!["pipeline", "defaults", "set"];
     args.extend_from_slice(flags);
@@ -195,7 +172,6 @@ fn entries(list: &[&str]) -> Value {
     Value::Array(list.iter().map(|e| entry(e)).collect())
 }
 
-/// `pipeline start TASK` + `flags` + `--reason REASON --json`.
 fn start_args<'a>(task: &'a str, flags: &[&'a str]) -> Vec<&'a str> {
     let mut a = vec!["pipeline", "start", task];
     a.extend_from_slice(flags);
@@ -249,8 +225,6 @@ fn is_rfc3339(v: &Value) -> bool {
     t.len() >= 20 && t.as_bytes()[4] == b'-' && t.as_bytes()[10] == b'T' && (t.ends_with('Z') || t.contains('+'))
 }
 
-// --- (1) set, show, replace one list, clear -----------------------------------------
-
 #[test]
 fn set_keeps_order_and_duplicates_replaces_only_the_given_list_and_clear_empties_them() {
     let f = setup();
@@ -266,7 +240,6 @@ fn set_keeps_order_and_duplicates_replaces_only_the_given_list_and_clear_empties
     assert_eq!(v["implementers"]["entries"], entries(&[IMPL_A, IMPL_B, IMPL_A]));
     assert_eq!(v["implementers"]["reason"], "usual pair");
 
-    // `show` works from any directory, also outside a repository
     let elsewhere = tempfile::tempdir().unwrap();
     let shown = ok_in(&f, elsewhere.path(), &["pipeline", "defaults", "show", "--json"], &[]);
     assert_eq!(shown["ok"], true);
@@ -279,13 +252,11 @@ fn set_keeps_order_and_duplicates_replaces_only_the_given_list_and_clear_empties
     assert_eq!(shown["reviewers"]["entries"], entries(&[REVIEW]));
     assert_eq!(shown["reviewers"]["invalid"], json!([]));
     let impl_set_at = shown["implementers"]["set_at"].clone();
-    // the human output lists the entries in stored order with the reason
     let human = exec(&f, &["pipeline", "defaults", "show"], &[]);
     assert_eq!(human.code, 0);
     assert!(human.stdout.contains(&format!("{IMPL_A}, {IMPL_B}, {IMPL_A}")), "{}", human.stdout);
     assert!(human.stdout.contains("usual pair"), "{}", human.stdout);
 
-    // set --reviewer alone replaces only the reviewer list
     std::thread::sleep(std::time::Duration::from_millis(1100));
     let v = set(&f, &["--reviewer", REVIEW_2, "--reviewer", REVIEW], "second reviewer first");
     assert_eq!(v["replaced"], json!(["reviewers"]));
@@ -296,7 +267,6 @@ fn set_keeps_order_and_duplicates_replaces_only_the_given_list_and_clear_empties
     assert_eq!(shown["reviewers"]["entries"], entries(&[REVIEW_2, REVIEW]));
     assert_eq!(shown["reviewers"]["reason"], "second reviewer first");
 
-    // clear --only reviewer
     let c = ok(&f, &["pipeline", "defaults", "clear", "--only", "reviewer", "--json"], &[]);
     assert_eq!(c["ok"], true);
     assert_eq!(c["path"], path.as_str());
@@ -309,7 +279,6 @@ fn set_keeps_order_and_duplicates_replaces_only_the_given_list_and_clear_empties
     assert_eq!(shown["reviewers"], Value::Null);
     assert_eq!(shown["implementers"]["entries"], entries(&[IMPL_A, IMPL_B, IMPL_A]));
 
-    // clear (both): the reviewer list was not stored, so only implementers is cleared
     let c = ok(&f, &["pipeline", "defaults", "clear", "--json"], &[]);
     assert_eq!(c["cleared"], json!(["implementers"]));
     assert_eq!(c["previous"]["implementers"]["entries"], entries(&[IMPL_A, IMPL_B, IMPL_A]));
@@ -319,17 +288,13 @@ fn set_keeps_order_and_duplicates_replaces_only_the_given_list_and_clear_empties
     let shown = show_defaults(&f);
     assert_eq!((shown["implementers"].clone(), shown["reviewers"].clone()), (Value::Null, Value::Null));
 
-    // clearing again succeeds with nothing cleared
     let c = ok(&f, &["pipeline", "defaults", "clear", "--json"], &[]);
     assert_eq!(c["cleared"], json!([]));
     assert_eq!(c["previous"], json!({"implementers": null, "reviewers": null}));
 
-    // none of this is a config setting
     let config = ok(&f, &["config", "list", "--json"], &[]).to_string();
     assert!(!config.contains("pipeline-defaults") && !config.contains("pipeline_defaults"), "{config}");
 }
-
-// --- (2) set refusals -----------------------------------------------------------------
 
 #[test]
 fn set_refusals_write_nothing() {
@@ -364,7 +329,6 @@ fn set_refusals_write_nothing() {
         let label = format!("invalid {flag} entry 1 of 1 ('{bad}'): ");
         check(with(&[flag, bad, "--reason", "r"]), &[], &[&label, why]);
     }
-    // a bad entry later in a list, and one in the other list, refuse the whole call
     check(
         with(&["--implementer", IMPL_B, "--implementer", "claude-b:sonnet:bogus", "--reason", "r"]),
         &[],
@@ -375,14 +339,11 @@ fn set_refusals_write_nothing() {
         &[],
         &["invalid --reviewer entry 2 of 2 ('codex-a')", "two or three parts"],
     );
-    // clear refuses inside a run as well
     let o = exec(&f, &["pipeline", "defaults", "clear", "--json"], &[("THOTH_RUN_ID", "01FAKERUN")]);
     assert_eq!(o.code, 1);
     assert!(o.error().contains("THOTH_RUN_ID"), "{}", o.stderr);
     assert_eq!(show_defaults(&f), before);
 }
-
-// --- (3) nothing stored -----------------------------------------------------------------
 
 #[test]
 fn a_left_out_list_with_nothing_stored_is_refused_naming_the_flag_and_defaults_set() {
@@ -392,10 +353,8 @@ fn a_left_out_list_with_nothing_stored_is_refused_naming_the_flag_and_defaults_s
     assert!(err.contains("--implementer PROFILE:MODEL[:EFFORT]") && err.contains("thoth pipeline defaults set"), "{err}");
     let err = refused(&f, &start_args(&task, &["--implementer", IMPL_B]), &[], &["the reviewer list is empty"]);
     assert!(err.contains("--reviewer PROFILE:MODEL[:EFFORT]") && err.contains("thoth pipeline defaults set"), "{err}");
-    // a stored implementer list does not fill the reviewer list
     set(&f, &["--implementer", IMPL_B], "implementer only");
     refused(&f, &start_args(&task, &[]), &[], &["the reviewer list is empty", "thoth pipeline defaults set"]);
-    // the refusal comes before the not-initialised refusal
     let fresh = tempfile::tempdir().unwrap();
     let o = exec_in(&f, fresh.path(), &start_args("01ANYTASK", &["--implementer", IMPL_B]), &[]);
     assert_eq!(o.code, 1);
@@ -403,8 +362,6 @@ fn a_left_out_list_with_nothing_stored_is_refused_naming_the_flag_and_defaults_s
     no_pipeline(&f, &task);
     assert_eq!(ok(&f, &["status", &task, "--json"], &[])["runs"], json!([]));
 }
-
-// --- (4) both lists from the stored defaults --------------------------------------------
 
 #[test]
 fn a_normal_task_without_list_flags_runs_to_pass_on_the_stored_lists() {
@@ -434,7 +391,6 @@ fn a_normal_task_without_list_flags_runs_to_pass_on_the_stored_lists() {
     let started_ev = ev.iter().find(|e| e["type"] == "pipeline_started").unwrap();
     assert_eq!(started_ev["detail"]["settings"]["implementers_source"], "default");
     assert_eq!(started_ev["detail"]["settings"]["reviewers_default"], st["reviewers_default"]);
-    // the dispatch carries the start's reason, not the stored list's
     let dispatch = ev.iter().find(|e| e["type"] == "pipeline_step" && e["detail"]["kind"] == "dispatch").unwrap();
     let argv = dispatch["detail"]["argv"].to_string();
     assert!(argv.contains(REASON) && !argv.contains("light path pair"), "{argv}");
@@ -446,8 +402,6 @@ fn a_normal_task_without_list_flags_runs_to_pass_on_the_stored_lists() {
     assert!(!revs.is_empty());
     assert!(revs.iter().all(|r| r["profile"] == "codex-a"), "{revs:?}");
 }
-
-// --- (5) a flag beats a stored default ---------------------------------------------------
 
 #[test]
 fn an_explicit_flag_beats_the_stored_default_for_its_own_list_only() {
@@ -469,13 +423,10 @@ fn an_explicit_flag_beats_the_stored_default_for_its_own_list_only() {
     assert!(impls.iter().all(|r| r["profile"] == "claude-b"), "{impls:?}");
 }
 
-// --- (6) a stored entry that no longer validates -----------------------------------------
-
 #[test]
 fn a_stored_entry_that_no_longer_validates_refuses_the_start_and_shows_as_invalid() {
     let f = setup();
     set(&f, &["--implementer", IMPL_B, "--reviewer", REVIEW], "from the other machine");
-    // a second home where claude-b is not registered
     let g = setup_with(&["claude-a"]);
     std::fs::copy(defaults_file(&f), defaults_file(&g)).unwrap();
     let task = create(&g, "normal");
@@ -500,8 +451,6 @@ fn a_stored_entry_that_no_longer_validates_refuses_the_start_and_shows_as_invali
     let human = exec(&g, &["pipeline", "defaults", "show"], &[]);
     assert!(human.stdout.contains("no such profile: claude-b"), "{}", human.stdout);
 
-    // a home with no registered profile at all: every entry is invalid, and
-    // show creates nothing there
     let bare = tempfile::tempdir().unwrap();
     std::fs::copy(defaults_file(&f), bare.path().join(FILE)).unwrap();
     let o = exec(&f, &["pipeline", "defaults", "show", "--json"], &[("THOTH_HOME", &bare.path().display().to_string())]);
@@ -512,7 +461,6 @@ fn a_stored_entry_that_no_longer_validates_refuses_the_start_and_shows_as_invali
     let names: Vec<String> = std::fs::read_dir(bare.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
     assert_eq!(names, [FILE], "show created something");
 
-    // show on a home without a file creates no file or folder either
     let empty = tempfile::tempdir().unwrap();
     let home = empty.path().join("not-yet");
     let o = exec(&f, &["pipeline", "defaults", "show", "--json"], &[("THOTH_HOME", &home.display().to_string())]);
@@ -522,8 +470,6 @@ fn a_stored_entry_that_no_longer_validates_refuses_the_start_and_shows_as_invali
     assert_eq!((v["implementers"].clone(), v["reviewers"].clone()), (Value::Null, Value::Null));
     assert!(!home.exists());
 }
-
-// --- (7) the risk rule -------------------------------------------------------------------
 
 #[test]
 fn a_stored_default_fills_a_list_only_at_low_or_normal_risk() {
@@ -542,7 +488,6 @@ fn a_stored_default_fills_a_list_only_at_low_or_normal_risk() {
         assert_eq!(v["settings"]["reviewers_source"], "flag");
         wait_stopped(&f, &task);
     }
-    // at these risks a stored entry that no longer validates is not what is reported
     std::fs::write(
         defaults_file(&f),
         json!({
@@ -564,8 +509,6 @@ fn a_stored_default_fills_a_list_only_at_low_or_normal_risk() {
     wait_stopped(&f, &task);
 }
 
-/// SMALL-18 C4: the refusal says `were left out` for both list flags and
-/// `was left out` for one.
 #[test]
 fn the_risk_refusal_agrees_with_the_number_of_flags_left_out() {
     let f = setup();
@@ -576,8 +519,6 @@ fn the_risk_refusal_agrees_with_the_number_of_flags_left_out() {
     refused(&f, &start_args(&task, &["--implementer", IMPL_B]), &[], &["--reviewer was left out"]);
     no_pipeline(&f, &task);
 }
-
-// --- (8) both flags given: a broken defaults file changes nothing ---------------------------
 
 #[test]
 fn with_both_flags_a_garbage_defaults_file_changes_nothing() {
@@ -605,8 +546,6 @@ fn with_both_flags_a_garbage_defaults_file_changes_nothing() {
     assert_eq!(keys(&with_garbage), keys(&without));
     wait_stopped(&f, &task2);
 }
-
-// --- (9) a garbage file -------------------------------------------------------------------
 
 #[test]
 fn a_garbage_file_is_named_by_show_and_start_and_clear_repairs_it() {
@@ -636,8 +575,6 @@ fn a_garbage_file_is_named_by_show_and_start_and_clear_repairs_it() {
     }
 }
 
-// --- (10) MCP ------------------------------------------------------------------------------
-
 struct McpServer {
     child: std::process::Child,
     input: std::process::ChildStdin,
@@ -651,7 +588,6 @@ impl McpServer {
         c.arg("mcp").arg("--default-repo").arg(f.repo_path()).arg("--max-wait").arg("5s").current_dir(f.repo_path());
         for name in std::env::vars_os().map(|(name, _)| name) {
             let upper = name.to_string_lossy().to_uppercase();
-            // GITENV-1: with GIT_CONFIG_KEY_n the count and values go too, so git never sees a count without its keys
             if ["KEY", "TOKEN", "SECRET", "PASSWORD"].iter().any(|w| upper.contains(w)) || upper == "GIT_CONFIG_COUNT" || upper.starts_with("GIT_CONFIG_VALUE_") {
                 c.env_remove(&name);
             }
@@ -710,14 +646,12 @@ fn mcp_pipeline_start_takes_both_lists_as_optional_and_uses_the_stored_defaults(
     assert!(s(&tool["description"]).contains("stored default"), "{tool}");
     assert!(!tools.iter().any(|t| s(&t["name"]).contains("defaults")), "no defaults tool");
 
-    // nothing stored: a tool error naming defaults set, nothing started
     let r = server.call(2, "thoth_pipeline_start", json!({"task": task, "reason": REASON}));
     assert_eq!(r["result"]["isError"], true, "{r}");
     assert!(r.to_string().contains("thoth pipeline defaults set"), "{r}");
     no_pipeline(&f, &task);
 
     set(&f, &["--implementer", IMPL_B, "--reviewer", REVIEW], "mcp pair");
-    // an empty array is still a tool error before anything starts
     let r = server.call(3, "thoth_pipeline_start", json!({"task": task, "implementers": [], "reason": REASON}));
     assert_eq!(r["result"]["isError"], true, "{r}");
     no_pipeline(&f, &task);
@@ -734,16 +668,12 @@ fn mcp_pipeline_start_takes_both_lists_as_optional_and_uses_the_stored_defaults(
     assert_eq!(r["result"]["structuredContent"]["settings"]["reviewers_default"]["reason"], "mcp pair");
 }
 
-// --- TESTGAP-1 (LIGHT-1 gaps) ---------------------------------------------------------------
-
-/// A spec with a `task_type` label and a risk.
 fn spec_typed(risk: &str, task_type: &str) -> String {
     format!(
         r#"{{"goal":"say hello","acceptance_criteria":["AC1: prints hello"],"constraints":[],"non_goals":[],"excluded_alternatives":[],"risk":"{risk}","task_type":"{task_type}"}}"#
     )
 }
 
-/// What a file or folder at the defaults path holds, to compare before and after a refusal.
 fn snapshot(path: &Path) -> String {
     if path.is_dir() {
         let mut names: Vec<String> = std::fs::read_dir(path).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
@@ -766,7 +696,6 @@ fn a_defaults_file_error_names_the_absolute_path_and_not_only_the_file_name() {
 
     let not_json = "{ this is not json".to_string();
     let no_entry = json!({"implementers": {"entries": [], "reason": "r", "set_at": "2026-11-22T00:00:00Z"}, "reviewers": null}).to_string();
-    // (how to break the file, the words every error holds, whether the folder state)
     for (label, parse_words, is_folder) in [
         ("not json", "cannot parse the pipeline defaults file", false),
         ("no entry", "cannot parse the pipeline defaults file", false),
@@ -804,23 +733,19 @@ fn an_important_or_high_task_gets_its_own_refusal_before_the_light_path_rule() {
     let f = setup();
     set(&f, &["--implementer", IMPL_B, "--reviewer", REVIEW], "stored pair");
     for risk in ["important", "high"] {
-        // (a) a document task
         let docs = create_spec(&f, &spec_typed(risk, "docs"));
         let err = refused(&f, &start_args(&docs, &[]), &[], &["is a document task", "thoth task accept"]);
         assert!(!err.contains("low or normal risk"), "[{risk}] docs: {err}");
         no_pipeline(&f, &docs);
 
-        // (b) a closed code task
         let closed = create(&f, risk);
         ok(&f, &["task", "close", &closed, "--reason", "closed for the refusal order test", "--json"], &[]);
         let err = refused(&f, &start_args(&closed, &[]), &[], &["cancelled"]);
         assert!(!err.contains("low or normal risk"), "[{risk}] closed: {err}");
         no_pipeline(&f, &closed);
 
-        // (c) a running pipeline, at high risk only
         if risk == "high" {
             let task = create(&f, risk);
-            // a high risk task is dispatched only after an APPROVE spec review: record one
             let approve = f.home_path().join(format!("approve-{}.json", rand_name()));
             std::fs::write(&approve, r#"{"verdict":"APPROVE","criteria":[{"id":"AC1","verdict":"ok","findings":[]}]}"#).unwrap();
             ok(&f, &["spec", "review", "record", &task, "-f", &approve.display().to_string(), "--json"], &[]);
@@ -829,7 +754,6 @@ fn an_important_or_high_task_gets_its_own_refusal_before_the_light_path_rule() {
             assert_eq!(v["status"], "running", "{v}");
             let err = refused(&f, &start_args(&task, &[]), &[], &["already has a running pipeline"]);
             assert!(!err.contains("low or normal risk"), "[{risk}] running: {err}");
-            // end that pipeline: wait for the implementer run to exist, stop the pipeline, cancel the run, wait
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
             let run = loop {
                 let st = ok(&f, &["status", &task, "--json"], &[]);

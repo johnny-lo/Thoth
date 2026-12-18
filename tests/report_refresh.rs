@@ -13,7 +13,6 @@ fn report_path(f: &Fixture) -> PathBuf {
     f.home_path().join("report.html")
 }
 
-/// `task create --title TITLE --json`, returning the task id.
 fn create_titled(f: &Fixture, title: &str) -> String {
     let spec_file = f.home_path().join("refresh-spec.json");
     fs::write(&spec_file, Fixture::SPEC).unwrap();
@@ -30,8 +29,6 @@ fn create_titled(f: &Fixture, title: &str) -> String {
     json(&out)["task_id"].as_str().unwrap().to_string()
 }
 
-/// The markup `thoth report` writes for one task row: the status pill,
-/// then the title.
 fn row(label: &str, class: &str, title: &str) -> String {
     format!("<span class=\"pill {class}\">{label}</span><div><p class=\"ttitle\">{title}</p>")
 }
@@ -103,8 +100,6 @@ fn a_failed_rebuild_changes_nothing_about_the_command() {
     f.cmd().args(["report", "--json"]).assert().success();
     let before = fs::read(report_path(&f)).unwrap();
 
-    // A second registered repo whose state.db cannot be opened: the report
-    // rebuild fails on it, while the fixture repo's own writes are unaffected.
     let other = tempfile::tempdir().unwrap();
     common::git(other.path(), &["init", "--initial-branch=main"]);
     common::git(other.path(), &["config", "user.email", "test@example.com"]);
@@ -137,7 +132,6 @@ fn a_failed_rebuild_changes_nothing_about_the_command() {
         .args(["--title", "rebuild fails", "--json"])
         .output()
         .unwrap();
-    // The same rebuild run by hand fails, so the check below is not vacuous.
     let manual = f
         .cmd()
         .args(["report", "--out"])

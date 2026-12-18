@@ -1,10 +1,5 @@
 mod common;
 
-// S4-3: the MCP server's background `verify` job (thoth_verify_start /
-// thoth_job_status) and the three check-catalogue tools. Approval is always
-// done here by calling the CLI directly, as the human would: the server has
-// no tool for it.
-
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -12,7 +7,6 @@ use std::time::{Duration, Instant};
 
 struct Server {
     child: Child,
-    /// `None` once a test has closed the server's stdin.
     input: Option<ChildStdin>,
     output: BufReader<ChildStdout>,
     next_id: u64,
@@ -23,8 +17,6 @@ impl Server {
         Self::start_from(f, common::scrubbed(Command::new(env!("CARGO_BIN_EXE_thoth"))))
     }
 
-    /// SMALL-19: the server as the leader of a process group of its own, so a
-    /// test can signal that whole group the way a terminal's Ctrl-C does.
     #[cfg(unix)]
     fn start_in_own_group(f: &common::Fixture) -> Self {
         use std::os::unix::process::CommandExt;
@@ -62,7 +54,6 @@ impl Server {
         }
     }
 
-    /// One tools/call; returns the `result` member (panics on a protocol error).
     fn call(&mut self, name: &str, arguments: Value) -> Value {
         let id = self.next_id;
         self.next_id += 1;
@@ -106,21 +97,16 @@ impl Drop for Server {
     }
 }
 
-/// `checks approve` (the human's step), straight through the CLI.
 fn approve(f: &common::Fixture) {
     f.cmd().args(["checks", "approve", "--reason", "test approval", "--json"]).assert().success();
 }
 
-/// The script a slow check runs, and the check's shell and cmd.
 #[cfg(windows)]
 const SLOW: (&str, &str, &str, &str) =
     ("slow.ps1", "Start-Sleep -Seconds 5\r\n", "powershell", r".\slow.ps1");
 #[cfg(not(windows))]
 const SLOW: (&str, &str, &str, &str) = ("slow.sh", "#!/bin/sh\nsleep 5\n", "sh", "./slow.sh");
 
-/// Commits the 5-second script to the fixture repo, the way tests/decision.rs
-/// commits its scripts: the main tree's copy is checked out again so git's
-/// line ending conversion applies to it exactly as to a worktree.
 fn commit_slow_script(f: &common::Fixture) {
     let repo = f.repo_path();
     let (name, body, _, _) = SLOW;
@@ -136,8 +122,6 @@ fn commit_slow_script(f: &common::Fixture) {
     common::git(&repo, &["checkout", "HEAD", "--", name]);
 }
 
-/// init, one profile, a task, one `hooks` run that settled in review (the
-/// shape of tests/decision.rs's `settled_run`). Returns (task_id, run_id).
 fn settled_run(f: &common::Fixture) -> (String, String) {
     f.cmd().arg("init").assert().success();
     f.add_profile("claude-b");
@@ -150,7 +134,6 @@ fn settled_run(f: &common::Fixture) -> (String, String) {
     (task_id, run_id)
 }
 
-/// Polls thoth_job_status with wait_seconds until the job leaves `working`.
 fn poll_until_done(s: &mut Server, job_id: &str) -> Value {
     let deadline = Instant::now() + Duration::from_secs(300);
     loop {
@@ -163,7 +146,6 @@ fn poll_until_done(s: &mut Server, job_id: &str) -> Value {
     }
 }
 
-/// The evidence rows whose label starts with `verify: `, through MCP.
 fn verify_rows(s: &mut Server, task_id: &str) -> Vec<Value> {
     let listed = s.call("thoth_evidence_list", json!({"task":task_id}));
     assert_eq!(listed["isError"], false, "{listed}");
@@ -192,7 +174,6 @@ fn job_dirs(f: &common::Fixture) -> usize {
     }
 }
 
-/// AC9 (a): add → pending → (human approves) → approved → remove → gone.
 #[test]
 fn checks_catalogue_add_list_approve_by_cli_and_remove() {
     let f = common::fixture();
@@ -224,10 +205,6 @@ fn checks_catalogue_add_list_approve_by_cli_and_remove() {
     assert!(check_row(&listed, "git-version").is_none(), "{listed}");
 }
 
-/// AC9 (b) and (e): a 5-second approved check runs as a background job, the
-/// start call returns at once, the result arrives through thoth_job_status,
-/// the evidence is control-plane evidence, and a second server reports the
-/// same result as recovered.
 #[test]
 fn background_verify_returns_at_once_completes_and_survives_a_server_restart() {
     let f = common::fixture();
@@ -282,7 +259,6 @@ fn background_verify_returns_at_once_completes_and_survives_a_server_restart() {
     assert_eq!(rows.len(), 1, "{rows:#?}");
     assert_eq!(rows[0]["collected_by"], "control_plane");
 
-    // the job's record on disk
     let dir = f.home.path().join("mcp").join("jobs").join(&job_id);
     let meta: Value = serde_json::from_slice(&std::fs::read(dir.join("meta.json")).unwrap()).unwrap();
     assert_eq!(meta["job_id"], job_id.as_str());
@@ -293,7 +269,6 @@ fn background_verify_returns_at_once_completes_and_survives_a_server_restart() {
     let exit: Value = serde_json::from_slice(&std::fs::read(dir.join("exit.json")).unwrap()).unwrap();
     assert_eq!(exit["exit_code"], 0);
 
-    // (e) a second server on the same THOTH_HOME
     let first_result = doc["result"].clone();
     let mut second = Server::start(&f);
     let again = second.call("thoth_job_status", json!({"job_id":job_id}));
@@ -303,7 +278,6 @@ fn background_verify_returns_at_once_completes_and_survives_a_server_restart() {
     assert_eq!(again["structuredContent"]["result"], first_result);
 }
 
-/// AC9 (c): nothing was ever added to the catalogue.
 #[test]
 fn verify_job_with_an_empty_catalogue_completes_with_no_approved_checks() {
     let f = common::fixture();
@@ -319,7 +293,6 @@ fn verify_job_with_an_empty_catalogue_completes_with_no_approved_checks() {
     assert_eq!(done["isError"], false);
 }
 
-/// AC9 (d): an approved check that always fails.
 #[test]
 fn verify_job_with_a_failing_check_completes_with_exit_code_1() {
     let f = common::fixture();
@@ -341,8 +314,6 @@ fn verify_job_with_a_failing_check_completes_with_exit_code_1() {
     assert_eq!(done["isError"], false);
 }
 
-/// AC2 (b): verify fails outright (the run does not exist), so stdout holds
-/// no document: the job is `failed`, which is still not a tool error.
 #[test]
 fn verify_job_for_a_run_that_does_not_exist_is_failed() {
     let f = common::fixture();
@@ -360,8 +331,6 @@ fn verify_job_for_a_run_that_does_not_exist_is_failed() {
     assert!(!done["structuredContent"]["stderr_tail"].as_str().unwrap().is_empty(), "{done}");
 }
 
-/// AC9 (f): a job directory that only has meta.json, as left by a server that
-/// went away before its job was seen to finish.
 #[test]
 fn job_with_only_meta_json_is_unknown_with_a_hint() {
     let f = common::fixture();
@@ -382,7 +351,6 @@ fn job_with_only_meta_json_is_unknown_with_a_hint() {
     assert_eq!(r["structuredContent"]["started_at"], "2026-10-01T00:00:00Z");
 }
 
-/// AC9 (g) / AC3: the three job ids that are tool errors.
 #[test]
 fn job_status_refuses_a_missing_or_malformed_job_id() {
     let f = common::fixture();
@@ -395,7 +363,6 @@ fn job_status_refuses_a_missing_or_malformed_job_id() {
     assert_eq!(lower["isError"], true, "{lower}");
 }
 
-/// AC9 (h) / AC1: a bad parameter is refused before anything is created.
 #[test]
 fn verify_start_validates_its_parameters_before_creating_a_job() {
     let f = common::fixture();
@@ -414,7 +381,6 @@ fn verify_start_validates_its_parameters_before_creating_a_job() {
     assert_eq!(job_dirs(&f), before);
 }
 
-/// AC12 (b): wait_seconds is range-checked against a job that really exists.
 #[test]
 fn job_status_refuses_a_wait_seconds_outside_the_server_maximum() {
     let f = common::fixture();
@@ -512,7 +478,6 @@ fn job_status_reads_wait_seconds_as_the_request_wrote_it() {
     }
 }
 
-/// AC12 (i): at_base becomes `--at-base` in the job's argv.
 #[test]
 fn verify_start_passes_at_base_to_the_verify_child() {
     let f = common::fixture();
@@ -528,7 +493,6 @@ fn verify_start_passes_at_base_to_the_verify_child() {
     assert!(meta["argv"].as_array().unwrap().contains(&json!("--at-base")), "{meta}");
 }
 
-/// AC12 (i): cwd and shell reach the catalogue.
 #[test]
 fn checks_add_passes_cwd_and_shell() {
     let f = common::fixture();
@@ -547,7 +511,6 @@ fn checks_add_passes_cwd_and_shell() {
     assert_eq!(row["shell"], shell);
 }
 
-/// AC9 (i) / AC5: `inputs` is a string array, one `--input` each.
 #[test]
 fn checks_add_passes_each_input_and_refuses_a_non_array() {
     let f = common::fixture();
@@ -576,8 +539,6 @@ fn checks_add_passes_each_input_and_refuses_a_non_array() {
     assert!(check_row(&listed, "bad-inputs").is_none(), "{listed}");
 }
 
-/// AC1: at_base, dry_run and timeout become flags of the verify child; false
-/// adds nothing. A dry run records no evidence.
 #[test]
 fn verify_start_passes_dry_run_and_timeout_to_the_verify_child() {
     let f = common::fixture();
@@ -604,8 +565,6 @@ fn verify_start_passes_dry_run_and_timeout_to_the_verify_child() {
     assert_eq!(verify_rows(&mut s, &task_id).len(), 0);
 }
 
-/// AC4: at stdin EOF the server exits without killing or waiting for a job
-/// that is still running; the job finishes on its own and leaves its evidence.
 #[test]
 fn a_running_job_outlives_the_server_that_started_it() {
     let f = common::fixture();
@@ -620,11 +579,8 @@ fn a_running_job_outlives_the_server_that_started_it() {
     assert_eq!(started["structuredContent"]["status"], "working", "{started}");
     let job_id = started["structuredContent"]["job_id"].as_str().unwrap().to_owned();
 
-    // EOF on stdin: the server must be gone well before the 5-second check ends
     let closed = Instant::now();
     drop(s.input.take());
-    // The client's stdout pipe must reach EOF at once: the job child must not
-    // have inherited the server's std handles (Windows hands them down).
     let mut rest = Vec::new();
     std::io::Read::read_to_end(&mut s.output, &mut rest).unwrap();
     assert!(closed.elapsed() < Duration::from_secs(3), "stdout EOF took {:?}", closed.elapsed());
@@ -633,7 +589,6 @@ fn a_running_job_outlives_the_server_that_started_it() {
     assert!(closed.elapsed() < Duration::from_secs(3), "server took {:?} to exit", closed.elapsed());
     drop(s);
 
-    // the job was not killed: a second server sees it finish
     let mut second = Server::start(&f);
     let deadline = Instant::now() + Duration::from_secs(300);
     let done = loop {
@@ -655,9 +610,6 @@ fn a_running_job_outlives_the_server_that_started_it() {
     assert_eq!(rows[0]["collected_by"], "control_plane");
 }
 
-/// SMALL-19 AC4: a signal to the server's whole process group (Ctrl-C in the
-/// terminal that runs `thoth mcp`) does not reach the job: it finishes, and a
-/// second server reports it completed.
 #[cfg(unix)]
 #[test]
 fn a_running_job_outlives_a_signal_to_the_servers_process_group() {
@@ -673,7 +625,6 @@ fn a_running_job_outlives_a_signal_to_the_servers_process_group() {
     assert_eq!(started["structuredContent"]["status"], "working", "{started}");
     let job_id = started["structuredContent"]["job_id"].as_str().unwrap().to_owned();
 
-    // The server leads its group, so the group id is its pid.
     let group = format!("-{}", s.child.id());
     let killed = Command::new("kill").args(["-TERM", "--", &group]).status().unwrap();
     assert!(killed.success(), "kill -TERM -- {group}");
@@ -699,9 +650,6 @@ fn a_running_job_outlives_a_signal_to_the_servers_process_group() {
     assert_eq!(rows[0]["collected_by"], "control_plane");
 }
 
-/// SMALL-19 AC5: a check whose id starts with `-` (the CLI accepts one after
-/// `--`) can be removed through the server; adding one through it is still
-/// refused.
 #[test]
 fn checks_remove_takes_an_id_that_starts_with_a_dash() {
     let f = common::fixture();
@@ -718,7 +666,10 @@ fn checks_remove_takes_an_id_that_starts_with_a_dash() {
     assert_eq!(removed["isError"], false, "{removed}");
     assert_eq!(
         removed["structuredContent"],
-        json!({"check_id":"-dash","ok":true,"was_approved":false}),
+        json!({
+            "check_id":"-dash","ok":true,"was_approved":false,
+            "headline":removed["structuredContent"]["headline"],"next_commands":[]
+        }),
         "{removed}"
     );
     let listed = s.call("thoth_checks_list", json!({}));

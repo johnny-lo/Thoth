@@ -17,9 +17,6 @@ pub struct AddArgs<'a> {
     pub json: bool,
 }
 
-/// Refuse a harness the runner cannot launch (`adapter::HARNESSES`); a
-/// profile for any other harness would silently run claude. `context` names
-/// the profile.
 pub fn require_supported_harness(context: &str, harness: &str) -> Result<()> {
     let supported: Vec<&str> = crate::adapter::HARNESSES.iter().map(|h| h.name).collect();
     if !supported.contains(&harness) {
@@ -31,9 +28,7 @@ pub fn require_supported_harness(context: &str, harness: &str) -> Result<()> {
     Ok(())
 }
 
-/// Refuse an id no new profile may take (`add` and `login`).
 pub fn check_new_profile_id(id: &str) -> Result<()> {
-    // Refused in any letter case; `--profile` itself matches only `auto`.
     if id.eq_ignore_ascii_case(crate::commands::auto_pick::AUTO) {
         bail!(
             "'auto' is a reserved profile id: the launch commands refuse `--profile auto`, so \
@@ -43,7 +38,6 @@ pub fn check_new_profile_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Write a new profile row and its `note` quota event (`add` and `login`).
 pub fn insert_new_profile(conn: &rusqlite::Connection, profile: &Profile) -> Result<()> {
     global::insert_profile(conn, profile)?;
     global::insert_quota_event(
@@ -56,16 +50,12 @@ pub fn insert_new_profile(conn: &rusqlite::Connection, profile: &Profile) -> Res
     Ok(())
 }
 
-/// The registered profile whose id equals `id` ignoring ASCII case, if any
-/// (an exact match counts).
 pub(crate) fn find_profile_ignoring_case<'a>(profiles: &'a [Profile], id: &str) -> Option<&'a Profile> {
     profiles.iter().find(|p| p.profile_id.eq_ignore_ascii_case(id))
 }
 
 pub fn add(paths: &Paths, args: AddArgs<'_>) -> Result<i32> {
     check_new_profile_id(args.id)?;
-    // DEMO-1: the demo harness is accepted only in a state directory `thoth
-    // demo` made; anywhere else it is refused like any unknown harness.
     let demo_here = args.harness == crate::adapter::demo::HARNESS_NAME
         && crate::adapter::demo::is_demo_home(&paths.home);
     if !demo_here {
@@ -88,9 +78,6 @@ pub fn add(paths: &Paths, args: AddArgs<'_>) -> Result<i32> {
             row.profile_id
         );
     }
-    // Same normalisation as `ids::repo_id_for`: canonicalize, then strip the
-    // `\\?\` verbatim prefix. This string becomes CLAUDE_CONFIG_DIR for the
-    // worker, so it must be the plain path the harness itself reports.
     let canonical = crate::config::canonical_display(args.config_dir)?;
     let profile = Profile {
         profile_id: args.id.to_string(),
@@ -142,9 +129,6 @@ pub fn set_config_dir(paths: &Paths, id: &str, dir: &Path, json: bool) -> Result
     Ok(0)
 }
 
-/// `profile set-shared ID on|off` (DT-1): the operator's mark that a human
-/// also works on this account, so quota points measured on it are not the
-/// run's own. Human-only, like `config set`.
 pub fn set_shared(paths: &Paths, id: &str, value: &str, json: bool) -> Result<i32> {
     if std::env::var_os("THOTH_RUN_ID").is_some() {
         bail!("profile set-shared is only for the human operator; it is refused while THOTH_RUN_ID is set")
@@ -160,12 +144,20 @@ pub fn set_shared(paths: &Paths, id: &str, value: &str, json: bool) -> Result<i3
     }
     let previous = global::profile_shared(&conn, id)?;
     global::set_profile_shared(&conn, id, shared)?;
-    let v = serde_json::json!({
+    let mut v = serde_json::json!({
         "ok": true,
         "profile_id": id,
         "shared": shared,
         "previous": previous,
     });
+    crate::commands::hints::attach(
+        &mut v,
+        &format!(
+            "Profile {id} is now marked {}; nothing is to be done.",
+            if shared { "shared with a human" } else { "not shared" }
+        ),
+        Vec::new(),
+    );
     output::emit(
         json,
         &v,
@@ -175,8 +167,6 @@ pub fn set_shared(paths: &Paths, id: &str, value: &str, json: bool) -> Result<i3
 }
 
 pub fn list(paths: &Paths, json: bool) -> Result<i32> {
-    // SMALL-13: the command that shows the operator's setup also says, once on
-    // stderr, that config.json cannot be used, though it reads no setting.
     crate::commands::settings::warn_once(&paths.home);
     let conn = db::open_global(paths)?;
     let profiles = global::list_profiles(&conn)?;
@@ -206,13 +196,11 @@ pub fn list(paths: &Paths, json: bool) -> Result<i32> {
                 "plan": stored(p).map(|s| &s.plan),
                 "plan_label": bracket(p),
                 "plan_seen_at": stored(p).and_then(|s| s.seen_at.as_ref()),
-                // PANEL-3: the login name for the panel; never in MCP results.
                 "login_name": login(p).map(|s| &s.name),
                 "login_name_seen_at": login(p).and_then(|s| s.seen_at.as_ref()),
             })
         })
         .collect();
-    // TIER-1: `claude-a (Max)`; the column is as wide as the widest name.
     let names: Vec<String> = profiles
         .iter()
         .map(|p| plan_label::named(&p.profile_id, bracket(p).as_deref(), Lang::En))
@@ -243,16 +231,6 @@ pub fn list(paths: &Paths, json: bool) -> Result<i32> {
     Ok(0)
 }
 
-/// Runs the harness's auth check for a profile and returns what it said:
-/// `claude auth status --json`, or `codex login status` for a codex profile.
-///
-/// Read-only: it prints nothing and writes nothing. Both properties matter
-/// because `dispatch` reuses it as a pre-flight gate — printing would corrupt
-/// `dispatch --json`, and writing would let any dispatch silently clear a
-/// `rate_limited` flag. Being rate limited does NOT make `auth status` report
-/// `loggedIn:false`, so that clearing has to stay an explicit human act. The
-/// `rate_limited` -> `active` bookkeeping therefore lives in `check`, per brief
-/// section 10 and Open question 8.
 pub fn probe_auth(paths: &Paths, id: &str) -> Result<(Profile, crate::adapter::AuthStatus)> {
     let conn = db::open_global(paths)?;
     let profile = match global::get_profile(&conn, id)? {
@@ -263,8 +241,6 @@ pub fn probe_auth(paths: &Paths, id: &str) -> Result<(Profile, crate::adapter::A
     Ok((profile, status))
 }
 
-/// `probe_auth` for a profile already in hand: no database, no writes, no
-/// output. `thoth doctor` calls it for every registered profile.
 pub fn probe_auth_profile(profile: &Profile) -> Result<crate::adapter::AuthStatus> {
     probe_auth_profile_within(profile, None)
 }
@@ -274,25 +250,15 @@ pub(crate) fn probe_auth_profile_within(
     limit: Option<std::time::Duration>,
 ) -> Result<crate::adapter::AuthStatus> {
     let adapter = crate::adapter::for_harness(&profile.harness);
-    // DEMO-1: a harness with nothing to log in to answers without a program.
     if let Some(status) = adapter.auth_without_program() {
         return Ok(status);
     }
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let plan = adapter.auth_command(&profile.config_dir, &cwd);
 
-    // Windows: resolve an npm `.cmd` shim to node.exe + its JS entry (never
-    // run via cmd.exe); an unresolvable shim fails here with the how-to-fix.
     let (program, launch_args) = crate::process::resolve_harness_command(&plan.program, &plan.args)?;
     let mut cmd = std::process::Command::new(&program);
     cmd.args(&launch_args).current_dir(&plan.cwd);
-    // Rider (whole-branch review, T7 ledger item): this is a synchronous,
-    // portable `output()` call, not process *control* (no kill/liveness),
-    // so it stays outside `process::`'s Windows-only surface per the Task 7
-    // ruling - but it still spawns a real child, and without this a
-    // detached runner's auth probe could flash a console window on
-    // Windows. `quiet` is a no-op on non-Windows, so this is safe
-    // unconditionally.
     crate::process::quiet(&mut cmd);
     for (k, v) in &plan.env {
         cmd.env(k, v);
@@ -334,9 +300,6 @@ pub(crate) fn probe_auth_profile_within(
     Ok(status)
 }
 
-/// FC-1: `profiles.status: logged_out -> active` plus a `login_restored`
-/// quota event, after the auth check said the profile is logged in again
-/// (`profile check`, `profile login`). `source` names the command.
 pub(crate) fn restore_login(paths: &Paths, id: &str, source: &str) -> Result<()> {
     let conn = db::open_global(paths)?;
     let tx = db::write_tx(&conn)?;
@@ -355,10 +318,6 @@ pub(crate) fn restore_login(paths: &Paths, id: &str, source: &str) -> Result<()>
 pub fn check(paths: &Paths, id: &str, json: bool) -> Result<i32> {
     let (profile, status) = probe_auth(paths, id)?;
 
-    // TIER-1: store the tier the CLI reported; a failed write only warns.
-    // MODELS-1: the model list it reported, the same way; `fresh_models` is
-    // what was stored this time (None when the check carried no list or the
-    // write failed).
     let mut fresh_models = None;
     if status.logged_in {
         match db::open_global(paths) {
@@ -376,9 +335,6 @@ pub fn check(paths: &Paths, id: &str, json: bool) -> Result<i32> {
         }
     }
 
-    // brief section 10: running `profile check` IS the human's signal that the
-    // quota window reset, so this is the only place that clears the flag. It is
-    // deliberately not inside `probe_auth`, which `dispatch` calls.
     let mut profile_status = profile.status.clone();
     if status.logged_in && profile.status == "rate_limited" {
         let conn = db::open_global(paths)?;
@@ -392,13 +348,12 @@ pub fn check(paths: &Paths, id: &str, json: bool) -> Result<i32> {
         )?;
         profile_status = "active".to_string();
     }
-    // FC-1: a profile the runner marked `logged_out` is cleared the same way.
     if status.logged_in && profile.status == "logged_out" {
         restore_login(paths, id, "profile check")?;
         profile_status = "active".to_string();
     }
 
-    let v = serde_json::json!({
+    let mut v = serde_json::json!({
         "ok": status.logged_in,
         "profile_id": id,
         "logged_in": status.logged_in,
@@ -406,11 +361,15 @@ pub fn check(paths: &Paths, id: &str, json: bool) -> Result<i32> {
         "subscription_type": status.subscription_type,
         "config_directory": status.config_directory,
         "status": profile_status,
-        // MODELS-1: `models_count`, not `models`, so it is never confused
-        // with the array of the same name in `thoth models --json`.
         "models_count": fresh_models.as_ref().map(|f| f.models.len()),
         "models_seen_at": fresh_models.as_ref().map(|f| f.seen_at.clone()),
     });
+    let headline = if status.logged_in {
+        format!("Profile {id} is logged in with status {profile_status}; nothing is to be done.")
+    } else {
+        format!("Profile {id} is not logged in; the human logs in to it before it is used.")
+    };
+    crate::commands::hints::attach(&mut v, &headline, Vec::new());
     let human = format!(
         "{id}: logged_in={} email={} subscription={} config_dir={} status={profile_status} models={}",
         status.logged_in,
@@ -423,11 +382,6 @@ pub fn check(paths: &Paths, id: &str, json: bool) -> Result<i32> {
     Ok(if status.logged_in { 0 } else { 1 })
 }
 
-/// `profile forget-model ID MODEL` (MODELS-1): one `model_forgotten` quota
-/// event, so the launch commands accept the model again until a run proves
-/// it unavailable once more. AGY-1: it also clears an agy model's
-/// `effort_refused` record, so `--effort` is sent (and needed) again. Nothing
-/// else on the profile changes.
 pub fn forget_model(paths: &Paths, id: &str, model: &str, json: bool) -> Result<i32> {
     let model = model.trim();
     if model.is_empty() {
@@ -438,11 +392,16 @@ pub fn forget_model(paths: &Paths, id: &str, model: &str, json: bool) -> Result<
         bail!("no such profile: {id}");
     }
     crate::model_list::forget(&conn, id, model)?;
-    let v = serde_json::json!({
+    let mut v = serde_json::json!({
         "ok": true,
         "profile_id": id,
         "model": model,
     });
+    crate::commands::hints::attach(
+        &mut v,
+        &format!("Profile {id} no longer records model {model} as unavailable or as taking no effort; nothing is to be done."),
+        Vec::new(),
+    );
     output::emit(
         json,
         &v,

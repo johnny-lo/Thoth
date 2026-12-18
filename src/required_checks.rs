@@ -1,44 +1,23 @@
-//! REV-3: the checks a task's spec requires that did not run on the run
-//! under review, and the refusal of a code review report that contradicts
-//! them.
-//!
-//! The only inputs are the task's current spec `checks` field and the
-//! `verify_ran` events of the run under review that are not `--at-base`
-//! (no `at_commit`), read through each `results[]` item's `check_id`,
-//! `exit_code` and `error`. A worker's own commands, its
-//! `verification_requests` and `worker_declared` never count as a run.
-
 use crate::model::event_type;
 use crate::review_json::{ReviewDocument, Verdict};
 use anyhow::Result;
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
-/// The category of the finding a reviewer writes for each required check
-/// that did not run (blocking; see `review_json::CATEGORIES`).
 pub const CATEGORY: &str = "check_not_run";
 
-/// No `results[]` item of a non-baseline verify of the run names the check:
-/// never verified, verified only with `--at-base`, or only another run was.
 pub const NO_VERIFY_ROW: &str = "no_verify_row";
 
-/// Items name the check, but none completed: refused (for example not
-/// approved), failed to run, timed out, no exit code, or incomplete output.
 pub const DID_NOT_COMPLETE: &str = "did_not_complete";
 
-/// The `review_invalid` stage of a report this rule refuses.
 pub const STAGE: &str = "required_checks";
 
-/// One required check that did not run, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotRun {
     pub check_id: String,
     pub reason: &'static str,
 }
 
-/// The ids a spec's `checks` field lists, in order, each once; read as
-/// leniently as `verify` reads it, so the two never disagree on what the
-/// spec requires. No field, or an empty one, requires nothing.
 pub fn required(task_spec: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let spec: Value = serde_json::from_str(task_spec).unwrap_or(Value::Null);
@@ -50,11 +29,6 @@ pub fn required(task_spec: &str) -> Vec<String> {
     out
 }
 
-/// Which of `required` did not run, given the `detail`s of the run's
-/// `verify_ran` events. A detail with an `at_commit` (a `--at-base` verify)
-/// is ignored. A check ran when at least one item for it has an integer
-/// `exit_code` and a null `error`, whatever the exit code: a check that ran
-/// and failed is not this rule's business.
 pub fn not_run(required: &[String], verify_details: &[Value]) -> Vec<NotRun> {
     let items: Vec<&Value> = verify_details
         .iter()
@@ -77,8 +51,6 @@ pub fn not_run(required: &[String], verify_details: &[Value]) -> Vec<NotRun> {
         .collect()
 }
 
-/// `not_run` for the run `run_id` of task `task_id`, read from the events
-/// table now. No run (`None`) means no verify row for anything.
 pub fn for_run(conn: &Connection, task_id: &str, task_spec: &str, run_id: Option<&str>) -> Result<Vec<NotRun>> {
     let required = required(task_spec);
     if required.is_empty() {
@@ -99,7 +71,6 @@ pub fn for_run(conn: &Connection, task_id: &str, task_spec: &str, run_id: Option
     Ok(not_run(&required, &details))
 }
 
-/// The list as JSON: `[{"check_id", "reason"}]`.
 pub fn to_json(list: &[NotRun]) -> Value {
     Value::Array(
         list.iter()
@@ -108,14 +79,10 @@ pub fn to_json(list: &[NotRun]) -> Value {
     )
 }
 
-/// One `CHECK_ID (REASON)` per entry, the way the packet and the reviewer
-/// prompt list them.
 pub fn lines(list: &[NotRun]) -> Vec<String> {
     list.iter().map(|n| format!("{} ({})", n.check_id, n.reason)).collect()
 }
 
-/// Whether the report carries a `check_not_run` finding: an unmet criterion
-/// or an extra finding with that category. A met criterion is no finding.
 pub fn reports_not_run(doc: &ReviewDocument) -> bool {
     doc.findings
         .criteria
@@ -124,10 +91,6 @@ pub fn reports_not_run(doc: &ReviewDocument) -> bool {
         || doc.findings.extra_findings.iter().any(|e| e.category.as_deref() == Some(CATEGORY))
 }
 
-/// Why a code review report contradicts the rule, or `None` when it does
-/// not: (a) a `check_not_run` finding with a verdict other than REJECT;
-/// (b) required checks that did not run and a verdict other than REJECT;
-/// (c) required checks that did not run and no `check_not_run` finding.
 pub fn refusal(doc: &ReviewDocument, list: &[NotRun]) -> Option<String> {
     let verdict = Verdict::parse(&doc.verdict).unwrap_or(Verdict::Unverified);
     let reported = reports_not_run(doc);
@@ -152,9 +115,39 @@ pub fn refusal(doc: &ReviewDocument, list: &[NotRun]) -> Option<String> {
     None
 }
 
-/// The `review_invalid` detail of a refusal, before its `reason`.
 pub fn invalid_detail(list: &[NotRun]) -> Value {
     json!({"stage": STAGE, "checks_not_run": to_json(list)})
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct StartRefusal {
+    pub message: String,
+    pub target_run_id: String,
+    pub not_run: Vec<NotRun>,
+    pub next_command: String,
+}
+
+impl StartRefusal {
+    pub fn new(task_id: &str, target_run_id: &str, not_run: Vec<NotRun>) -> Self {
+        let next_command = format!("thoth verify {target_run_id} --json");
+        let message = format!(
+            "refusing to start a review of task {task_id}: required checks did not run on run {target_run_id}, \
+             so the review could only end in REJECT: {}; run `{next_command}`, then start the review again",
+            lines(&not_run).join(", ")
+        );
+        StartRefusal { message, target_run_id: target_run_id.to_string(), not_run, next_command }
+    }
+
+    pub fn doc(&self) -> Value {
+        json!({
+            "ok": false,
+            "error": self.message,
+            "checks_not_run": to_json(&self.not_run),
+            "target_run_id": self.target_run_id,
+            "next_commands": [self.next_command],
+        })
+    }
 }
 
 #[cfg(test)]
@@ -198,7 +191,6 @@ mod tests {
                 NotRun { check_id: "refused".into(), reason: DID_NOT_COMPLETE },
             ]
         );
-        // exit 0 with an error (incomplete output) did not complete either
         let incomplete = vec![json!({"results": [item("x", json!(0), json!("output may be incomplete"))]})];
         assert_eq!(not_run(&ids(&["x"]), &incomplete)[0].reason, DID_NOT_COMPLETE);
     }
@@ -211,8 +203,6 @@ mod tests {
         assert_eq!(not_run(&ids(&["x"]), &null_base)[0].reason, NO_VERIFY_ROW);
     }
 
-    /// The prompt section lists each check with its reason, or says there
-    /// are none; `check_not_run` is a blocking category the parser takes.
     #[test]
     fn the_prompt_section_lists_what_did_not_run() {
         let list = vec![
@@ -247,18 +237,13 @@ mod tests {
     #[test]
     fn refusal_applies_the_three_clauses() {
         let list = vec![NotRun { check_id: "test".into(), reason: NO_VERIFY_ROW }];
-        // (b)
         assert!(refusal(&doc("PASS", None), &list).unwrap().contains("test (no_verify_row)"));
         assert!(refusal(&doc("UNVERIFIED", Some(CATEGORY)), &list).is_some());
-        // (c)
         assert!(refusal(&doc("REJECT", Some("evidence")), &list).is_some());
-        // accepted
         assert_eq!(refusal(&doc("REJECT", Some(CATEGORY)), &list), None);
-        // (a) with an empty list
         assert!(refusal(&doc("PASS", Some(CATEGORY)), &[]).is_some());
         assert_eq!(refusal(&doc("REJECT", Some(CATEGORY)), &[]), None);
         assert_eq!(refusal(&doc("PASS", Some("evidence")), &[]), None);
-        // an unmet criterion labelled check_not_run counts as the finding
         let unmet: ReviewDocument = serde_json::from_value(json!({"verdict": "REJECT", "findings": {
             "criteria": [{"id": "AC1", "verdict": "unmet", "note": "test did not run", "category": CATEGORY}],
             "extra_findings": []}}))

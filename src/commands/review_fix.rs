@@ -1,14 +1,3 @@
-//! RFIX-1, "the reviewer fixes, another model confirms": what the runner does
-//! with an edit-mode review's `edits` and with a confirmer's answer, and
-//! where a task's fix stands (`review show`, `wait --run`, `review confirm`).
-//!
-//! An edit-mode REJECT with edits is applied by Thoth in the fix worktree
-//! (`worktrees/TASK-aN-fix`), held to `review_fix_edits`' bounds, and committed on
-//! `thoth/TASK/aN-fix`. The REJECT is recorded as a review row without a
-//! `verdict` event, so the task stays `in_review` until the confirmer
-//! answers: one `verdict` per edit-then-confirm chain, never two in one
-//! attempt. A refused fix is a plain REJECT.
-
 use crate::commands::review::{self, ReviewIngest};
 use crate::config::Paths;
 use crate::db;
@@ -25,38 +14,29 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-/// `verdict.detail.source` and `review show`'s `source` of a confirmer's
-/// verdict.
 pub const SOURCE_AUTHOR_CHECK: &str = "author_check";
-/// `review show`'s `mode` of a `review record`.
 pub const MODE_EXTERNAL: &str = "external";
 
-/// `worktrees/TASK-aN-fix`: one per attempt, detached.
 pub fn fix_worktree_path(paths: &Paths, repo_id: &str, task_id: &str, attempt: i64) -> PathBuf {
     paths
         .worktrees_dir(repo_id)
         .join(format!("{task_id}-a{attempt}-fix"))
 }
 
-/// `thoth/TASK/aN-fix`, the branch a confirmed fix is merged from.
 pub fn fix_branch(task_id: &str, attempt: i64) -> String {
     format!("{}-fix", crate::worktree::branch_name(task_id, attempt))
 }
 
-/// A reviewer run's newest `review_started` detail.
 pub fn started_detail(conn: &Connection, run_id: &str) -> Result<Option<Value>> {
     let detail: Option<String> =
         state::latest_event_detail_of_run(conn, run_id, event_type::REVIEW_STARTED)?;
     Ok(detail.and_then(|d| serde_json::from_str(&d).ok()))
 }
 
-/// The seq of a reviewer run's newest `review_started` event.
 fn started_seq(conn: &Connection, run_id: &str) -> Result<Option<i64>> {
     state::latest_event_seq_of_run(conn, run_id, event_type::REVIEW_STARTED)
 }
 
-/// The mode a `review_started` detail records; `review` for one written
-/// before RFIX-1.
 pub fn mode_of(started: Option<&Value>) -> ReviewMode {
     started
         .and_then(|d| d["mode"].as_str())
@@ -64,12 +44,10 @@ pub fn mode_of(started: Option<&Value>) -> ReviewMode {
         .unwrap_or(ReviewMode::Review)
 }
 
-/// A reviewer run's mode.
 pub fn run_mode(conn: &Connection, run_id: &str) -> Result<ReviewMode> {
     Ok(mode_of(started_detail(conn, run_id)?.as_ref()))
 }
 
-/// The `mode` `review show` reports for one review row.
 fn row_mode(conn: &Connection, r: &state::Review) -> Result<String> {
     Ok(match &r.reviewer_run_id {
         None => MODE_EXTERNAL.to_string(),
@@ -77,7 +55,6 @@ fn row_mode(conn: &Connection, r: &state::Review) -> Result<String> {
     })
 }
 
-/// The `review_fix_applied` / `review_fix_refused` detail naming `review_id`.
 fn fix_event(conn: &Connection, task_id: &str, review_id: &str) -> Result<Option<(String, Value)>> {
     for e in state::events_since(conn, 0, Some(task_id))?.into_iter().rev() {
         if e.event_type != event_type::REVIEW_FIX_APPLIED && e.event_type != event_type::REVIEW_FIX_REFUSED {
@@ -91,8 +68,6 @@ fn fix_event(conn: &Connection, task_id: &str, review_id: &str) -> Result<Option
     Ok(None)
 }
 
-/// `fix_verify.ok`: at least one check row, no failure, every row exit 0
-/// with no `error` (output collected in full).
 pub fn verify_ok(detail: &Value) -> bool {
     let rows = detail["results"].as_array();
     rows.is_some_and(|r| !r.is_empty())
@@ -100,30 +75,31 @@ pub fn verify_ok(detail: &Value) -> bool {
         && rows.into_iter().flatten().all(|r| r["exit_code"].as_i64() == Some(0) && r["error"].is_null())
 }
 
-/// A run's newest `verify_ran`: (seq, detail).
 pub fn latest_verify(conn: &Connection, run_id: &str) -> Result<Option<(i64, Value)>> {
     let row: Option<(i64, String)> =
         state::latest_event_seq_detail_of_run(conn, run_id, event_type::VERIFY_RAN)?;
     Ok(row.map(|(seq, d)| (seq, serde_json::from_str(&d).unwrap_or(Value::Null))))
 }
 
-/// The `fix_verify` object of a confirm run.
 pub fn fix_verify_for(seq: i64, detail: &Value) -> Value {
-    json!({"seq": seq, "ok": verify_ok(detail), "failures": detail["failures"].as_u64().unwrap_or(0)})
+    json!({
+        "seq": seq,
+        "ok": verify_ok(detail),
+        "failures": detail["failures"].as_u64().unwrap_or(0),
+        "no_new_failures": no_new_failures(detail),
+        "base": crate::base_compare::view(&detail["base_comparison"]),
+    })
 }
 
-/// Where a task's newest review and its fix stand.
+pub fn no_new_failures(detail: &Value) -> bool {
+    verify_ok(detail) || detail["base_comparison"]["decision"] == crate::base_compare::NO_NEW_FAILURES
+}
+
 pub struct State {
     pub reviews: Vec<state::Review>,
-    /// The newest review row's mode, `None` without one.
     pub mode: Option<String>,
-    /// The newest review row is an applied fix, the task is `in_review`, and
-    /// the newest completed implementer run is still the one it judged.
     pub pending_fix: bool,
-    /// The newest applied edit review and its `review_fix_applied` detail,
-    /// when it is the newest review row.
     pub applied: Option<(state::Review, Value)>,
-    /// `review show`'s `fix`: the newest edit-mode review, or null.
     pub fix: Value,
 }
 
@@ -175,7 +151,12 @@ fn fix_json(conn: &Connection, task_id: &str, r: &state::Review) -> Result<Value
             }
             if let Some(run) = &r.reviewer_run_id {
                 if let Some((seq, vd)) = latest_verify(conn, run)? {
-                    v["verify"] = json!({"seq": seq, "ok": verify_ok(&vd), "head_commit": vd["head_commit"]});
+                    v["verify"] = json!({
+                        "seq": seq,
+                        "ok": verify_ok(&vd),
+                        "head_commit": vd["head_commit"],
+                        "no_new_failures": no_new_failures(&vd),
+                    });
                 }
             }
         }
@@ -191,7 +172,6 @@ fn fix_json(conn: &Connection, task_id: &str, r: &state::Review) -> Result<Value
     Ok(v)
 }
 
-/// Why `review confirm` cannot run: there is no pending fix.
 pub fn no_pending_fix(task_id: &str, st: &State, conn: &Connection) -> Result<String> {
     let any_edit = !st.fix.is_null();
     Ok(if !any_edit {
@@ -213,9 +193,6 @@ pub fn no_pending_fix(task_id: &str, st: &State, conn: &Connection) -> Result<St
     })
 }
 
-/// The fix's verify, as `review confirm` requires it: the edit run's newest
-/// `verify_ran` ran on FIX itself (not `--at-base`), FIX before and after,
-/// and the worktree stayed clean. `Ok((seq, detail))` or the refusal.
 pub fn usable_verify(conn: &Connection, edit_run: &str, fix_commit: &str) -> Result<std::result::Result<(i64, Value), String>> {
     let hint = format!("run `thoth verify {edit_run}` on the fix first (it runs in the fix worktree)");
     let Some((seq, d)) = latest_verify(conn, edit_run)? else {
@@ -239,8 +216,6 @@ pub fn usable_verify(conn: &Connection, edit_run: &str, fix_commit: &str) -> Res
     Ok(Ok((seq, d)))
 }
 
-/// The fix worktree as a confirm needs it: HEAD and the fix branch at FIX,
-/// no project file changed (ignored files, such as build output, are fine).
 pub fn fix_worktree_ready(root: &Path, wt: &Path, branch: &str, fix_commit: &str) -> std::result::Result<(), String> {
     if !wt.join(".git").exists() {
         return Err(format!("the fix worktree {} is gone", wt.display()));
@@ -267,7 +242,6 @@ pub fn fix_worktree_ready(root: &Path, wt: &Path, branch: &str, fix_commit: &str
     }
 }
 
-/// The confirmer's four input files, masked.
 pub fn write_confirm_input(
     root: &Path,
     task: &state::Task,
@@ -306,10 +280,6 @@ pub fn write_confirm_input(
     Ok(counts)
 }
 
-/// The runner's check right before it launches a confirmer: the fix it was
-/// started for is still pending and the fix worktree still at it; then the
-/// confirmer's input, masked. Returns the redaction counts and the fix
-/// commit.
 pub fn prepare_confirm_launch(conn: &Connection, root: &Path, run: &Run, masker: &Masker) -> Result<(Counts, String)> {
     let started = started_detail(conn, &run.run_id)?.unwrap_or(Value::Null);
     let confirms = started["confirms_review_id"].as_str().unwrap_or_default();
@@ -330,16 +300,12 @@ pub fn prepare_confirm_launch(conn: &Connection, root: &Path, run: &Run, masker:
     Ok((counts, fix_commit))
 }
 
-/// Everything the runner's ingest of a fix needs besides the run.
 pub struct Ctx<'a> {
     pub paths: &'a Paths,
     pub repo_id: &'a str,
     pub root: &'a Path,
 }
 
-/// The runner's ingest of an edit-mode review. Validated exactly as a review
-/// is; then `edits` must be an array, empty unless the verdict is REJECT. A
-/// REJECT with edits gets its fix applied or refused.
 pub fn ingest_edit(
     conn: &Connection,
     ctx: &Ctx<'_>,
@@ -360,15 +326,7 @@ pub fn ingest_edit(
             json!({"stage": "target"}),
         );
     }
-    // REV-3: every verdict this report records is held to the required
-    // checks exactly as a plain review's is. Edit mode is `review start`'s
-    // default for a code task (RFIX-2), so skipping this let a PASS settle
-    // the task while a required check had not run. A REJECT whose fix is
-    // applied records no verdict: the confirm does, and holds the fix's own
-    // verify to the rule; a refused fix puts the report back under it.
     let gate = review::required_checks_gate(conn, task, &doc, target_run_id);
-    // MEAS-1: the marks on the previous REJECT, checked once; whichever row
-    // this report writes (plain, applied fix or refused fix) carries them.
     let marks = crate::prior_rejection::for_review(conn, task, target_run_id, json_text);
     let raw: Value = serde_json::from_str(review::strip_bom(json_text)).unwrap_or(Value::Null);
     let items = match review_fix_edits::edit_list(&raw) {
@@ -403,8 +361,6 @@ pub fn ingest_edit(
     let refusal = match attempt {
         Ok(fix) => match write_applied(conn, ctx, run, target_run_id, &doc, &marks, &review_id, &candidate, &branch, &wt, branch_before.as_deref(), &fix) {
             Ok(()) => {
-                // A review writes no `result_ingested`, so its run note keeps
-                // this text.
                 let note = format!(
                     "REJECT with a fix of {} edit(s) applied on {branch} ({}); awaiting verify and review confirm",
                     fix.bound.len(),
@@ -423,8 +379,6 @@ pub fn ingest_edit(
         Err(r) => r,
     };
     let (refusal, diff) = refusal;
-    // Nothing of the fix stays: the worktree back at the candidate, the
-    // branch where it was.
     if let Err(e) = review_fix_edits::reset_worktree(&wt, &candidate) {
         crate::runner::log_runner_error(Path::new(&run.run_dir), &format!("resetting the fix worktree failed: {e:#}"));
     }
@@ -433,7 +387,6 @@ pub fn ingest_edit(
             crate::runner::log_runner_error(Path::new(&run.run_dir), &format!("restoring branch {branch} failed: {e:#}"));
         }
     }
-    // REV-3: with no fix pending, this REJECT is recorded as a verdict.
     let not_run = match gate {
         Ok(list) => list,
         Err((why, detail)) => {
@@ -468,9 +421,6 @@ pub fn ingest_edit(
     ingested
 }
 
-/// A review row and its `verdict`, as `ingest_review` writes them, plus
-/// `extra` keys on the verdict and, for a refused fix, the
-/// `review_fix_refused` event before them in the same transaction.
 #[allow(clippy::too_many_arguments)]
 fn write_plain(
     conn: &Connection,
@@ -499,7 +449,6 @@ fn write_plain(
         unopened: Some(&unopened),
         opened_in_stream: Some(&in_stream),
         source: None,
-        // REV-3: what the edit review was checked against.
         checks_not_run: Some(not_run),
         prior_rejection: marks.event_value(),
     });
@@ -510,6 +459,7 @@ fn write_plain(
     }
     let written = (|| -> Result<()> {
         let tx = db::write_tx(conn)?;
+        review::refuse_closed(&tx, &run.task_id)?;
         if let Some((_, r)) = &refused {
             state::append_event(
                 &tx,
@@ -547,7 +497,6 @@ fn write_plain(
     }
 }
 
-/// A fix that passed every bound, committed but not yet on its branch.
 struct Fix {
     bound: Vec<Bound>,
     ops: Vec<review_fix_edits::AppliedOp>,
@@ -557,9 +506,6 @@ struct Fix {
 
 type Refused = (Refusal, Option<review_fix_edits::Diff>);
 
-/// AC3's checks in their order, then the commit. The worktree is left with
-/// the fix applied on success and in whatever state on a refusal (the caller
-/// resets it).
 #[allow(clippy::too_many_arguments)]
 fn try_fix(
     conn: &Connection,
@@ -573,7 +519,6 @@ fn try_fix(
     findings: &Findings,
 ) -> std::result::Result<Fix, Refused> {
     let write = |e: anyhow::Error| (Refusal::new(stage::WRITE, format!("{e:#}")), None);
-    // (f) the reviewer left the worktree exactly at the candidate.
     let head = crate::worktree::rev_parse_head(wt).map_err(write)?;
     if head != candidate {
         return Err((Refusal::new(stage::WORKTREE, format!("the reviewer moved the fix worktree's HEAD to {head}; it must stay at the candidate {candidate}")), None));
@@ -589,12 +534,12 @@ fn try_fix(
     let edits: Vec<review_fix_edits::FixEdit> = bound.iter().map(|b| b.edit.clone()).collect();
     let ops = review_fix_edits::apply(wt, &edits).map_err(|r| (r, None))?;
     review_fix_edits::check_size(&bound, findings).map_err(|r| (r, None))?;
+    crate::triage::behaviour_coverage(&bound, findings).map_err(|r| (r, None))?;
     let index = Path::new(&run.run_dir).join("fix-index");
     let staged = review_fix_edits::Staged::new(wt, candidate, &index).map_err(write)?;
     let diff = staged.diff().map_err(write)?;
     review_fix_edits::check_bounds(&diff).map_err(|r| (r, Some(diff.clone())))?;
     let refuse = |stage_: &'static str, why: String| (Refusal::new(stage_, why), Some(diff.clone()));
-    // (c) no spec file, before or after.
     for f in &diff.files {
         if f.status != "added" {
             let before = staged_candidate_text(ctx.root, candidate, &f.path);
@@ -630,7 +575,6 @@ fn try_fix(
     Ok(Fix { bound, ops, diff, fix_commit })
 }
 
-/// A file's text at `commit`, or `None` when it is not there or not text.
 fn staged_candidate_text(root: &Path, commit: &str, path: &str) -> Option<String> {
     let mut cmd = std::process::Command::new("git");
     cmd.args(["show", &format!("{commit}:{path}")]).current_dir(root);
@@ -642,11 +586,6 @@ fn staged_candidate_text(root: &Path, commit: &str, path: &str) -> Option<String
     String::from_utf8(out.stdout).ok()
 }
 
-/// Moves the fix branch and the worktree to the fix, records its evidence,
-/// the REJECT review row and `review_fix_applied`, all after re-checking in
-/// one write transaction that the task is still `in_review`, the review's
-/// target is still the newest implementer run, and nothing superseded this
-/// review. Any failure puts the branch back (the caller resets the worktree).
 #[allow(clippy::too_many_arguments)]
 fn write_applied(
     conn: &Connection,
@@ -736,9 +675,6 @@ fn write_applied(
     Ok(())
 }
 
-/// What a confirmer's document invalid (or out of date) writes: one
-/// `review_invalid` (`source` `author_check`); the task stays `in_review`
-/// and the fix stays pending, so the confirm can be run again.
 fn confirm_invalid(conn: &Connection, run: &Run, stage_: &str, reason: String) -> ReviewIngest {
     let _ = state::append_event(
         conn,
@@ -758,16 +694,10 @@ fn confirm_invalid(conn: &Connection, run: &Run, stage_: &str, reason: String) -
     }
 }
 
-/// A confirmer that left no readable `review.json`: invalid, the fix still
-/// pending.
 pub fn confirm_read_failed(conn: &Connection, run: &Run, reason: String) -> ReviewIngest {
     confirm_invalid(conn, run, "read", reason)
 }
 
-/// After a confirmer that changed the fix worktree: puts it back at
-/// `fix_commit` while `branch` still points there, so the fix stays
-/// confirmable; a moved branch or a missing worktree is left for the
-/// commander. Says what it did, for the `review_invalid` reason.
 fn restore_fix_worktree(root: &Path, wt: &Path, branch: &str, fix_commit: &str) -> String {
     match review_fix_edits::branch_sha(root, branch) {
         Ok(Some(s)) if s == fix_commit => {
@@ -784,20 +714,14 @@ fn restore_fix_worktree(root: &Path, wt: &Path, branch: &str, fix_commit: &str) 
     }
 }
 
-/// The confirmer's document rules, worded for `review.json`.
 fn reword(e: spec_edits::ConfirmError) -> String {
     e.to_string().replace("spec-review.json", "review.json")
 }
 
-/// A finding copied from the edit review, without its `fix_size` and
-/// `category` (those were counted with the edit review already).
 fn strip_extra(e: &ExtraFinding) -> ExtraFinding {
     ExtraFinding { fix_size: None, category: None, ..e.clone() }
 }
 
-/// The runner's ingest of a confirmer's answer: the worktree, the document,
-/// then in one transaction the checks that depend on the task's state and
-/// the writes (review row, task status from `in_review`, `verdict`).
 pub fn ingest_confirm(conn: &Connection, ctx: &Ctx<'_>, run: &Run, json_text: &str) -> ReviewIngest {
     let started = match started_detail(conn, &run.run_id) {
         Ok(Some(d)) => d,
@@ -828,6 +752,7 @@ pub fn ingest_confirm(conn: &Connection, ctx: &Ctx<'_>, run: &Run, json_text: &s
     let author = doc;
     let approve = author.verdict.trim() == "APPROVE";
     let verify_ok = fix_verify["ok"] == json!(true);
+    let no_new = verify_ok || fix_verify["no_new_failures"] == json!(true);
     let verify_detail = fix_verify["seq"]
         .as_i64()
         .and_then(|seq| {
@@ -864,14 +789,8 @@ pub fn ingest_confirm(conn: &Connection, ctx: &Ctx<'_>, run: &Run, json_text: &s
             return Ok(Err(("superseded", "the applied fix is not the commit this confirm judged".to_string())));
         }
         let edit_run_id = edit_row.reviewer_run_id.clone().unwrap_or_default();
-        // REV-3: the fix is what a PASS settles, and its verify is recorded on
-        // the edit review run; a required check that did not run there, by
-        // REV-3's own rule, keeps the confirm from passing, whatever the
-        // confirmer said and whatever `fix_verify.ok` is.
         let not_run = crate::required_checks::for_run(&tx, &run.task_id, &current.spec, Some(&edit_run_id))?;
-        let verdict = if approve && verify_ok && not_run.is_empty() { Verdict::Pass } else { Verdict::Reject };
-        // GATE-1: the fix's protected changes, approved on the edit review
-        // run, checked again under the write lock before a PASS is written.
+        let verdict = if approve && no_new && not_run.is_empty() { Verdict::Pass } else { Verdict::Reject };
         if verdict == Verdict::Pass {
             if let Some(why) = pass_protected_stop(&tx, &run.task_id, &edit_run_id)? {
                 return Ok(Err((stage::PROTECTED, why)));
@@ -879,9 +798,10 @@ pub fn ingest_confirm(conn: &Connection, ctx: &Ctx<'_>, run: &Run, json_text: &s
         }
         let original: Findings = serde_json::from_str(&edit_row.findings).unwrap_or_default();
         let findings = if verdict == Verdict::Pass {
-            pass_findings(&original, &edits, &applied, &verify_detail, &fix_commit, &branch, &run.run_id)
+            let shared = if verify_ok { Vec::new() } else { same_as_base_checks(&fix_verify["base"]) };
+            pass_findings(&original, &edits, &applied, &verify_detail, &fix_commit, &branch, &run.run_id, &shared)
         } else {
-            reject_findings(&original, &edits, &author, &verify_detail, verify_ok, &not_run, &fix_commit, &applied)
+            reject_findings(&original, &edits, &author, &verify_detail, &fix_verify, &not_run, &fix_commit, &applied)
         };
         let copied = if verdict == Verdict::Pass {
             findings.extra_findings.len()
@@ -890,8 +810,6 @@ pub fn ingest_confirm(conn: &Connection, ctx: &Ctx<'_>, run: &Run, json_text: &s
         };
         let mut stored = serde_json::to_value(&findings)?;
         stored["author_check"] = json!({"confirms_review_id": confirms, "copied_extra_findings": copied});
-        // MEAS-1 (D6): the edit review's marks and check, copied unchanged;
-        // retro counts them on the edit review only.
         let marks = crate::prior_rejection::Marks::from_stored(&edit_row.findings);
         marks.add_to(&mut stored);
         let row = state::Review {
@@ -920,7 +838,6 @@ pub fn ingest_confirm(conn: &Connection, ctx: &Ctx<'_>, run: &Run, json_text: &s
             unopened: Some(&unopened),
             opened_in_stream: Some(&in_stream),
             source: None,
-            // REV-3: the required checks not run on the fix's verify run.
             checks_not_run: Some(&not_run),
             prior_rejection: marks.event_value(),
         });
@@ -953,7 +870,13 @@ pub fn ingest_confirm(conn: &Connection, ctx: &Ctx<'_>, run: &Run, json_text: &s
                 "confirmer {} over {} edit(s), fix verify {}: {}",
                 author.verdict.trim(),
                 edits.len(),
-                if verify_ok { "green" } else { "not green" },
+                if verify_ok {
+                    "green"
+                } else if no_new {
+                    "not green, with only failures the base commit has too"
+                } else {
+                    "not green"
+                },
                 verdict.as_str()
             );
             ReviewIngest {
@@ -967,7 +890,18 @@ pub fn ingest_confirm(conn: &Connection, ctx: &Ctx<'_>, run: &Run, json_text: &s
     }
 }
 
-/// The evidence codes of a verify's rows.
+fn same_as_base_checks(base: &Value) -> Vec<String> {
+    let mut ids: Vec<String> = base["checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| e["comparison"] == crate::base_compare::SAME_AS_BASE)
+        .filter_map(|e| e["check_id"].as_str().map(str::to_string))
+        .collect();
+    ids.dedup();
+    ids
+}
+
 fn verify_codes(detail: &Value) -> Vec<String> {
     detail["results"]
         .as_array()
@@ -977,7 +911,6 @@ fn verify_codes(detail: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Which extra findings an edit list binds.
 fn bound_extras(edits: &[Value]) -> Vec<usize> {
     edits
         .iter()
@@ -992,7 +925,6 @@ fn bound_extras(edits: &[Value]) -> Vec<usize> {
         .collect()
 }
 
-/// Which criteria an edit list binds, trimmed.
 fn bound_criteria(edits: &[Value]) -> Vec<String> {
     edits
         .iter()
@@ -1002,13 +934,7 @@ fn bound_criteria(edits: &[Value]) -> Vec<String> {
         .collect()
 }
 
-/// A confirmed fix's PASS record: an unmet criterion an edit was bound to is
-/// met and cites the fix's diff and its verify; only the extra findings no
-/// edit was bound to stay. REV-2 (AC4): an unmet criterion no edit was bound
-/// to (after `check_size`, only an advisory one) stays exactly as the edit
-/// review judged it, because the fix did not touch it; an unbound extra
-/// finding whose category is advisory keeps its `fix_size` and `category`,
-/// every other one loses both (`strip_extra`) and so counts as blocking.
+#[allow(clippy::too_many_arguments)]
 fn pass_findings(
     original: &Findings,
     edits: &[Value],
@@ -1017,7 +943,16 @@ fn pass_findings(
     fix_commit: &str,
     branch: &str,
     confirm_run: &str,
+    shared: &[String],
 ) -> Findings {
+    let shared_note = if shared.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; its verify is red only with failures the task's base commit has too ({})",
+            shared.join(", ")
+        )
+    };
     let mut evidence: Vec<String> = applied["diff_code"].as_str().map(str::to_string).into_iter().collect();
     evidence.extend(verify_codes(verify));
     let bound_ids = bound_criteria(edits);
@@ -1036,7 +971,7 @@ fn pass_findings(
                 c.verdict = "met".into();
                 c.evidence = evidence.clone();
                 c.note = Some(format!(
-                    "met by the review fix {fix_commit} on {branch}, verified and confirmed by run {confirm_run}"
+                    "met by the review fix {fix_commit} on {branch}, verified and confirmed by run {confirm_run}{shared_note}"
                 ));
             }
             c
@@ -1059,17 +994,13 @@ fn pass_findings(
     Findings { criteria, extra_findings, sources: Vec::new() }
 }
 
-/// A refused confirm's REJECT record: the edit review's findings as they
-/// were, then one extra finding per revise, one for a red verify, and one
-/// saying the fix was not adopted. REV-3: one blocking `check_not_run`
-/// finding per required check that did not run on the fix's verify run.
 #[allow(clippy::too_many_arguments)]
 fn reject_findings(
     original: &Findings,
     edits: &[Value],
     author: &spec_edits::ConfirmDocument,
     verify: &Value,
-    verify_ok: bool,
+    fix_verify: &Value,
     not_run: &[crate::required_checks::NotRun],
     fix_commit: &str,
     applied: &Value,
@@ -1095,19 +1026,40 @@ fn reject_findings(
             .unwrap_or("?");
         extra_findings.push(new(format!("author check REVISE on fix edit {} ({path}): {}", a.index, a.note.trim()), Vec::new()));
     }
-    if !verify_ok {
+    let verify_ok = fix_verify["ok"] == json!(true);
+    let no_new = verify_ok || fix_verify["no_new_failures"] == json!(true);
+    if !no_new {
+        let entries = fix_verify["base"]["checks"].as_array().cloned().unwrap_or_default();
         let failing: Vec<String> = verify["results"]
             .as_array()
             .into_iter()
             .flatten()
             .filter(|r| r["exit_code"].as_i64() != Some(0) || !r["error"].is_null())
-            .map(|r| {
-                format!(
-                    "{} exit {} ({})",
+            .filter_map(|r| {
+                let entry = r["evidence"]
+                    .as_str()
+                    .and_then(|code| entries.iter().find(|e| e["candidate_evidence"].as_str() == Some(code)));
+                let comparison = entry.and_then(|e| e["comparison"].as_str());
+                if comparison == Some(crate::base_compare::SAME_AS_BASE) {
+                    return None;
+                }
+                let introduced: Vec<&str> = match (comparison, entry) {
+                    (Some(crate::base_compare::INTRODUCED), Some(e)) => {
+                        e["introduced"].as_array().into_iter().flatten().filter_map(Value::as_str).collect()
+                    }
+                    _ => Vec::new(),
+                };
+                let tests = if introduced.is_empty() {
+                    String::new()
+                } else {
+                    format!(" introduced {}", introduced.join(", "))
+                };
+                Some(format!(
+                    "{} exit {} ({}){tests}",
                     r["check_id"].as_str().unwrap_or("?"),
                     r["exit_code"].as_i64().map(|c| c.to_string()).unwrap_or_else(|| "none".into()),
                     r["evidence"].as_str().unwrap_or("-")
-                )
+                ))
             })
             .collect();
         let what = if failing.is_empty() { "no check ran".to_string() } else { failing.join(", ") };
@@ -1135,9 +1087,6 @@ fn reject_findings(
     Findings { criteria, extra_findings, sources: Vec::new() }
 }
 
-/// `review show`'s `merge_branch` and `merge_commit`: only for a passed task
-/// whose newest record is a PASS of the newest implementer run, and whose ref
-/// still points at the commit that was judged.
 pub fn merge_target(
     conn: &Connection,
     root: &Path,
@@ -1172,10 +1121,6 @@ pub fn merge_target(
     }
 }
 
-/// GATE-1: why a confirm may not write a PASS - the edit review's run is gone,
-/// or the fix's protected changes (the edit run's newest diff evidence) are not
-/// all approved or not readable. `None` when the PASS may go on. Read inside
-/// the confirm's write transaction.
 fn pass_protected_stop(conn: &Connection, task_id: &str, edit_run_id: &str) -> Result<Option<String>> {
     Ok(match state::get_run(conn, edit_run_id)? {
         None => Some(format!("the edit review's run {edit_run_id} is gone")),
@@ -1183,9 +1128,6 @@ fn pass_protected_stop(conn: &Connection, task_id: &str, edit_run_id: &str) -> R
     })
 }
 
-/// `wait --run`'s `pending_fix` for one run: `null` for a run that is not a
-/// code review; otherwise whether the task has a pending fix this run is the
-/// edit review of, or a confirm of.
 pub fn pending_fix_for_run(conn: &Connection, run: &Run) -> Result<Value> {
     if run.role != role::REVIEWER {
         return Ok(Value::Null);
@@ -1207,9 +1149,6 @@ pub fn pending_fix_for_run(conn: &Connection, run: &Run) -> Result<Value> {
 mod tests {
     use super::*;
 
-    /// TESTGAP-2: the PASS-time recheck of the confirm's write transaction.
-    /// No CLI test reaches it: the earlier gate of `review confirm` has
-    /// already refused by then. Built over an in-memory state database.
     fn db() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         crate::db::migrations::migrate_state(&conn).unwrap();

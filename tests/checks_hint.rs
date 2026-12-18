@@ -1,6 +1,3 @@
-//! LESS-3 (H3): `checks add` reminds about `cargo test --no-fail-fast`
-//! without refusing anything.
-
 mod common;
 
 use serde_json::{json, Value};

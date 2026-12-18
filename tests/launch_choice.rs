@@ -1,18 +1,3 @@
-//! RJ-1: Thoth only records and dispatches; it no longer picks the profile,
-//! model or effort. `auto` is refused, the first launch gives `--model` and
-//! `--effort` (a reroute in the same attempt keeps the previous run's), every
-//! launch writes a `launch_choice` record, `require-reason` asks for a reason
-//! on every launch, `recommend` lists account facts only, a quota stop points
-//! to the profiles that still have quota, and the retired
-//! `same-provider-rotation` key is ignored. Always the fakes (`fake-claude`,
-//! `fake-codex`); nothing here reaches a network or a real harness.
-//!
-//! Every check reads back through `thoth` itself (`status`, `events`,
-//! `profile list`, `profile usage`, `recommend`), never the databases. Only
-//! the setup no command can make (a parked profile with a reset window) is
-//! written straight into them, with helpers copied from
-//! tests/failure_classes.rs, because those files are not modules.
-
 mod common;
 
 use common::Fixture;
@@ -23,8 +8,6 @@ use std::path::Path;
 use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
 
 const CODEX_MODEL: &str = "gpt-5.6-luna";
-
-// --- copied from tests/failure_classes.rs ----------------------------------------
 
 fn at(delta: Duration) -> String {
     (OffsetDateTime::now_utc() + delta).format(&Rfc3339).unwrap()
@@ -58,8 +41,6 @@ fn park(f: &Fixture, id: &str, since: &str) {
     .unwrap();
 }
 
-// --- this file's own -----------------------------------------------------------
-
 fn init() -> Fixture {
     let f = common::fixture();
     f.cmd().arg("init").assert().success();
@@ -71,14 +52,12 @@ fn json_out(c: &mut assert_cmd::Command) -> Value {
     serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap()
 }
 
-/// A command with the fake's scenario and task set.
 fn envd(f: &Fixture, scenario: &str, task_id: &str) -> assert_cmd::Command {
     let mut c = f.cmd();
     c.env("FAKE_SCENARIO", scenario).env("FAKE_TASK_ID", task_id);
     c
 }
 
-/// `ARGS... --json`, which must exit 0.
 fn launch_ok(f: &Fixture, task_id: &str, scenario: &str, args: &[&str]) -> Value {
     let mut c = envd(f, scenario, task_id);
     c.args(args).arg("--json");
@@ -86,7 +65,6 @@ fn launch_ok(f: &Fixture, task_id: &str, scenario: &str, args: &[&str]) -> Value
     serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap()
 }
 
-/// `ARGS...` that must exit 1; returns stderr.
 fn launch_refused(f: &Fixture, task_id: &str, args: &[&str]) -> String {
     let out = envd(f, "ok", task_id).args(args).output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
@@ -103,14 +81,11 @@ fn status_json(f: &Fixture, task_id: &str) -> Value {
     json_out(f.cmd().args(["status", task_id, "--json"]))
 }
 
-/// The task's status, from `status --json`.
 fn task_status(f: &Fixture, task_id: &str) -> String {
     let s = status_json(f, task_id);
     s["status"].as_str().unwrap_or_else(|| panic!("no status: {s}")).to_string()
 }
 
-/// Polls `status --json` until the task is in one of `wanted`, for at most
-/// `secs` seconds.
 fn wait_status(f: &Fixture, task_id: &str, wanted: &[&str], secs: u64) -> String {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
     loop {
@@ -126,7 +101,6 @@ fn wait_status(f: &Fixture, task_id: &str, wanted: &[&str], secs: u64) -> String
     }
 }
 
-/// The task's events, from `events --task TASK --json`.
 fn events(f: &Fixture, task_id: &str) -> Vec<Value> {
     let v = json_out(f.cmd().args(["events", "--task", task_id, "--json"]));
     v["events"].as_array().unwrap_or_else(|| panic!("no events: {v}")).clone()
@@ -139,7 +113,6 @@ fn event_types(f: &Fixture, task_id: &str) -> Vec<String> {
         .collect()
 }
 
-/// The profile's status, from `profile list --json`.
 fn profile_status(f: &Fixture, id: &str) -> String {
     let v = json_out(f.cmd().args(["profile", "list", "--json"]));
     v["profiles"]
@@ -153,7 +126,6 @@ fn profile_status(f: &Fixture, id: &str) -> String {
         .to_string()
 }
 
-/// The profile's `recommend --role ROLE --task TASK --json` candidate.
 fn candidate(f: &Fixture, role: &str, task_id: &str, id: &str) -> Value {
     let v = json_out(f.cmd().args(["recommend", "--role", role, "--task", task_id, "--json"]));
     v["candidates"]
@@ -165,8 +137,6 @@ fn candidate(f: &Fixture, role: &str, task_id: &str, id: &str) -> Value {
         .clone()
 }
 
-/// What a refusal must leave as it was: the task's runs (from `status
-/// --json`) and the newest event seq (from `events --json`).
 fn written(f: &Fixture, task_id: &str) -> (Value, Value) {
     let runs = status_json(f, task_id)["runs"].clone();
     let seq = json_out(f.cmd().args(["events", "--json"]))["last_seq"].clone();
@@ -192,7 +162,6 @@ fn warnings(v: &Value) -> Vec<String> {
         .collect()
 }
 
-/// The detail of the run's one `launch_choice` event, from `events --json`.
 fn choice(f: &Fixture, task_id: &str, run_id: &str) -> Value {
     let rows: Vec<Value> = events(f, task_id)
         .into_iter()
@@ -202,7 +171,6 @@ fn choice(f: &Fixture, task_id: &str, run_id: &str) -> Value {
     rows[0]["detail"].clone()
 }
 
-/// The status `--json` row of one run.
 fn status_run(f: &Fixture, task_id: &str, run_id: &str) -> Value {
     let s = status_json(f, task_id);
     s["runs"]
@@ -221,7 +189,6 @@ fn require_reason(f: &Fixture, value: &str) {
         .success();
 }
 
-/// A codex `models_cache.json` that lists `CODEX_MODEL` with its levels.
 fn write_codex_cache(cfg: &Path) {
     fs::write(
         cfg.join("models_cache.json"),
@@ -232,8 +199,6 @@ fn write_codex_cache(cfg: &Path) {
 }
 
 const DISPATCH: &str = "dispatch";
-
-// (a) -------------------------------------------------------------------------
 
 #[test]
 fn auto_values_are_refused_and_write_nothing() {
@@ -246,8 +211,6 @@ fn auto_values_are_refused_and_write_nothing() {
         &[DISPATCH, &task, "--profile", "claude-a", "--model", "auto", "--effort", "medium"],
         &[DISPATCH, &task, "--profile", "claude-a", "--model", " Auto ", "--effort", "medium"],
         &[DISPATCH, &task, "--profile", "claude-a", "--model", "sonnet", "--effort", "AUTO"],
-        // the task is queued: the auto refusal comes before review start's
-        // status check
         &["review", "start", &task, "--profile", "auto", "--model", "opus", "--effort", "high"],
         &["spec", "review", "start", &task, "--profile", "auto", "--model", "opus", "--effort", "high"],
     ];
@@ -261,8 +224,6 @@ fn auto_values_are_refused_and_write_nothing() {
     assert_eq!(written(&f, &task), before);
     assert_eq!(task_status(&f, &task), "queued");
 }
-
-// (b) -------------------------------------------------------------------------
 
 #[test]
 fn a_first_launch_needs_model_and_effort() {
@@ -290,22 +251,18 @@ fn a_first_launch_needs_model_and_effort() {
     };
     let same_attempt = "a reroute in the same attempt keeps the previous run's";
 
-    // the first dispatch
     refusals(&[DISPATCH, &task, "--profile", "claude-a"], same_attempt);
     let d = launch_ok(&f, &task, "hooks", &[DISPATCH, &task, "--profile", "claude-a", "--model", "sonnet", "--effort", "medium"]);
     assert_eq!(f.wait_for(&task, "180s").1, "in_review", "{}", f.explain_run(&run_id_of(&d)));
 
-    // the first review of the attempt, and a spec review (every time)
     refusals(&["review", "start", &task, "--profile", "claude-b"], same_attempt);
     refusals(&["spec", "review", "start", &task, "--profile", "claude-b"], "spec review start needs them every time");
 
-    // a rework after a REJECT is a new attempt: nothing to keep
     let r = launch_ok(&f, &task, "review_reject", &["review", "start", &task, "--profile", "claude-b", "--model", "haiku"]);
     wait_run(&f, &run_id_of(&r));
     assert_eq!(wait_status(&f, &task, &["pass", "reject", "unverified"], 30), "reject");
     refusals(&[DISPATCH, &task, "--profile", "claude-a"], same_attempt);
 
-    // a model without an effort setting needs no --effort
     let d = launch_ok(&f, &task, "ok", &[DISPATCH, &task, "--profile", "claude-a", "--model", "haiku"]);
     let run = run_id_of(&d);
     assert_eq!(d["attempt"], 2, "{d}");
@@ -315,8 +272,6 @@ fn a_first_launch_needs_model_and_effort() {
     assert!(choice(&f, &task, &run)["actual"]["effort_requested"].is_null());
 }
 
-// (c) -------------------------------------------------------------------------
-
 #[test]
 fn a_reroute_in_the_same_attempt_keeps_model_and_effort() {
     let f = init();
@@ -325,7 +280,6 @@ fn a_reroute_in_the_same_attempt_keeps_model_and_effort() {
     f.add_profile("claude-c");
     let (task, _) = f.create_task(Fixture::SPEC);
 
-    // dispatch: the first run stops on quota
     let first = launch_ok(&f, &task, "quota", &[DISPATCH, &task, "--profile", "claude-a", "--model", "sonnet", "--effort", "high"]);
     let first = run_id_of(&first);
     assert_eq!(f.wait_for(&task, "180s").1, "interrupted");
@@ -345,7 +299,6 @@ fn a_reroute_in_the_same_attempt_keeps_model_and_effort() {
     assert_eq!(c["inherited"], json!({"model": true, "effort": true}), "{c}");
     assert_eq!(c["previous_run"], first.as_str(), "{c}");
 
-    // review start: the review of the same attempt, started again
     let r1 = launch_ok(&f, &task, "quota", &["review", "start", &task, "--profile", "claude-c", "--model", "opus", "--effort", "high"]);
     let r1 = run_id_of(&r1);
     wait_run(&f, &r1);
@@ -360,7 +313,6 @@ fn a_reroute_in_the_same_attempt_keeps_model_and_effort() {
     assert_eq!(c["inherited"], json!({"model": true, "effort": true}), "{c}");
     assert_eq!(c["previous_run"], r1.as_str(), "{c}");
 
-    // a model kept across harnesses is refused: codex -> claude
     let cfg = f.add_codex_profile("codex-a");
     write_codex_cache(&cfg);
     let (task2, _) = f.create_task(Fixture::SPEC);
@@ -372,8 +324,6 @@ fn a_reroute_in_the_same_attempt_keeps_model_and_effort() {
     assert!(stderr.contains("another harness"), "{stderr}");
     assert_eq!(written(&f, &task2), before);
 }
-
-// (d) -------------------------------------------------------------------------
 
 #[test]
 fn the_launch_choice_event_is_a_record() {
@@ -389,8 +339,8 @@ fn the_launch_choice_event_is_a_record() {
     assert_eq!(
         keys,
         [
-            "actual", "difficulty", "inherited", "previous_run", "reason", "require_reason", "risk",
-            "role", "source", "task_type"
+            "actual", "difficulty", "inherited", "previous_run", "read_first_count", "reason", "require_reason",
+            "risk", "role", "source", "task_type"
         ],
         "{c}"
     );
@@ -411,12 +361,10 @@ fn the_launch_choice_event_is_a_record() {
     let types = event_types(&f, &task);
     assert!(types.iter().any(|t| t == "launch_choice"), "{types:?}");
     assert!(!types.iter().any(|t| t == "auto_pick"), "{types:?}");
-    // the dispatch --json has no automatic-pick keys
     for key in ["auto", "auto_reasons", "live_quota_refresh"] {
         assert!(d.get(key).is_none(), "{key}: {d}");
     }
 
-    // a labelled task: the labels as written
     let spec = json!({"goal":"g","acceptance_criteria":["AC1: x"],"risk":"normal","task_type":"docs","difficulty":"high"});
     let (labelled, _) = f.create_task(&spec.to_string());
     let d = launch_ok(&f, &labelled, "ok", &[DISPATCH, &labelled, "--profile", "claude-a", "--model", "sonnet", "--effort", "low"]);
@@ -427,8 +375,6 @@ fn the_launch_choice_event_is_a_record() {
     assert_eq!(c["difficulty"], "high", "{c}");
     assert_eq!(c["risk"], "normal", "{c}");
 }
-
-// (e) -------------------------------------------------------------------------
 
 #[test]
 fn require_reason_is_needed_on_every_launch() {
@@ -446,12 +392,10 @@ fn require_reason_is_needed_on_every_launch() {
         assert_eq!(written(&f, &task), before, "{args:?}");
     };
 
-    // dispatch, the first launch
     refused(&[DISPATCH, &task, "--profile", "claude-a", "--model", "sonnet", "--effort", "medium"]);
     let d = launch_ok(&f, &task, "quota", &[DISPATCH, &task, "--profile", "claude-a", "--model", "sonnet", "--effort", "medium", "--reason", "first try"]);
     assert_eq!(f.wait_for(&task, "180s").1, "interrupted");
     assert_eq!(choice(&f, &task, &run_id_of(&d))["reason"], "first try");
-    // a reroute in the same attempt needs one too
     refused(&[DISPATCH, &task, "--profile", "claude-b"]);
     let d = launch_ok(&f, &task, "hooks", &[DISPATCH, &task, "--profile", "claude-b", "--reason", "  claude-a is out of quota  "]);
     assert_eq!(f.wait_for(&task, "180s").1, "in_review");
@@ -459,14 +403,12 @@ fn require_reason_is_needed_on_every_launch() {
     assert_eq!(c["reason"], "claude-a is out of quota", "{c}");
     assert_eq!(c["require_reason"], true, "{c}");
 
-    // review start
     refused(&["review", "start", &task, "--profile", "claude-a", "--model", "opus", "--effort", "high"]);
     let r = launch_ok(&f, &task, "review_pass", &["review", "start", &task, "--profile", "claude-a", "--model", "opus", "--effort", "high", "--reason", "other account"]);
     let r = run_id_of(&r);
     wait_run(&f, &r);
     assert_eq!(choice(&f, &task, &r)["reason"], "other account");
 
-    // spec review start
     let (task2, _) = f.create_task(Fixture::SPEC);
     let before = written(&f, &task2);
     let stderr = launch_refused(&f, &task2, &["spec", "review", "start", &task2, "--profile", "claude-a", "--model", "opus", "--effort", "high"]);
@@ -479,7 +421,6 @@ fn require_reason_is_needed_on_every_launch() {
     assert_eq!(c["reason"], "spec check", "{c}");
     assert_eq!(c["source"], "spec_review_start", "{c}");
 
-    // switched off: no reason needed, and none recorded
     require_reason(&f, "off");
     let (task3, _) = f.create_task(Fixture::SPEC);
     let d = launch_ok(&f, &task3, "ok", &[DISPATCH, &task3, "--profile", "claude-a", "--model", "sonnet", "--effort", "medium"]);
@@ -488,8 +429,6 @@ fn require_reason_is_needed_on_every_launch() {
     assert!(c["reason"].is_null(), "{c}");
     assert_eq!(c["require_reason"], false, "{c}");
 }
-
-// (f) -------------------------------------------------------------------------
 
 #[test]
 fn recommend_lists_account_facts_only() {
@@ -507,13 +446,9 @@ fn recommend_lists_account_facts_only() {
             let v = json_out(&mut c);
             let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
             keys.sort_unstable();
-            // RJ-2: the filtered tables, the score refresh and (with --task)
-            // the task's history join the account facts. CROSS-1: Thoth's own
-            // usage moved under each candidate's models, `unmatched` is new
-            // and `tables` is null without --tables.
             assert_eq!(
                 keys,
-                ["candidates", "live_quota_refresh", "model", "model_list_refresh", "quota_reserve_percent", "role", "score_refresh", "tables", "task_history", "task_id", "unmatched"],
+                ["candidates", "headline", "live_quota_refresh", "model", "model_list_refresh", "next_commands", "quota_reserve_percent", "role", "score_refresh", "tables", "task_history", "task_id", "unmatched"],
                 "{v}"
             );
             assert!(v["tables"].is_null(), "{v}");
@@ -530,12 +465,9 @@ fn recommend_lists_account_facts_only() {
             let candidates = v["candidates"].as_array().unwrap();
             assert_eq!(candidates.len(), 2, "{v}");
             for c in candidates {
-                // CROSS-1: `models` is back, as the account's models and
-                // their matching scores, not RJ-1's picked models
                 for m in c["models"].as_array().unwrap() {
                     let mut keys: Vec<&str> = m.as_object().unwrap().keys().map(String::as_str).collect();
                     keys.sort_unstable();
-                    // AGY-1 AC5: `no_effort` joins the model row
                     assert_eq!(
                         keys,
                         ["agent_arena", "ai_stupid_level", "artificial_analysis", "model", "names", "no_effort", "usage"],
@@ -558,15 +490,12 @@ fn recommend_lists_account_facts_only() {
             assert!(!human.contains("selection:"), "{human}");
             assert!(human.contains("claude-a"), "{human}");
         }
-        // an unknown task is an error for both roles
         f.cmd()
             .args(["recommend", "--role", role, "--task", "NOSUCHTASK", "--json"])
             .assert()
             .code(1);
     }
 }
-
-// (g) -------------------------------------------------------------------------
 
 #[test]
 fn a_quota_stop_points_to_other_profiles() {
@@ -577,7 +506,6 @@ fn a_quota_stop_points_to_other_profiles() {
     let d = launch_ok(&f, &task, "quota", &[DISPATCH, &task, "--profile", "claude-a", "--model", "sonnet", "--effort", "medium"]);
     let run = run_id_of(&d);
     assert_eq!(f.wait_for(&task, "180s").1, "interrupted");
-    // no handover: the task stays interrupted with its one run
     let s = status_json(&f, &task);
     assert_eq!(s["status"], "interrupted", "{s}");
     assert_eq!(s["runs"].as_array().unwrap().len(), 1, "{s}");
@@ -588,13 +516,10 @@ fn a_quota_stop_points_to_other_profiles() {
     }
     let row = &s["runs"][0];
     assert_eq!(row["interrupted_reason"], "quota", "{row}");
-    // claude-b is not held back for being the same provider
     assert_eq!(row["profiles_with_quota"], json!(["claude-b"]), "{row}");
     let next = row["next_step"].as_str().unwrap();
     assert!(next.starts_with("quota used up on claude-a"), "{next}");
     assert!(next.contains("profiles with quota now: claude-b"), "{next}");
-    // RJ-3: move on to a profile with quota now; never wait for a reset or
-    // resume on the used-up profile
     assert!(next.contains(&format!("thoth dispatch {task} --profile OTHER --model sonnet --effort medium --reason TEXT")), "{next}");
     assert!(next.contains("do not wait for claude-a"), "{next}");
     assert!(!next.contains("thoth resume"), "{next}");
@@ -615,15 +540,12 @@ fn a_quota_stop_points_to_other_profiles() {
     assert!(!line.contains("window to reset"), "{line}");
     assert!(line.ends_with(next), "{line}\n{next}");
 
-    // the reminder followed: claude-b takes it over
     let d = launch_ok(&f, &task, "ok", &[DISPATCH, &task, "--profile", "claude-b", "--model", "sonnet", "--effort", "medium"]);
     let second = run_id_of(&d);
     f.wait_for(&task, "180s");
     let row = status_run(&f, &task, &second);
     assert!(row["profiles_with_quota"].is_null(), "{row}");
 }
-
-// (h) -------------------------------------------------------------------------
 
 #[test]
 fn the_retired_rotation_key_is_ignored() {
@@ -666,8 +588,6 @@ fn the_retired_rotation_key_is_ignored() {
     assert_eq!(stored["live_quota"], true, "{stored}");
 }
 
-// (i) -------------------------------------------------------------------------
-
 #[test]
 fn spec_review_start_restores_a_reset_profile() {
     let f = init();
@@ -677,17 +597,12 @@ fn spec_review_start_restores_a_reset_profile() {
     add_event(&f, "R", "claude-b", &at(Duration::hours(-1)), json!({
         "rate_limit_type": "five_hour", "utilization": 0.99,
         "resets_at": epoch(Duration::minutes(-30))}));
-    // parked, and the reviewer ranking (AC1's ROLE) sees its window reset
     assert_eq!(profile_status(&f, "claude-b"), "rate_limited");
     let before = candidate(&f, "reviewer", &task, "claude-b");
     assert_eq!(before["recovered"], true, "{before}");
 
     let s = launch_ok(&f, &task, "spec_review_approve", &["spec", "review", "start", &task, "--profile", "claude-b", "--model", "opus", "--effort", "high"]);
     assert!(!warnings(&s).iter().any(|w| w.contains("rate_limited")), "{s}");
-    // marked active again: `profile list`, `profile usage` and the ranking
-    // agree. The `window_reset` quota event behind it (its detail without
-    // `profile_auto`) is shown by no command; auto_pick.rs's
-    // `mark_recovered_writes_one_window_reset_without_profile_auto` pins it.
     assert_eq!(profile_status(&f, "claude-b"), "active");
     let usage = json_out(f.cmd().args(["profile", "usage", "claude-b", "--json"]));
     assert_eq!(usage["profiles"][0]["status"], "active", "{usage}");
@@ -700,22 +615,21 @@ fn spec_review_start_restores_a_reset_profile() {
     wait_run(&f, &run_id_of(&s));
 }
 
-// (j) the switch itself ---------------------------------------------------------------
-
 #[test]
 fn j_the_switch_is_listed_read_and_set_like_the_others() {
     let f = common::fixture();
     let list = json_out(f.cmd().args(["config", "list", "--json"]));
     let settings = list["settings"].as_array().unwrap();
-    // AUTO-1a: no hard-coded total (verify-slots was added last); every key
-    // is listed once.
     let keys: std::collections::BTreeSet<&str> = settings.iter().map(|s| s["key"].as_str().unwrap()).collect();
     assert_eq!(keys.len(), settings.len(), "{list}");
     assert_eq!(settings[2]["key"], "require-reason", "{list}");
     assert_eq!(settings[2]["value"], "off", "{list}");
     assert_eq!(settings[2]["default"], "off", "{list}");
     let get = json_out(f.cmd().args(["config", "get", "require-reason", "--json"]));
-    assert_eq!(get, serde_json::json!({"key": "require-reason", "value": "off"}));
+    assert_eq!(
+        get,
+        serde_json::json!({"key": "require-reason", "value": "off", "headline": get["headline"], "next_commands": []})
+    );
 
     let set = json_out(f.cmd().args(["config", "set", "require-reason", "on", "--json"]));
     assert_eq!(set["ok"], true, "{set}");

@@ -1,8 +1,3 @@
-//! `thoth setup` (SETUP-3). Every run uses the fake CLIs, a temporary
-//! THOTH_HOME, a temporary repo and a temporary USERPROFILE / HOME; nothing
-//! here reaches a real claude, codex or agy, the network, or the operator's
-//! own ~/.gemini.
-
 mod common;
 
 use serde_json::{json, Value};
@@ -11,8 +6,6 @@ use std::path::{Path, PathBuf};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The shell-detection variables, cleared so each test decides them (the
-/// same list as tests/doctor.rs).
 const SHELL_VARS: [&str; 7] = [
     "MSYSTEM",
     "SHLVL",
@@ -35,7 +28,6 @@ fn args_log(f: &common::Fixture) -> PathBuf {
     f.home_path().join("claude-args.jsonl")
 }
 
-/// `f.cmd()` with setup's test environment, without a subcommand.
 fn setup_env(f: &common::Fixture) -> assert_cmd::Command {
     let uh = userhome(f);
     std::fs::create_dir_all(&uh).unwrap();
@@ -99,8 +91,6 @@ fn tree(dir: &Path) -> Vec<String> {
     out
 }
 
-/// The directory of the cargo running these tests, first on PATH, so every
-/// thoth below resolves the same cargo and a check's pin stays the same.
 fn cargo_path() -> OsString {
     let dir = Path::new(env!("CARGO")).parent().unwrap().to_path_buf();
     let mut dirs = vec![dir];
@@ -125,7 +115,6 @@ fn init(f: &common::Fixture) {
     f.cmd().arg("init").assert().success();
 }
 
-/// `checks list --json` as check id -> row.
 fn checks(f: &common::Fixture) -> std::collections::BTreeMap<String, Value> {
     let mut c = f.cmd();
     c.env("PATH", cargo_path()).args(["checks", "list", "--json"]);
@@ -169,7 +158,6 @@ fn canonical_repo(f: &common::Fixture) -> String {
     s.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(s)
 }
 
-/// Makes the fixture repo look like Thoth's own (a local marketplace).
 fn make_local_marketplace(f: &common::Fixture) {
     let r = f.repo.path();
     std::fs::create_dir_all(r.join(".claude-plugin")).unwrap();
@@ -186,8 +174,6 @@ fn make_local_marketplace(f: &common::Fixture) {
 const YES12: &str = "y\ny\ny\ny\ny\ny\ny\ny\ny\ny\ny\ny\n";
 const NO12: &str = "n\nn\nn\nn\nn\nn\nn\nn\nn\nn\nn\nn\n";
 
-/// AC16 (a) and (b): from nothing to all set, then a rerun that asks and
-/// writes nothing.
 #[test]
 fn from_zero_all_yes_then_rerun_asks_nothing() {
     let f = common::fixture();
@@ -220,9 +206,7 @@ fn from_zero_all_yes_then_rerun_asks_nothing() {
         ],
     );
     assert_eq!(prompts(&out), 8, "{out}");
-    // an empty catalogue with proposals: doctor's hint is not printed as well
     assert!(!out.contains("Add a check, for example"), "{out}");
-    // AC16 (o) 3: the skipped terminal check is said on stderr.
     assert!(err.contains("terminal check skipped"), "{err}");
 
     let mut ids: Vec<String> = ok_json({
@@ -241,7 +225,6 @@ fn from_zero_all_yes_then_rerun_asks_nothing() {
     assert!(f.state_db().exists());
     assert_eq!(check_status(&f, "test"), "approved");
     assert_eq!(check_status(&f, "clippy"), "approved");
-    // the checks setup proposes pin their program by its bytes
     for (id, row) in checks(&f) {
         assert_eq!(row["exe_pin"], "hash", "{id}");
     }
@@ -268,7 +251,6 @@ fn from_zero_all_yes_then_rerun_asks_nothing() {
     };
     let t = without_wal(tree(&home));
 
-    // (b) The rerun.
     let mut c = setup(&f);
     c.env("PATH", cargo_path());
     let (code, out, err) = run(c, "");
@@ -281,7 +263,6 @@ fn from_zero_all_yes_then_rerun_asks_nothing() {
     assert_eq!(without_wal(tree(&home)), t);
 }
 
-/// Init plus a pending check `t1`, for the refusal tests.
 fn refusal_base(f: &common::Fixture) {
     init(f);
     add_check(f, "t1", "git --version");
@@ -296,7 +277,6 @@ fn assert_nothing_written(f: &common::Fixture) {
     assert!(!args_log(f).exists());
 }
 
-/// AC16 (c): the deliberately wrong case, a yes on stdin without a terminal.
 #[test]
 fn refuses_without_a_terminal_even_with_yes_on_stdin() {
     let f = common::fixture();
@@ -317,7 +297,6 @@ fn refuses_without_a_terminal_even_with_yes_on_stdin() {
     assert!(out.is_empty(), "{out}");
     assert!(err.contains("請在終端機打 thoth setup"), "{err}");
 
-    // Only `1` skips the check.
     let mut c = setup(&f);
     c.env("THOTH_LOGIN_SKIP_TTY_CHECK", "true");
     let (code, out, err) = run(c, YES12);
@@ -326,7 +305,6 @@ fn refuses_without_a_terminal_even_with_yes_on_stdin() {
     assert_nothing_written(&f);
 }
 
-/// AC16 (d).
 #[test]
 fn refuses_inside_a_run_even_with_the_skip_variable() {
     let f = common::fixture();
@@ -340,7 +318,6 @@ fn refuses_inside_a_run_even_with_the_skip_variable() {
     assert_nothing_written(&f);
 }
 
-/// AC16 (e): a JSON-RPC exchange of its own, not tests/mcp.rs's helper.
 #[test]
 fn mcp_has_no_setup_tool() {
     let f = common::fixture();
@@ -360,8 +337,6 @@ fn mcp_has_no_setup_tool() {
         .find(|v| v["id"] == 2)
         .unwrap_or_else(|| panic!("no tools/list answer in {stdout}"));
     let tools = list["result"]["tools"].as_array().unwrap();
-    // AUTO-1a: no hard-coded total (the pipeline tools were added); every
-    // tool is listed once and thoth_guide stays last.
     let unique: std::collections::BTreeSet<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(unique.len(), tools.len());
     assert_eq!(tools.last().unwrap()["name"], "thoth_guide");
@@ -370,7 +345,6 @@ fn mcp_has_no_setup_tool() {
     }
 }
 
-/// AC16 (f).
 #[test]
 fn no_answer_means_no_and_changes_nothing() {
     for answers in ["", NO12] {
@@ -397,7 +371,6 @@ fn logged_in(f: &common::Fixture, id: &str) -> (i32, bool) {
     (out.status.code().unwrap(), v["logged_in"].as_bool().unwrap())
 }
 
-/// AC16 (g).
 #[test]
 fn logged_out_profile_login_and_retry() {
     let f = common::fixture();
@@ -419,7 +392,6 @@ fn logged_out_profile_login_and_retry() {
     let (_, out, _) = run(setup(&f), "");
     assert!(!out.contains("Log in to claude-a"), "{out}");
 
-    // A profile that is not active is shown, never asked about.
     f.global_conn()
         .execute("UPDATE profiles SET status = 'rate_limited' WHERE profile_id = 'claude-a'", [])
         .unwrap();
@@ -429,7 +401,6 @@ fn logged_out_profile_login_and_retry() {
     assert!(!out.contains("Log in to claude-a"), "{out}");
 }
 
-/// AC16 (h).
 #[test]
 fn pending_checks_are_listed_then_approved() {
     let f = common::fixture();
@@ -445,7 +416,6 @@ fn pending_checks_are_listed_then_approved() {
     assert_eq!(check_status(&f, "t1"), "approved");
     assert_eq!(check_status(&f, "t2"), "approved");
 
-    // A pending check whose program is not on PATH: nothing is approved.
     let f = common::fixture();
     missing_program_base(&f);
     let (_, out, _) = run(setup(&f), "");
@@ -464,7 +434,6 @@ fn missing_program_base(f: &common::Fixture) {
     add_check(f, "t3", "nosuchexe-zz a");
 }
 
-/// AC16 (i).
 #[test]
 fn detection_skips_existing_ids() {
     let f = common::fixture();
@@ -485,28 +454,24 @@ fn detection_skips_existing_ids() {
     assert_eq!(now["test"]["approved_at"], approved_at);
 }
 
-/// AC16 (j).
 #[test]
 fn plugin_enable_update_fail_and_local_source() {
     let answers = "n\nn\nn\nn\ny\n";
     let f = common::fixture();
     init(&f);
 
-    // 1. Disabled -> enable.
     write_plugins(&f, VERSION, false);
     let (_, out, err) = run(setup(&f), answers);
     assert!(out.contains("Enable it now?"), "{out}\n{err}");
     assert!(log_args(&f).contains(&json!(["plugin", "enable", "thoth@thoth"])));
     assert_eq!(read_plugins(&f)[0]["enabled"], true);
 
-    // 2. Another version -> update.
     write_plugins(&f, "0.0.1", true);
     let (_, out, _) = run(setup(&f), answers);
     assert!(out.contains("Update it"), "{out}");
     assert!(log_args(&f).contains(&json!(["plugin", "update", "thoth@thoth"])));
     assert_eq!(read_plugins(&f)[0]["version"], VERSION);
 
-    // 2b. The update leaves another version still.
     write_plugins(&f, "0.0.1", true);
     let mut c = setup(&f);
     c.env("FAKE_CLAUDE_PLUGIN_VERSION", "0.0.2");
@@ -515,7 +480,6 @@ fn plugin_enable_update_fail_and_local_source() {
     assert!(out.contains("is still 0.0.2"), "{out}");
     assert_eq!(code, 1);
 
-    // 3. Not installed, and the install fails.
     std::fs::remove_file(plugins_file(&f)).unwrap();
     let mut c = setup(&f);
     c.env("FAKE_PLUGIN_FAIL", "1");
@@ -525,7 +489,6 @@ fn plugin_enable_update_fail_and_local_source() {
     assert!(out.contains("claude plugin install thoth@thoth"), "{out}");
     assert_eq!(code, 1);
 
-    // 4. Thoth's own repository installs from the local folder.
     let _ = std::fs::remove_file(plugins_file(&f));
     std::fs::remove_file(args_log(&f)).unwrap();
     make_local_marketplace(&f);
@@ -535,7 +498,6 @@ fn plugin_enable_update_fail_and_local_source() {
     assert_eq!(logged[0], json!(["plugin", "marketplace", "add", canonical_repo(&f)]));
     assert!(!std::fs::read_to_string(args_log(&f)).unwrap().contains("johnny-lo"));
 
-    // 5. The install brings another version: not asked to update in the same run.
     std::fs::remove_file(plugins_file(&f)).unwrap();
     std::fs::remove_file(args_log(&f)).unwrap();
     let mut c = setup(&f);
@@ -548,7 +510,6 @@ fn plugin_enable_update_fail_and_local_source() {
     assert!(out.contains("Restart Claude Code"), "{out}");
 }
 
-/// AC16 (k).
 #[test]
 fn live_quota_switch() {
     let f = common::fixture();
@@ -572,7 +533,6 @@ fn live_quota_switch() {
     assert!(out.contains("Fix or delete this file"), "{out}");
 }
 
-/// AC16 (l).
 #[test]
 fn zh_tw_and_shell_flag() {
     let f = common::fixture();
@@ -590,7 +550,6 @@ fn zh_tw_and_shell_flag() {
     assert!(out.contains("export PATH=\""), "{out}");
 }
 
-/// A thoth with only the old `~/.agentctl` in a fresh home.
 fn old_dir_only_cmd(f: &common::Fixture, home: &Path) -> assert_cmd::Command {
     std::fs::create_dir(home.join(".agentctl")).unwrap();
     let mut c = common::scrubbed_assert(assert_cmd::Command::new(env!("CARGO_BIN_EXE_thoth")));
@@ -619,10 +578,8 @@ fn doctor_json(mut c: assert_cmd::Command) -> Value {
         .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)))
 }
 
-/// AC16 (m).
 #[test]
 fn doctor_small_fixes() {
-    // 1. The old directory's detail names the default location.
     let f = common::fixture();
     let home = tempfile::tempdir().unwrap();
     let mut c = old_dir_only_cmd(&f, home.path());
@@ -631,7 +588,6 @@ fn doctor_small_fixes() {
     let detail = item(&doc, "state_dir")["detail"].as_str().unwrap().to_string();
     assert!(detail.contains("(default location)"), "{detail}");
 
-    // 2. A missing program found in ~/.cargo/bin: the fix names that folder.
     let f = common::fixture();
     let bin = userhome(&f).join(".cargo").join("bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -660,7 +616,6 @@ fn doctor_small_fixes() {
     assert!(fix.contains(&format!("export PATH=\"{d}:$PATH\"")), "{fix}");
     assert!(!fix.contains("DIR"), "{fix}");
 
-    // 3. The plugin's install command: local folder in Thoth's own repo.
     let f = common::fixture();
     make_local_marketplace(&f);
     let mut c = f.cmd();
@@ -676,7 +631,6 @@ fn doctor_small_fixes() {
     assert!(fix.contains("claude plugin marketplace add johnny-lo/Thoth"), "{fix}");
 }
 
-/// AC16 (n).
 #[test]
 fn cli_surface() {
     let f = common::fixture();
@@ -686,7 +640,6 @@ fn cli_surface() {
     assert_eq!(out.status.code(), Some(2));
 }
 
-/// AC16 (o) 1 and 2 ((o) 3 is in the first test).
 #[test]
 fn state_dir_stop_and_cli_rerun_text() {
     let f = common::fixture();
@@ -750,7 +703,6 @@ fn declining_enable_ends_the_plugin_step() {
     assert_eq!(read_plugins(&f)[0]["enabled"], false);
     assert_eq!(read_plugins(&f)[0]["version"], "0.0.1");
 
-    // the other way round: yes to enable, and the update is asked about
     write_plugins(&f, "0.0.1", false);
     let _ = std::fs::remove_file(args_log(&f));
     let mut c = setup(&f);
@@ -782,7 +734,6 @@ fn setup_lists_a_path_only_check_as_such() {
     assert_eq!(checks(&f)["t"]["status"], "pending");
 }
 
-/// A folder `dir` holding the program `pinme`, a copy of fake-claude.
 fn pinme_in(dir: &Path) {
     std::fs::create_dir_all(dir).unwrap();
     let to = dir.join(if cfg!(windows) { "pinme.exe" } else { "pinme" });

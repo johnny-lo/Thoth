@@ -1,10 +1,3 @@
-//! IMP-C5: the note that a waiting parameter over `--max-wait` was capped is
-//! the first text item of the tool result, ahead of any server notice, and
-//! names the number exactly as the request wrote it.
-//!
-//! Every test holds `LOCK`: one of them replaces the executable a running
-//! server was started from, and on Linux a freshly written executable can
-//! fail to start with ETXTBSY while another test thread forks.
 mod common;
 
 use serde_json::{json, Value};
@@ -35,8 +28,6 @@ impl Server {
         Self::start_from(f, Path::new(THOTH), extra)
     }
 
-    /// Started from `exe`, and up: it answered a ping, so it is watching the
-    /// file at its path before a test replaces it.
     fn start_from(f: &common::Fixture, exe: &Path, extra: &[&str]) -> Self {
         let mut c = common::scrubbed(Command::new(exe));
         c.arg("mcp")
@@ -59,7 +50,6 @@ impl Server {
         s
     }
 
-    /// Writes one request line as given and returns the answer to it.
     fn answer(&mut self, line: &str) -> Value {
         writeln!(self.input, "{line}").unwrap();
         self.input.flush().unwrap();
@@ -77,8 +67,6 @@ impl Server {
         self.call_raw(name, &arguments.to_string())
     }
 
-    /// A call whose arguments object is written exactly as `arguments`, so a
-    /// number can have digits no JSON library value keeps.
     fn call_raw(&mut self, name: &str, arguments: &str) -> Value {
         let line = format!(
             r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{name}","arguments":{arguments}}}}}"#
@@ -96,8 +84,6 @@ impl Drop for Server {
     }
 }
 
-/// An installed plugin whose skill differs from the built-in one, so every
-/// read-only tool result carries the plugin-mismatch warning.
 fn stale_plugin(f: &common::Fixture) -> PathBuf {
     let root = f.home.path().join("plugin-root");
     std::fs::create_dir_all(root.join(".claude-plugin")).unwrap();
@@ -109,7 +95,6 @@ fn stale_plugin(f: &common::Fixture) -> PathBuf {
     root
 }
 
-/// A job directory `thoth_job_status` can read (not started by this server).
 fn job(f: &common::Fixture) {
     let dir = f.home.path().join("mcp").join("jobs").join(JOB);
     std::fs::create_dir_all(&dir).unwrap();
@@ -149,8 +134,6 @@ fn the_cap_note_comes_before_the_plugin_mismatch_warning() {
     }
 }
 
-/// IMP-C5 attempt 3: an integer past u64 (which a JSON library keeps only as
-/// a rounded float) waits the maximum, and the note names it digit for digit.
 #[test]
 fn an_integer_past_u64_is_capped_and_named_exactly() {
     let _g = lock();
@@ -169,8 +152,6 @@ fn an_integer_past_u64_is_capped_and_named_exactly() {
         assert_eq!(t[1..], texts(&plain)[..], "{r}");
         assert_eq!(r["structuredContent"]["job_id"], JOB, "{r}");
     }
-    // thoth_wait takes it too: no parameter refusal, the call reaches the
-    // command (which then finds no such run).
     let r = s.call_raw("thoth_wait", r#"{"run":"01ARZ3NDEKTSV4RRFFQ69G5FAW","timeout_seconds":18446744073709551617}"#);
     assert!(!error_text(&r).contains("timeout_seconds"), "{r}");
 }
@@ -187,8 +168,6 @@ fn a_negative_or_fractional_wait_is_still_refused() {
         assert_eq!(r["isError"], true, "{wait}: {r}");
         assert!(error_text(&r).contains("wait_seconds"), "{r}");
     }
-    // IMP-C5 attempt 3: written as a fraction or with an exponent it is not an
-    // integer, however large (a JSON library may round it to a whole float).
     let literals = [
         "9223372036854775808.5",
         "18446744073709551617.0",
@@ -211,9 +190,6 @@ fn a_negative_or_fractional_wait_is_still_refused() {
     }
 }
 
-/// IMP-C5 attempt 3: after the server hands calls to a replaced executable,
-/// the first forwarded result still starts with the cap note; the hand-over
-/// notice comes right after it.
 #[test]
 fn the_cap_note_comes_before_the_hand_over_notice() {
     let _g = lock();
@@ -227,7 +203,6 @@ fn the_cap_note_comes_before_the_hand_over_notice() {
     let plain = s.call("thoth_job_status", json!({"job_id":JOB}));
     assert_eq!(plain["isError"], false, "{plain}");
     assert_eq!(texts(&plain).len(), 1, "{plain}");
-    // A new executable at the same path, one byte longer.
     std::fs::rename(&exe, dir.path().join("thoth.old")).unwrap();
     std::fs::copy(THOTH, &exe).unwrap();
     std::fs::OpenOptions::new().append(true).open(&exe).unwrap().write_all(&[0]).unwrap();
@@ -239,7 +214,6 @@ fn the_cap_note_comes_before_the_hand_over_notice() {
     assert!(t[1].starts_with(NOTICE) && t[1].contains(&exe.display().to_string()), "{r}");
     assert_eq!(t[2..], texts(&plain)[..], "{r}");
     assert_eq!(r["structuredContent"]["job_id"], JOB, "{r}");
-    // Later forwarded calls carry no notice.
     let r = s.call("thoth_job_status", json!({"job_id":JOB,"wait_seconds":31}));
     let t = texts(&r);
     assert_eq!(t.len(), 2, "{r}");

@@ -42,20 +42,18 @@ TOKENS = ("rusqlite", "Connection::open", "state.db", "global.db", "state_conn",
 DEFAULT_ALLOWLIST = "scripts/tests_db_allowlist.txt"
 TESTS_DIR = "tests"
 MAX_LINES_SHOWN = 5
-ASCII_COUNT = re.compile(r"[0-9]+")  # not \d or str.isdigit: those accept ² and １
+ASCII_COUNT = re.compile(r"[0-9]+")
 
 
 class CheckError(Exception):
-    """A problem with the inputs (not a red result): exit 1 with the message."""
+    pass
 
 
 def rel_posix(path, root):
-    """`path` relative to `root`, with `/` separators, as a string."""
     return path.relative_to(root).as_posix()
 
 
 def count_hits(text):
-    """(count, [(line_number, line_text)]) of the lines that hit a token."""
     hits = []
     for number, line in enumerate(text.splitlines(), start=1):
         stripped = line.strip()
@@ -67,13 +65,6 @@ def count_hits(text):
 
 
 def rs_files(root):
-    """Every .rs file under root/tests, sorted by relative path.
-
-    `os.walk` with `onerror`, not `Path.rglob`: rglob swallows the OSError
-    of a directory it cannot list (Python 3.13), so a partial scan would
-    look complete. Here a directory that cannot be listed is a CheckError
-    with its path and the reason.
-    """
     tests = root / TESTS_DIR
 
     def cannot_list(error):
@@ -97,7 +88,6 @@ def rs_files(root):
 
 
 def scan(root):
-    """{relative posix path: (count, hits)} for every .rs under root/tests."""
     tests = root / TESTS_DIR
     if not tests.is_dir():
         raise CheckError(f"no {TESTS_DIR}/ directory under {root}")
@@ -116,15 +106,6 @@ def scan(root):
 
 
 def listed_path_key(rel, where):
-    """The allowlist path `rel` as the key the scan uses (`tests/...`).
-
-    `\\` becomes `/`, `.` segments and doubled slashes are dropped, so
-    `tests/common/./mod.rs`, `./tests/common/mod.rs` and `tests\\common\\mod.rs`
-    are all `tests/common/mod.rs`; the normalised key is what is stored,
-    compared with the scan and checked for duplicates. An absolute path, a
-    `..` segment or a path outside tests/ is a CheckError naming `where`
-    (allowlist path and line number).
-    """
     slashed = rel.replace("\\", "/")
     pure = PurePosixPath(slashed)
     if pure.is_absolute() or (len(slashed) > 1 and slashed[1] == ":"):
@@ -135,32 +116,19 @@ def listed_path_key(rel, where):
 
 
 def listed_count(count_text, rel, where):
-    """The allowed count as an int: ASCII digits only.
-
-    `str.isdigit` is not enough: `²` passes it and `int` then raises, and a
-    fullwidth `１` or an Arabic-Indic `٣` passes it and `int` accepts it as
-    1 or 3. Anything but `[0-9]+` is a CheckError naming `where` (allowlist
-    path and line number), the path and the text.
-    """
     if not ASCII_COUNT.fullmatch(count_text):
         raise CheckError(
             f"{where}: count for {rel} must be a non-negative integer (ASCII digits only), got {count_text!r}"
         )
     try:
         return int(count_text)
-    except ValueError as e:  # only the digit-count limit of int() can get here
+    except ValueError as e:
         raise CheckError(
             f"{where}: count for {rel} must be a non-negative integer, got {count_text!r}: {e}"
         ) from None
 
 
 def parse_allowlist(path):
-    """{relative posix path: allowed count} from the allowlist file.
-
-    Keys are normalised by `listed_path_key`, so they match the scan's keys
-    and two spellings of one file are a duplicate; counts are checked by
-    `listed_count`. Every problem is a CheckError with `path:line`.
-    """
     try:
         data = path.read_bytes()
     except FileNotFoundError:
@@ -195,7 +163,6 @@ def parse_allowlist(path):
 
 
 def print_counts(found, out):
-    """The current counts in allowlist format (files with hits, sorted)."""
     for rel in sorted(found):
         count, _ = found[rel]
         if count > 0:
@@ -203,7 +170,6 @@ def print_counts(found, out):
 
 
 def judge(found, allowed, out):
-    """Compare the scan with the allowlist; print the verdict; return exit code."""
     failures = 0
     for rel in sorted(set(found) | set(allowed)):
         actual = found[rel][0] if rel in found else None
@@ -236,11 +202,6 @@ def judge(found, allowed, out):
 
 
 def main(argv=None):
-    # UTF-8 on all three standard streams, whatever the console code page
-    # (cp950 on a Traditional Chinese Windows); LF on the output streams
-    # whatever the platform's text-mode newline, so
-    # `--print-counts > scripts/tests_db_allowlist.txt` is the same file on
-    # Windows and Linux.
     streams = (
         (sys.stdin, {}),
         (sys.stdout, {"newline": "\n"}),

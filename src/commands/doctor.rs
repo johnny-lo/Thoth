@@ -1,16 +1,3 @@
-//! `thoth doctor`: a read-only health check (setup scope SETUP-1).
-//!
-//! It creates nothing and changes nothing: no state directory, no writable
-//! SQLite connection (every database is opened `SQLITE_OPEN_READ_ONLY`, so no
-//! migration runs), no events, no report refresh. The only children it starts
-//! are each CLI's `--version`, the existing login-status commands (through
-//! `profile::probe_auth_profile`) and `claude plugin list --json`.
-//!
-//! Every item carries an English `detail` and `fix` for `--json`; the human
-//! output takes the same sentences from `lang`'s table in `THOTH_LANG`'s
-//! language, and every shell command in a fix is written for the user's shell
-//! (`user_shell`).
-
 use crate::adapter::{antigravity, HARNESS_CLAUDE_CODE, HARNESS_CODEX};
 use crate::checks;
 use crate::config::{self, Paths, StateDirProbe};
@@ -51,7 +38,6 @@ impl Status {
     }
 }
 
-/// One sentence in English (for JSON) and in the output language.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Txt {
     pub(crate) en: String,
@@ -59,7 +45,6 @@ pub(crate) struct Txt {
 }
 
 impl Txt {
-    /// Text that is the same in every language: a command, a path.
     pub(crate) fn raw(s: impl Into<String>) -> Txt {
         let s = s.into();
         Txt { en: s.clone(), local: s }
@@ -95,7 +80,6 @@ impl Ctx {
         }
     }
 
-    /// Several fix lines as one `\n`-separated text.
     pub(crate) fn lines(&self, parts: Vec<Txt>) -> Option<Txt> {
         (!parts.is_empty()).then(|| Txt::join(&parts, "\n"))
     }
@@ -138,11 +122,13 @@ pub fn run(cwd: &Path, shell_flag: Option<&str>, json: bool) -> Result<i32> {
     let repo_root = repo_root_of(&repo);
     items.push(repo);
     items.push(checks_item(&c, &state, "doctor.fix.checks_path"));
+    items.push(first_turn_item(&c, &state, crate::commands::settings::first_turn_warn_tokens(&paths.home)));
     items.push(config_item_with_records(&c, &paths.home));
     items.push(plugin_item(&c, repo_root.as_deref()));
 
     let fails = items.iter().filter(|i| i.status == Status::Fail).count();
-    let doc = json!({
+    let (headline, next) = doctor_hints(&items, &state);
+    let mut doc = json!({
         "ok": fails == 0,
         "version": env!("CARGO_PKG_VERSION"),
         "shell": shell.name(),
@@ -155,6 +141,7 @@ pub fn run(cwd: &Path, shell_flag: Option<&str>, json: bool) -> Result<i32> {
             "data": i.data,
         })).collect::<Vec<_>>(),
     });
+    crate::commands::hints::attach(&mut doc, &headline, next);
     let mut human = Vec::new();
     for i in &items {
         human.extend(render_item(i));
@@ -168,8 +155,46 @@ pub fn run(cwd: &Path, shell_flag: Option<&str>, json: bool) -> Result<i32> {
     Ok(if fails == 0 { 0 } else { 1 })
 }
 
-/// One item as the human reads it: `<label> … <mark> <detail>`, then one
-/// `  → <fix>` line per fix line.
+fn doctor_hints(items: &[Item], state: &RepoState) -> (String, Vec<String>) {
+    let mut next = Vec::new();
+    let mut carried = 0;
+    for i in items.iter().filter(|i| i.status != Status::Ok) {
+        match i.id.as_str() {
+            "repo" if matches!(state, RepoState::NotInit) && i.fix.is_some() => {
+                next.push("thoth init --json".to_string());
+                carried += 1;
+            }
+            "checks" => {
+                let stale = i.data["stale"].as_array().is_some_and(|a| !a.is_empty());
+                let pending = i.data["pending"].as_u64().is_some_and(|n| n > 0);
+                if stale || pending {
+                    next.push(format!("thoth checks approve {} --json", crate::commands::hints::REASON));
+                }
+                carried += usize::from(stale) + usize::from(pending);
+            }
+            _ => {}
+        }
+    }
+    let not_ok = items.iter().filter(|i| i.status != Status::Ok).count();
+    let lines: usize = items
+        .iter()
+        .filter(|i| i.status != Status::Ok)
+        .filter_map(|i| i.fix.as_ref())
+        .map(|f| f.en.lines().count())
+        .sum();
+    let left = lines.saturating_sub(carried);
+    let headline = if not_ok == 0 {
+        format!("Doctor found all {} items ok; nothing is to be done.", items.len())
+    } else {
+        let then = if next.is_empty() { "" } else { "; the commander runs its next commands" };
+        format!(
+            "Doctor found {not_ok} of {} items not ok; {left} of their fix lines are left for the human{then}.",
+            items.len()
+        )
+    };
+    (headline, next)
+}
+
 pub(crate) fn render_item(item: &Item) -> Vec<String> {
     let mut out = vec![format!("{} … {} {}", item.label.local, item.status.mark(), item.detail.local)];
     if let Some(fix) = &item.fix {
@@ -180,8 +205,6 @@ pub(crate) fn render_item(item: &Item) -> Vec<String> {
     out
 }
 
-/// The repository root a `repo` item found (its `data["root"]`); `None`
-/// outside a git repository.
 pub(crate) fn repo_root_of(repo: &Item) -> Option<PathBuf> {
     repo.data["root"].as_str().map(PathBuf::from)
 }
@@ -223,8 +246,6 @@ pub(crate) fn state_dir_item(c: &Ctx, p: &StateDirProbe) -> Item {
     c.item("state_dir", label, status, detail, fix, data)
 }
 
-/// One stale check's detail; the hash differs even when no recorded field does
-/// (an approval made without `approved_detail`).
 fn stale_detail(c: &Ctx, check_id: &str, changed: &[&str]) -> Txt {
     if changed.is_empty() {
         c.t("doctor.checks.stale_unknown", &[check_id])
@@ -274,15 +295,12 @@ impl Cli {
     }
 }
 
-/// What one CLI invocation gave back.
 pub(crate) struct Ran {
     pub(crate) program: String,
     pub(crate) args: Vec<String>,
     pub(crate) out: std::process::Output,
 }
 
-/// Resolves `raw` the way `profile check` and the runner do (an npm `.cmd`
-/// shim becomes node.exe plus its script on Windows) and runs it once.
 pub(crate) fn run_cli(raw: &str, args: &[&str]) -> std::result::Result<Ran, String> {
     let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
     let (program, launch) =
@@ -303,18 +321,13 @@ pub(crate) fn first_line(bytes: &[u8]) -> String {
         .to_string()
 }
 
-/// Whether a profile uses a CLI, as far as the profile list tells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProfileUse {
     Used,
-    /// No profile uses it, or there is no global database at all.
     Unused,
-    /// The global database is there but its profile list could not be read.
     Unknown,
 }
 
-/// What `profiles` says about `harness`: `Unknown` only when the list could
-/// not be read (`Profiles::Failed`); no database is `Unused`.
 pub(crate) fn profile_use(profiles: &Profiles, harness: &str) -> ProfileUse {
     match profiles {
         Profiles::Listed(list) if list.iter().any(|p| p.harness == harness) => ProfileUse::Used,
@@ -323,7 +336,6 @@ pub(crate) fn profile_use(profiles: &Profiles, harness: &str) -> ProfileUse {
     }
 }
 
-/// `rerun_key` is the last fix line's message (doctor's or setup's).
 pub(crate) fn cli_item(c: &Ctx, cli: Cli, used: ProfileUse, rerun_key: &str) -> Item {
     let raw = cli.raw();
     let source = if std::env::var_os(cli.var()).is_some() {
@@ -338,8 +350,6 @@ pub(crate) fn cli_item(c: &Ctx, cli: Cli, used: ProfileUse, rerun_key: &str) -> 
     cli_item_for(c, cli, &raw, source, used, rerun_key)
 }
 
-/// `cli_item` for a program `raw` already read and its `source`: runs
-/// `raw --version` and judges the result.
 pub(crate) fn cli_item_for(c: &Ctx, cli: Cli, raw: &str, source: &str, used: ProfileUse, rerun_key: &str) -> Item {
     let label = c.t(&format!("doctor.label.{}", cli.id()), &[]);
     let mut data = json!({"raw": raw, "source": source, "program": null, "args": null, "version": null});
@@ -376,8 +386,6 @@ pub(crate) fn cli_item_for(c: &Ctx, cli: Cli, raw: &str, source: &str, used: Pro
         ));
     }
     fix.push(c.t(rerun_key, &[]));
-    // SMALL-19: a list that could not be read may well name this CLI, so a
-    // CLI that does not run fails then, as when a profile uses it.
     let status = if used == ProfileUse::Unused { Status::Warn } else { Status::Fail };
     c.item(cli.id(), label, status, detail, c.lines(fix), data)
 }
@@ -388,7 +396,6 @@ pub(crate) enum Profiles {
     Listed(Vec<Profile>),
 }
 
-/// A read-only connection: never creates the file, never migrates it.
 pub(crate) fn open_read_only(path: &Path) -> Result<Connection> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -453,10 +460,6 @@ pub(crate) fn profiles_item(c: &Ctx, profiles: &Profiles) -> Item {
     }
 }
 
-/// `label` is the stored bracket text (TIER-1) and the heading also names the
-/// login (PANEL-3): `Profile claude-a (alice, Max)` / `帳號 claude-a（alice，Max）`.
-/// The login name comes from the email this check just saw, else
-/// `stored_login`. The detail is what this check just saw.
 pub(crate) fn profile_item(c: &Ctx, p: &Profile, label: Option<&str>, stored_login: Option<&str>) -> Item {
     let id = format!("profile:{}", p.profile_id);
     let key = "doctor.label.profile";
@@ -506,7 +509,6 @@ pub(crate) fn profile_item(c: &Ctx, p: &Profile, label: Option<&str>, stored_log
     c.item(&id, label, Status::Fail, c.t("doctor.profile.logged_out", &[]), fix, data)
 }
 
-/// What `repo` found, for `checks`.
 pub(crate) enum RepoState {
     NotGit,
     Unknown,
@@ -542,7 +544,6 @@ pub(crate) fn repo_item(c: &Ctx, paths: &Paths, cwd: &Path) -> (Item, RepoState)
     (c.item("repo", label, Status::Ok, detail, None, data), RepoState::Ready { root, state_db })
 }
 
-/// `path_key` is the message for a missing program (doctor's or setup's).
 pub(crate) fn checks_item(c: &Ctx, state: &RepoState, path_key: &str) -> Item {
     let label = c.t("doctor.label.checks", &[]);
     let unknown = |detail: Txt| c.item("checks", label.clone(), Status::Unknown, detail, None, Value::Null);
@@ -559,7 +560,6 @@ pub(crate) fn checks_item(c: &Ctx, state: &RepoState, path_key: &str) -> Item {
         Ok(l) => l,
         Err(e) => return unknown(c.t("doctor.checks.error", &[&format!("{e:#}")])),
     };
-    // Where `Paths::blobs_dir` keeps the approved copies of package files.
     let blobs_dir = state_db.parent().map(|d| d.join("blobs")).unwrap_or_default();
     let total = list.len();
     let approved = list.iter().filter(|x| x.approved_at.is_some()).count();
@@ -570,14 +570,10 @@ pub(crate) fn checks_item(c: &Ctx, state: &RepoState, path_key: &str) -> Item {
             .and_then(|now| Ok((checks::approvals(&conn, &check.check_id)?, now)));
         match read {
             Err(e) => unreadable.push(json!({"check_id": check.check_id, "error": format!("{e:#}")})),
-            // A program missing from PATH outranks a stale pin: an approval
-            // made while the program was missing still matches, and `checks
-            // list` calls it approved, yet `verify` could not run it.
             Ok((_, now)) if now.program.is_none() => missing.push(json!({
                 "check_id": check.check_id,
                 "program": checks::program_word(&check.shell, &check.cmd),
             })),
-            // The same judgement as `checks list` and `verify`.
             Ok((all, now)) => {
                 if let checks::ApprovalMatch::NoMatch { changed, .. } =
                     checks::match_approval(check, &all, &now, root, &blobs_dir, true)
@@ -596,7 +592,6 @@ pub(crate) fn checks_item(c: &Ctx, state: &RepoState, path_key: &str) -> Item {
         "doctor.checks.counts",
         &[&total.to_string(), &approved.to_string(), &pending.to_string()],
     )];
-    // `list_checks` is ordered by check_id.
     let path_only: Vec<&str> =
         list.iter().filter(|x| x.exe_pin == "path").map(|x| x.check_id.as_str()).collect();
     for id in &path_only {
@@ -648,9 +643,56 @@ pub(crate) fn checks_item(c: &Ctx, state: &RepoState, path_key: &str) -> Item {
     c.item("checks", label, status, Txt::join(&detail, "; "), c.lines(fix), data)
 }
 
-/// The "put it on PATH" fix lines for `programs` (duplicates dropped): one
-/// line per well-known folder that holds some of them, then one line with the
-/// placeholder `DIR` for the rest.
+fn first_turn_item(c: &Ctx, state: &RepoState, threshold: u64) -> Item {
+    let id = "first_turn";
+    let label = c.t("doctor.label.first_turn", &[]);
+    let unknown = |detail: Txt| c.item(id, label.clone(), Status::Unknown, detail, None, Value::Null);
+    let state_db = match state {
+        RepoState::NotGit => return unknown(c.t("doctor.checks.no_repo", &[])),
+        RepoState::Unknown => return unknown(c.t("doctor.checks.no_repo_id", &[])),
+        RepoState::NotInit => return unknown(c.t("doctor.checks.not_init", &[])),
+        RepoState::Ready { state_db, .. } => state_db,
+    };
+    let rows = match open_read_only(state_db).and_then(|conn| {
+        crate::db::state::newest_run_event_per_profile(&conn, crate::model::event_type::FIRST_TURN)
+    }) {
+        Ok(rows) => rows,
+        Err(e) => return unknown(c.t("doctor.first_turn.error", &[&format!("{e:#}")])),
+    };
+    let threshold_s = threshold.to_string();
+    let mut profiles = Vec::new();
+    let mut over_lines = Vec::new();
+    for row in &rows {
+        let d: Value = serde_json::from_str(&row.detail).unwrap_or_default();
+        let tokens = d["context_tokens"].as_u64();
+        let over = tokens.is_some_and(|t| t > threshold);
+        if over {
+            let bytes = d["prompt_bytes"].as_u64().map_or("?".to_string(), |b| b.to_string());
+            let tokens_s = tokens.unwrap_or_default().to_string();
+            over_lines.push(c.t("doctor.first_turn.over", &[&row.profile, &tokens_s, &bytes, &threshold_s]));
+        }
+        profiles.push(json!({
+            "profile": row.profile,
+            "run_id": row.run_id,
+            "task_id": row.task_id,
+            "context_tokens": d["context_tokens"],
+            "prompt_bytes": d["prompt_bytes"],
+            "over": over,
+        }));
+    }
+    let data = json!({"threshold_tokens": threshold, "profiles": profiles});
+    if !over_lines.is_empty() {
+        let fix = c.lines(vec![c.t("doctor.fix.first_turn", &["thoth config set first-turn-warn-tokens N"])]);
+        return c.item(id, label, Status::Warn, Txt::join(&over_lines, "; "), fix, data);
+    }
+    let detail = if rows.is_empty() {
+        c.t("doctor.first_turn.none", &[])
+    } else {
+        c.t("doctor.first_turn.ok", &[&threshold_s])
+    };
+    c.item(id, label, Status::Ok, detail, None, data)
+}
+
 pub(crate) fn path_fix_lines(c: &Ctx, key: &str, programs: &[String]) -> Vec<Txt> {
     let home = user_home();
     let mut found: Vec<(PathBuf, Vec<String>)> = Vec::new();
@@ -677,13 +719,10 @@ pub(crate) fn path_fix_lines(c: &Ctx, key: &str, programs: &[String]) -> Vec<Txt
     lines
 }
 
-/// USERPROFILE, else HOME (an empty value counts as unset).
 fn user_home() -> Option<PathBuf> {
     config::home_dir_from(&|k| std::env::var_os(k))
 }
 
-/// `claude plugin marketplace add <source>`; a source with whitespace in it
-/// is double-quoted (PowerShell, cmd, bash and sh all take that).
 pub(crate) fn marketplace_add_command(source: &str) -> String {
     if source.chars().any(char::is_whitespace) {
         format!("claude plugin marketplace add \"{source}\"")
@@ -692,10 +731,6 @@ pub(crate) fn marketplace_add_command(source: &str) -> String {
     }
 }
 
-/// `marketplace_add_command` as written for `shell` (SMALL-21): the source
-/// is one word that bash and sh (`user_shell::posix_word`) or PowerShell
-/// (`user_shell::powershell_word`) take literally; under cmd it is written
-/// as `marketplace_add_command` writes it.
 pub(crate) fn marketplace_add_command_for(shell: UserShell, source: &str) -> String {
     match shell {
         UserShell::Cmd => marketplace_add_command(source),
@@ -704,15 +739,10 @@ pub(crate) fn marketplace_add_command_for(shell: UserShell, source: &str) -> Str
     }
 }
 
-/// The path of the `chmod 600` fix (a POSIX command whatever the shell) as
-/// bash and sh take it literally (SMALL-21: `user_shell::posix_word`).
-/// `config list`'s warning writes its `chmod 600` by the same rule (SMALL-20).
 pub(crate) fn chmod_path(path: &str) -> String {
     user_shell::posix_word(path)
 }
 
-/// The first of `<home>/.cargo/bin` and `<home>/.local/bin` that holds
-/// `program` (or `program.exe`); `None` for a program word with a path in it.
 pub(crate) fn well_known_dir(program: &str, home: Option<&Path>, is_file: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
     if program.contains('/') || program.contains('\\') {
         return None;
@@ -723,8 +753,6 @@ pub(crate) fn well_known_dir(program: &str, home: Option<&Path>, is_file: &dyn F
         .find(|dir| is_file(&dir.join(program)) || is_file(&dir.join(format!("{program}.exe"))))
 }
 
-/// Reads config.json itself rather than through `settings::read_flags`,
-/// which treats a broken file as "all off" without saying so.
 pub(crate) fn config_item(c: &Ctx, path: &Path) -> Item {
     let label = c.t("doctor.label.config", &[]);
     let p = path.display().to_string();
@@ -782,8 +810,6 @@ pub(crate) fn config_item(c: &Ctx, path: &Path) -> Item {
     c.item("config", label, Status::Ok, detail, None, data)
 }
 
-/// `config_item` plus what DT-3 adds: this computer's name and the shared
-/// records folder, which is a warning when it is set and is not a directory.
 pub(crate) fn config_item_with_records(c: &Ctx, home: &Path) -> Item {
     let machine = crate::commands::settings::machine_name(home);
     let records = crate::commands::settings::resolve(home, "records-dir");
@@ -811,16 +837,51 @@ pub(crate) fn config_item_with_records(c: &Ctx, home: &Path) -> Item {
         item.detail = detail;
         item.fix = Some(c.t("doctor.fix.records_dir", &["thoth config set records-dir PATH"]));
     }
+    add_review_standard(c, home, &mut item);
     add_secrets(c, home, &mut item);
     item
 }
 
-/// Secrets.json (the two score API keys) in the `config` item: `data` gets
-/// `secrets_file` and `secrets` (set or unset with source per key, never
-/// the content), and a broken, odd or world-readable file turns the item into
-/// a warning. Placed after the records-dir warning, which only fires while
-/// the item is still ok. While THOTH_RUN_ID is set the file is not opened
-/// and changes nothing.
+fn add_review_standard(c: &Ctx, home: &Path, item: &mut Item) {
+    use crate::review_standard::{self as standard, SETTING};
+    let Some(path) = standard::configured(home) else {
+        if let Some(data) = item.data.as_object_mut() {
+            data.insert(
+                "review_standard_file".to_string(),
+                json!({"value": null, "source": "default", "usable": null, "reason": null}),
+            );
+        }
+        return;
+    };
+    let read = standard::read(&path);
+    let reason = read.as_ref().err().map(|u| u.reason.word());
+    if let Some(data) = item.data.as_object_mut() {
+        data.insert(
+            "review_standard_file".to_string(),
+            json!({"value": path, "source": "file", "usable": read.is_ok(), "reason": reason}),
+        );
+    }
+    let Err(u) = read else { return };
+    let shown = standard::one_line(&path);
+    let why = format!("{} ({})", u.reason.word(), standard::one_line(&u.detail));
+    let key = "doctor.config.review_standard_unusable";
+    let detail = Txt {
+        en: lang::fill(lang::text(Lang::En, key), &[&item.detail.en, SETTING, &shown, &why]),
+        local: lang::fill(lang::text(c.lang, key), &[&item.detail.local, SETTING, &shown, &why]),
+    };
+    let fix = c.t(
+        "doctor.fix.review_standard",
+        &[
+            &shown,
+            &format!("thoth config set {SETTING} PATH"),
+            &format!("thoth config unset {SETTING}"),
+        ],
+    );
+    item.status = Status::Warn;
+    item.detail = detail;
+    item.fix = c.lines(item.fix.take().into_iter().chain([fix]).collect());
+}
+
 fn add_secrets(c: &Ctx, home: &Path, item: &mut Item) {
     let report = crate::commands::secrets::Report::inspect(home);
     let mut secrets = serde_json::Map::new();
@@ -865,8 +926,6 @@ fn add_secrets(c: &Ctx, home: &Path, item: &mut Item) {
     }
 }
 
-/// A marketplace install reports `<version>-<hash>` (e.g.
-/// `6.4.2-8ca22dba9a94`), so a hash suffix still counts as the same version.
 pub fn plugin_version_matches(installed: &str, expected: &str) -> bool {
     installed == expected
         || installed
@@ -874,12 +933,8 @@ pub fn plugin_version_matches(installed: &str, expected: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('-'))
 }
 
-/// Where `claude plugin marketplace add` installs from when this is not
-/// Thoth's own repository.
 pub(crate) const PLUGIN_MARKETPLACE_SOURCE: &str = "johnny-lo/Thoth";
 
-/// `repo_root` itself when it is Thoth's own repository (its marketplace file
-/// names `thoth` and the plugin's manifest is there), else the GitHub source.
 pub(crate) fn plugin_marketplace_source(repo_root: Option<&Path>) -> String {
     let local = repo_root.filter(|root| {
         let named_thoth = std::fs::read_to_string(root.join(".claude-plugin").join("marketplace.json"))
@@ -972,9 +1027,6 @@ mod tests {
         assert_eq!(marketplace_add_command("/home/u/thoth"), "claude plugin marketplace add /home/u/thoth");
     }
 
-    /// SMALL-19 AC3: a program that does not exist, judged with the profile
-    /// list unreadable, read and used, read and unused. No process
-    /// environment is read or set: the program and its source are arguments.
     #[test]
     fn doctor_a_cli_that_does_not_run_fails_when_the_profiles_cannot_be_read() {
         let c = Ctx { lang: Lang::En, shell: UserShell::Bash };
@@ -996,7 +1048,6 @@ mod tests {
         assert_eq!(idle.status, Status::Warn, "{}", idle.detail.en);
         assert!(idle.detail.en.ends_with(unused), "{}", idle.detail.en);
 
-        // which list state each case is
         let failed = Profiles::Failed("file is not a database".into());
         assert_eq!(profile_use(&failed, HARNESS_CLAUDE_CODE), ProfileUse::Unknown);
         assert_eq!(profile_use(&Profiles::NoDb, HARNESS_CLAUDE_CODE), ProfileUse::Unused);
@@ -1039,7 +1090,6 @@ mod tests {
         assert_eq!(well_known_dir("cargo", Some(home), &|p: &Path| p == exe), Some(cargo_bin.clone()));
         let in_local = local_bin.join("uv");
         assert_eq!(well_known_dir("uv", Some(home), &|p: &Path| p == in_local), Some(local_bin));
-        // Both hold it: .cargo/bin comes first.
         assert_eq!(well_known_dir("cargo", Some(home), &|_| true), Some(cargo_bin));
         assert_eq!(well_known_dir("cargo", Some(home), &|_| false), None);
         assert_eq!(well_known_dir("cargo", None, &|_| true), None);

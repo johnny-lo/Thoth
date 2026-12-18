@@ -35,7 +35,6 @@ fn dispatch_ok_reaches_in_review_and_the_event_cursor_advances_monotonically() {
         .unwrap();
     assert_eq!(n, 1);
 
-    // events --since walks forward without repeats
     let out = f
         .cmd()
         .args(["events", "--since", "0", "--json"])
@@ -87,14 +86,12 @@ fn status_lists_the_open_task_then_hides_nothing_while_in_review() {
     let (code, _) = f.wait_for(&task_id, "120s");
     assert_eq!(code, 0);
 
-    // in_review is not terminal, so the task is still listed
     f.cmd()
         .args(["status", "--json"])
         .assert()
         .success()
         .stdout(predicate::str::contains("\"status\":\"in_review\""));
 
-    // per-task view shows the run with heartbeat info
     f.cmd()
         .args(["status", &task_id, "--json"])
         .assert()
@@ -105,10 +102,6 @@ fn status_lists_the_open_task_then_hides_nothing_while_in_review() {
 
 #[test]
 fn status_still_lists_a_failed_task_since_it_is_re_dispatchable() {
-    // M1 (fix round 1): `failed` joined `dispatch_allowed`'s entry states, so
-    // `status` with no args must not hide it the way it hides the true dead
-    // ends (pass/cancelled) - there is still actionable work here. Task 8 took
-    // `reject` out of that set for the same reason.
     let f = common::fixture();
     f.cmd().arg("init").assert().success();
     let (task_id, _) = f.create_task(common::Fixture::SPEC);
@@ -128,8 +121,6 @@ fn status_still_lists_a_failed_task_since_it_is_re_dispatchable() {
         .stdout(predicate::str::contains(&task_id))
         .stdout(predicate::str::contains("\"status\":\"failed\""));
 
-    // #33 (final review): the reverse must also hold - a true dead end
-    // (pass/cancelled) must not show up in the no-arg listing.
     let (pass_task_id, _) = f.create_task(common::Fixture::SPEC);
     {
         let conn = f.state_conn();
@@ -154,7 +145,6 @@ fn wait_times_out_with_exit_code_three() {
     f.cmd().arg("init").assert().success();
     f.add_profile("claude-b");
     let (task_id, _) = f.create_task(common::Fixture::SPEC);
-    // never dispatched, so the task stays queued
     let out = f
         .cmd()
         .args(["wait", &task_id, "--timeout", "2s", "--json"])
@@ -181,7 +171,6 @@ fn dispatch_refuses_an_unknown_profile_and_a_running_task() {
         .failure()
         .stderr(predicate::str::contains("no such profile"));
 
-    // force the task into a state dispatch must refuse
     {
         let conn = f.state_conn();
         conn.execute(
@@ -194,8 +183,6 @@ fn dispatch_refuses_an_unknown_profile_and_a_running_task() {
         .args(["dispatch", &task_id, "--profile", "claude-b"])
         .assert()
         .failure()
-        // Task 8 widened the entry set: `reject` is now a dispatch entry state
-        // (the rework loop), so the refusal message names it too.
         .stderr(predicate::str::contains(
             "dispatch needs queued, interrupted, in_review, unverified, failed or reject",
         ));
@@ -203,15 +190,11 @@ fn dispatch_refuses_an_unknown_profile_and_a_running_task() {
 
 #[test]
 fn dispatch_moves_the_task_out_of_a_wait_terminal_status_before_it_returns() {
-    // Without this, `wait` straight after a reroute returns the stale
-    // `interrupted` status: `is_wait_terminal` includes it, and the runner needs
-    // hundreds of milliseconds to get as far as writing `running`.
     let f = common::fixture();
     f.cmd().arg("init").assert().success();
     f.add_profile("claude-b");
     let (task_id, _) = f.create_task(common::Fixture::SPEC);
 
-    // put the task in the reroute entry state
     {
         let conn = f.state_conn();
         conn.execute(
@@ -221,7 +204,6 @@ fn dispatch_moves_the_task_out_of_a_wait_terminal_status_before_it_returns() {
         .unwrap();
     }
 
-    // `slow` keeps the run in flight so the assertion below is deterministic
     let d = f.dispatch(&task_id, "claude-b", "slow", &["--timeout", "10m"]);
     let run_id = d["run_id"].as_str().unwrap().to_string();
 
@@ -239,9 +221,6 @@ fn dispatch_moves_the_task_out_of_a_wait_terminal_status_before_it_returns() {
         "dispatch must write the transition itself, not leave it to the runner"
     );
 
-    // Do not leave a 60-second worker behind. `thoth cancel` does not exist
-    // until Task 11, so set the flag the runner already polls once a second; it
-    // settles the run itself within a second or two.
     {
         let conn = f.state_conn();
         conn.execute(
@@ -255,12 +234,6 @@ fn dispatch_moves_the_task_out_of_a_wait_terminal_status_before_it_returns() {
 
 #[test]
 fn dispatch_accepts_an_unverified_task_and_reuses_its_worktree() {
-    // Open question 17's ruling: a task whose result.json was invalid is
-    // re-dispatchable. Same attempt, so the existing worktree is reused - the
-    // worker's commits are not thrown away just because it filed a bad report.
-    // The `bad_result` scenario that produces `unverified` for real does not exist
-    // until Task 10, so the status is set directly here; Task 10's
-    // `bad_result_json_lands_the_task_in_unverified_...` covers the realistic path.
     let f = common::fixture();
     f.cmd().arg("init").assert().success();
     f.add_profile("claude-b");
@@ -280,14 +253,11 @@ fn dispatch_accepts_an_unverified_task_and_reuses_its_worktree() {
         .unwrap();
     }
 
-    // the same command that handles a reroute handles this
     let second = f.dispatch(&task_id, "claude-b", "ok", &[]);
     assert_eq!(second["attempt"].as_i64(), Some(1), "same attempt");
     assert_eq!(second["worktree"].as_str().unwrap(), first_wt);
     assert_eq!(second["worktree_reused"].as_bool(), Some(true));
 
-    // `unverified` is wait-terminal, so dispatch must have moved the task off it
-    // synchronously or the wait below would return immediately with the old status
     let after_dispatch: String = {
         let conn = f.state_conn();
         conn.query_row(
@@ -320,9 +290,6 @@ fn dispatch_accepts_an_unverified_task_and_reuses_its_worktree() {
 
 #[test]
 fn dispatch_does_not_clear_a_rate_limited_profile() {
-    // `probe_auth` is the read-only half of `profile check`. Being rate limited
-    // does not make `auth status` report loggedIn:false, so if dispatch did the
-    // bookkeeping every dispatch would silently un-park a parked profile.
     let f = common::fixture();
     f.cmd().arg("init").assert().success();
     f.add_profile("claude-b");
@@ -360,15 +327,12 @@ fn dispatch_does_not_clear_a_rate_limited_profile() {
 
 #[test]
 fn dispatch_warns_about_a_rate_limited_profile_but_still_runs() {
-    // Open question 21's ruling: warn, do not refuse. The operator frequently knows
-    // the window reset before the DB does, and Pro accounts get parked often.
     let f = common::fixture();
     f.cmd().arg("init").assert().success();
     f.add_profile("claude-a");
     f.add_profile("claude-b");
     let (task_id, _) = f.create_task(common::Fixture::SPEC);
 
-    // park claude-b, with a quota event so the warning has a definite date
     {
         let g = f.global_conn();
         g.execute(
@@ -384,7 +348,6 @@ fn dispatch_warns_about_a_rate_limited_profile_but_still_runs() {
         .unwrap();
     }
 
-    // human mode: the warning goes to stderr, the run still starts
     f.cmd()
         .env("FAKE_SCENARIO", "ok")
         .env("FAKE_TASK_ID", &task_id)
@@ -400,7 +363,6 @@ fn dispatch_warns_about_a_rate_limited_profile_but_still_runs() {
         .stdout(predicate::str::contains("dispatched"));
     assert_eq!(f.wait_for(&task_id, "120s").1, "in_review");
 
-    // --json mode: the same text arrives inside the document instead
     let d = f.dispatch(&task_id, "claude-b", "ok", &[]);
     let warnings = d["warnings"].as_array().expect("warnings array");
     assert_eq!(warnings.len(), 1, "{d}");
@@ -410,12 +372,8 @@ fn dispatch_warns_about_a_rate_limited_profile_but_still_runs() {
     );
     assert_eq!(f.wait_for(&task_id, "120s").1, "in_review");
 
-    // a healthy profile produces no warnings at all
     let clean = f.dispatch(&task_id, "claude-a", "ok", &[]);
     assert_eq!(clean["warnings"].as_array().map(|a| a.len()), Some(0), "{clean}");
-    // M6 (fix round 1): drain this last dispatch too, so its runner is not
-    // still holding the temp `THOTH_HOME`/worktree open when the test's
-    // Fixture (and its TempDirs) drop at the end of the function.
     assert_eq!(f.wait_for(&task_id, "120s").1, "in_review");
 }
 
@@ -441,10 +399,6 @@ fn events_can_be_filtered_to_one_task() {
     assert_ne!(arr[0]["task_id"].as_str(), Some(t2.as_str()));
 }
 
-/// final-review Important 3: the run row must remember the harness binary it
-/// was launched with, so `cancel` no longer depends on the cancelling shell's
-/// environment. The fixture always dispatches with the fake harness, so that
-/// is what must land in the column.
 #[test]
 fn dispatch_records_the_harness_binary_on_the_run_row() {
     let f = common::fixture();
@@ -474,7 +428,6 @@ fn dispatch_records_the_harness_binary_on_the_run_row() {
 
 #[test]
 fn dispatch_refuses_a_profile_whose_stored_harness_is_not_supported() {
-    // Every registered harness is supported; this value is not.
     let f = common::fixture();
     f.cmd().arg("init").assert().success();
     f.add_profile("other-a");

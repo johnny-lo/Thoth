@@ -1,14 +1,3 @@
-//! PANEL-3: the login name next to an account, so the operator can tell
-//! claude-a, b and c apart: `claude-a (alice, Max)`, `claude-a（alice，Max）`
-//! on Chinese pages. The name is the part of the login email before `@`; the
-//! full email is never stored.
-//!
-//! Only the five commands that already store a tier (`profile check`,
-//! `profile login`, `dispatch`, `review start`, `spec review start`) store a
-//! name, and only when their login check said logged in and reported an email.
-//! Storing is best effort: a failed write prints one warning on stderr and
-//! never changes what the command reports. Display only reads global.db.
-
 use crate::config::Paths;
 use crate::db::global;
 use crate::lang::Lang;
@@ -16,21 +5,14 @@ use anyhow::Result;
 use rusqlite::Connection;
 use std::collections::HashMap;
 
-/// The longest login name kept.
 const MAX_CHARS: usize = 32;
 
-/// The login name of an email: trimmed, the part before the first `@`,
-/// control characters removed, at most 32 characters. No `@`, or nothing
-/// before it, gives no name.
 pub(crate) fn from_email(raw: &str) -> Option<String> {
     let (local, _) = raw.trim().split_once('@')?;
     let name: String = local.chars().filter(|c| !c.is_control()).take(MAX_CHARS).collect();
     (!name.is_empty()).then_some(name)
 }
 
-/// Store the login name of the email a login check reported. Returns whether
-/// one was stored; no email, or one without a name, keeps the old one and runs
-/// no SQL.
 pub(crate) fn remember(conn: &Connection, profile_id: &str, email: Option<&str>) -> Result<bool> {
     let Some(name) = email.and_then(from_email) else {
         return Ok(false);
@@ -39,8 +21,6 @@ pub(crate) fn remember(conn: &Connection, profile_id: &str, email: Option<&str>)
     Ok(true)
 }
 
-/// `remember`, with a failure turned into one warning line on stderr. The
-/// caller calls it only when the check said logged in.
 pub(crate) fn remember_or_warn(conn: &Connection, profile_id: &str, email: Option<&str>) -> bool {
     match remember(conn, profile_id, email) {
         Ok(stored) => stored,
@@ -51,21 +31,16 @@ pub(crate) fn remember_or_warn(conn: &Connection, profile_id: &str, email: Optio
     }
 }
 
-/// The warning for a login name that could not be stored.
 pub(crate) fn warn(profile_id: &str, e: &anyhow::Error) {
     masked_eprintln!("warning: could not store the login name of {profile_id}: {e:#}");
 }
 
-/// Every stored login name, keyed by profile id. A read error gives an empty
-/// map: display never fails a command.
 pub(crate) fn names(conn: &Connection) -> HashMap<String, String> {
     global::profile_login_names(conn)
         .map(|m| m.into_iter().map(|(id, s)| (id, s.name)).collect())
         .unwrap_or_default()
 }
 
-/// `names` from global.db opened read-only and not migrated. No global.db, or
-/// one that cannot be opened, gives an empty map; nothing is created.
 pub(crate) fn read_only_names(paths: &Paths) -> HashMap<String, String> {
     let path = paths.global_db();
     if !path.is_file() {
@@ -77,9 +52,6 @@ pub(crate) fn read_only_names(paths: &Paths) -> HashMap<String, String> {
     }
 }
 
-/// An account id with its login name and bracket text: `claude-a (alice,
-/// Max)` in English, `claude-a（alice，Max）` in Chinese; without a login name
-/// it is `plan_label::named`.
 pub(crate) fn named(id: &str, login: Option<&str>, label: Option<&str>, lang: Lang) -> String {
     let Some(login) = login else {
         return crate::plan_label::named(id, label, lang);

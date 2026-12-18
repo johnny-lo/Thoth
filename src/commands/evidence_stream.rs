@@ -1,24 +1,3 @@
-//! EVOPEN-1: which evidence a Codex or agy reviewer read, found in its own
-//! stream.
-//!
-//! A Codex or agy reviewer cannot run `thoth evidence show`; it reads the
-//! files Thoth put in `.agent/review-input/evidence/` instead. When its
-//! review is taken in, the runner reads the run's own stream.jsonl, finds the
-//! reads of `.agent/review-input/evidence/<CODE>.txt` in the run's own
-//! worktree, and appends one `evidence_opened` event per code (detail
-//! `found_in: "reviewer_stream"`), so `review show`'s `opened` and
-//! `unopened_citation` mean for these harnesses what they mean for Claude.
-//!
-//! The matching is deliberately literal: a read is counted only when the
-//! command (Codex) or the tool's path parameter (agy) names the file itself,
-//! relative to the worktree (`.agent/...` or `./.agent/...`) or as the
-//! worktree's absolute path followed by that. Globs, a change of directory
-//! and variables are not resolved, so a read may be missed; and since a
-//! Codex `command_execution` has no working directory, a relative path after
-//! a change of directory (`cd /tmp && cat .agent/review-input/evidence/E001.txt`)
-//! may be counted as a read of the run's own `E001.txt`.
-//! `packet.md` and `result.json` open nothing.
-
 use crate::db::{self, state::{self, NewEvent}};
 use crate::model::event_type;
 use anyhow::Result;
@@ -26,51 +5,38 @@ use rusqlite::Connection;
 use std::collections::HashMap;
 use std::path::Path;
 
-/// The `found_in` value of an `evidence_opened` event written here; an
-/// event without `found_in` is an `evidence show` call.
 pub const FOUND_IN: &str = "reviewer_stream";
 
-/// The folder each code's file is in, relative to the worktree.
 const FOLDER: &str = ".agent/review-input/evidence/";
 
-/// The harnesses whose reviewer reads files rather than running thoth.
 pub fn reads_from_files(harness: &str) -> bool {
     harness == crate::adapter::HARNESS_CODEX || harness == crate::adapter::antigravity::HARNESS_NAME
 }
 
-/// Where in the stream a read was.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Place {
-    /// A Codex `command_execution` item's id.
     Item(String),
-    /// An agy tool step's `step_index`.
     Step(i64),
 }
 
-/// One code's first read in a stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Read {
     pub code: String,
     pub place: Place,
 }
 
-/// Can a name start right after `c`?
 fn starts_after(c: char) -> bool {
     c.is_whitespace() || matches!(c, '\'' | '"' | ';' | '&' | '|' | '(' | ',')
 }
 
-/// Can a name end right before `c`?
 fn ends_before(c: char) -> bool {
     c.is_whitespace() || matches!(c, '\'' | '"' | ';' | '&' | '|' | ')' | ',')
 }
 
-/// Does a name start at the end of `before` (the start of the text, or a
-/// character a name may follow)?
 fn boundary(before: &str) -> bool {
     before.chars().next_back().is_none_or(starts_after)
 }
 
-/// `text` ends with `suffix`, ignoring ASCII letter case when `fold`.
 fn strip_suffix_folded<'a>(text: &'a str, suffix: &str, fold: bool) -> Option<&'a str> {
     let cut = text.len().checked_sub(suffix.len())?;
     if !text.is_char_boundary(cut) {
@@ -81,11 +47,7 @@ fn strip_suffix_folded<'a>(text: &'a str, suffix: &str, fold: bool) -> Option<&'
     same.then_some(head)
 }
 
-/// The codes whose file `text` names, in order of appearance (a code may
-/// repeat). `worktrees` are the run's worktree spellings; on `windows` `\`
-/// and `/` are alike and the worktree part ignores letter case.
 pub fn codes_named(text: &str, worktrees: &[String], windows: bool) -> Vec<String> {
-    // `\` and `/` are one byte each, so indices stay aligned.
     let text = if windows { text.replace('\\', "/") } else { text.to_string() };
     let worktrees: Vec<String> = worktrees
         .iter()
@@ -121,10 +83,6 @@ pub fn codes_named(text: &str, worktrees: &[String], windows: bool) -> Vec<Strin
     out
 }
 
-/// The names one stream line reads, with where: a completed Codex
-/// `command_execution` item's `command` (whatever its exit code), or a DONE
-/// agy tool step of `read_file` (`Path`) or `view_file` (`AbsolutePath`)
-/// that did not end in `ERROR`. Anything else is `None`.
 fn read_in_line(harness: &str, line: &str) -> Option<(String, Place)> {
     let v: serde_json::Value = serde_json::from_str(line).ok()?;
     if harness == crate::adapter::HARNESS_CODEX {
@@ -153,8 +111,6 @@ fn read_in_line(harness: &str, line: &str) -> Option<(String, Place)> {
     Some((path, Place::Step(step["step_index"].as_i64()?)))
 }
 
-/// Every code of `codes` the stream `text` read, once each, in the order of
-/// its first read.
 pub fn reads_in_stream(
     harness: &str,
     text: &str,
@@ -174,8 +130,6 @@ pub fn reads_in_stream(
     out
 }
 
-/// The spellings of `worktree` a stream may use: as stored, and its
-/// canonical form (without Windows' `\\?\`) when that differs.
 fn worktree_spellings(worktree: &str) -> Vec<String> {
     let mut out = vec![worktree.to_string()];
     if let Ok(canonical) = std::fs::canonicalize(worktree) {
@@ -188,8 +142,6 @@ fn worktree_spellings(worktree: &str) -> Vec<String> {
     out
 }
 
-/// The run's `evidence_opened` codes and, of those, the ones found in its
-/// stream; each list in event order, without repeats.
 pub fn opened_split(conn: &Connection, run_id: &str) -> Result<(Vec<String>, Vec<String>)> {
     let mut opened: Vec<String> = Vec::new();
     let mut in_stream: Vec<String> = Vec::new();
@@ -206,10 +158,6 @@ pub fn opened_split(conn: &Connection, run_id: &str) -> Result<(Vec<String>, Vec
     Ok((opened, in_stream))
 }
 
-/// Appends one `evidence_opened` event per code of the run's task that the
-/// reviewer run's stream (`stream_path`) read and the run has not opened
-/// yet. Returns how many were appended; nothing for a harness that runs
-/// thoth itself, or a stream that cannot be read.
 pub fn record(conn: &Connection, run: &state::Run, harness: &str, stream_path: &Path) -> Result<usize> {
     if !reads_from_files(harness) {
         return Ok(0);
@@ -331,7 +279,6 @@ mod tests {
         ] {
             assert!(named(text, false).is_empty(), "{text}");
         }
-        // `E0011` is a name, but not E001's
         assert_eq!(named("cat .agent/review-input/evidence/E0011.txt", false), ["E0011"]);
     }
 
@@ -345,11 +292,9 @@ mod tests {
         assert_eq!(codes_named(upper, std::slice::from_ref(&win_wt), true), ["E002"]);
         let mixed = "cat C:/Users/u/.thoth/worktrees/T-a1-review/.agent/review-input/evidence/E002.txt";
         assert_eq!(codes_named(mixed, std::slice::from_ref(&win_wt), true), ["E002"]);
-        // elsewhere the worktree part keeps its case
         let other_case = WT.to_uppercase();
         let text = format!("cat {other_case}/.agent/review-input/evidence/E001.txt");
         assert!(named(&text, false).is_empty());
-        // and the relative part keeps its case on Windows too
         assert!(codes_named(r"cat .AGENT\review-input\evidence\E001.txt", &[], true).is_empty());
     }
 
@@ -395,8 +340,25 @@ mod tests {
                 Read { code: "E001".into(), place: Place::Step(9) },
             ]
         );
-        // a Claude stream is never read for this
         assert!(!reads_from_files("claude-code"));
         assert!(reads_from_files("codex") && reads_from_files("antigravity"));
+    }
+
+    #[test]
+    fn windows_encoding_an_rg_read_of_an_evidence_file_counts_in_the_powershell_wrapper() {
+        let wrapper = |inner: &str| format!(r#""C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe" -Command "{inner}""#);
+        for inner in [
+            "rg -n '^' .agent/review-input/evidence/E001.txt",
+            r"rg -n '^' .agent\review-input\evidence\E001.txt",
+            r"rg -n '^' ./.agent\review-input/evidence\E001.txt",
+        ] {
+            assert_eq!(codes_named(&wrapper(inner), &[], true), ["E001"], "{inner}");
+            assert_eq!(codes_named(inner, &[], true), ["E001"], "{inner}");
+        }
+        let win_wt = r"C:\Users\u\.thoth\worktrees\T-a1-review".to_string();
+        let absolute = wrapper(r"rg -n '^' C:\Users\u\.thoth\worktrees\T-a1-review\.agent\review-input\evidence\E002.txt");
+        assert_eq!(codes_named(&absolute, std::slice::from_ref(&win_wt), true), ["E002"]);
+        let context = wrapper("rg -n -C 3 'needle' .agent/review-input/evidence/E003.txt");
+        assert_eq!(codes_named(&context, &[], true), ["E003"]);
     }
 }

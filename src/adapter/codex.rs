@@ -1,8 +1,3 @@
-//! The Codex harness: `codex exec --json` as an implementer worker
-//! (docs/post-phase2/codex-worker-scope-2026-09-27.md §2.1-§2.3). The command
-//! shapes and every event this parser reads were measured with codex-cli 0.154;
-//! the recordings are in `tests/fixtures/codex/`.
-
 use super::{AuthStatus, CommandPlan, HarnessAdapter, LaunchRequest, ResultEvent, StreamEvent};
 use anyhow::Result;
 use std::path::Path;
@@ -19,7 +14,6 @@ impl CodexAdapter {
     }
 }
 
-/// `codex debug models` on 2026-09-27. Only used to tell a human what to pass.
 pub const CODEX_MODELS: &[&str] = &[
     "gpt-6-astra",
     "gpt-5.6-sol",
@@ -28,9 +22,6 @@ pub const CODEX_MODELS: &[&str] = &[
     "gpt-5.5",
 ];
 
-/// Item types a locked-down codex worker produces. Anything else (an MCP tool
-/// call, a web search, a collab/subagent call) means a tool got through that
-/// scope §2.2's flags were meant to switch off.
 pub const EXPECTED_ITEM_TYPES: &[&str] = &[
     "agent_message",
     "reasoning",
@@ -40,21 +31,13 @@ pub const EXPECTED_ITEM_TYPES: &[&str] = &[
     "todo_list",
 ];
 
-/// Item types a research task's worker or source checker also produces, because
-/// `RESEARCH_WEB_SEARCH` switched the tool on (RES-1a).
 pub const RESEARCH_ITEM_TYPES: &[&str] = &["web_search"];
 
-/// Whether `model` names a Claude model rather than a codex one: the four
-/// Claude Code aliases, or a full `claude-*` id.
 pub fn is_claude_model(model: &str) -> bool {
     let m = model.trim().to_lowercase();
     matches!(m.as_str(), "haiku" | "sonnet" | "opus" | "fable") || m.starts_with("claude-")
 }
 
-/// Scope §2.2: a codex profile needs a codex model, and the CLI's default
-/// `--model` (sonnet) is a Claude alias, so it is refused rather than passed.
-/// MODELS-1: `known_models` is what the refusal lists: the account's
-/// `models_cache.json` slugs when the caller read them, else `CODEX_MODELS`.
 pub fn check_model(profile_id: &str, model: &str, known_models: &str) -> Result<()> {
     if is_claude_model(model) {
         anyhow::bail!(
@@ -65,14 +48,8 @@ pub fn check_model(profile_id: &str, model: &str, known_models: &str) -> Result<
     Ok(())
 }
 
-/// Where the runner puts a codex reviewer's input, relative to the review
-/// worktree (scope §2.4): `packet.md` and `evidence/<CODE>.txt`.
 pub const REVIEW_INPUT_DIR: &str = ".agent/review-input";
 
-/// The codex reviewer prompt (scope §2.4). Same rules as the Claude
-/// reviewer's (`claude_code::build_review_prompt`), but E3a means it cannot
-/// run thoth: its evidence comes as files the runner wrote, and its
-/// verdict is its final message, which codex writes to `.agent/review.json`.
 pub fn build_review_prompt(
     task_id: &str,
     spec: &crate::spec::TaskSpec,
@@ -93,10 +70,13 @@ pub fn build_review_prompt(
 
     s.push_str("\n## Your input\n");
     s.push_str(&format!("Read {REVIEW_INPUT_DIR}/packet.md first. It is the review packet: the full spec, the evidence index with every code, the candidate diff and the implementer's claims.\n"));
-    s.push_str(&format!("The whole stored output behind each code in the index is in {REVIEW_INPUT_DIR}/evidence/<CODE>.txt (for example {REVIEW_INPUT_DIR}/evidence/E001.txt). Read them with cat, and read the worktree's own files to check the code itself.\n"));
+    let read_them = super::codex_read_command_phrase(
+        "Read them with cat, and read",
+        "Read them with rg -n '^' followed by the file's path, and read",
+    );
+    s.push_str(&format!("The whole stored output behind each code in the index is in {REVIEW_INPUT_DIR}/evidence/<CODE>.txt (for example {REVIEW_INPUT_DIR}/evidence/E001.txt). {read_them} the worktree's own files to check the code itself.\n"));
     s.push_str(&crate::review_json::result_file_line(REVIEW_INPUT_DIR));
     s.push_str("Do not run thoth: it cannot work in this sandbox, and everything it would show you is already in those files.\n");
-    // RVI-1: what the delivered result and a silent check do and do not prove.
     s.push_str(&crate::review_json::delivery_and_checks_section(REVIEW_INPUT_DIR, &spec.checks));
 
     s.push_str("\n## Rules\n");
@@ -110,17 +90,14 @@ pub fn build_review_prompt(
     }
     s.push_str("2. Judge every acceptance criterion exactly once, as met or unmet. Every met criterion must cite at least one code from the packet's evidence index; an unmet one needs a code or a note saying what is missing. Do not invent codes.\n");
     s.push_str("3. Do not trust the implementer's summary or claims. A claim is not evidence.\n");
-    // REV-1 (AC2): only a blocking finding is a reason to REJECT; the same
-    // rule text for all three harnesses.
     s.push_str(&format!("4. {}\n", crate::review_json::VERDICT_RULE));
     s.push_str(&format!("5. {}\n", crate::review_json::INTERFACE_TEST_RULE));
-    // TESTS-1 (AC6): the whole suite is the control plane's verify row, not
-    // something the implementer proves itself.
     s.push_str(&format!("6. {}\n", crate::review_json::SUITE_EVIDENCE_RULE));
-    // REV-3 (AC2): a required check that did not run blocks.
     s.push_str(&format!("7. {}\n", crate::review_json::REQUIRED_CHECKS_RULE));
 
-    s.push_str("\n## Output\n");
+    s.push('\n');
+    s.push_str(&super::codex_windows_encoding_paragraph());
+    s.push_str("## Output\n");
     s.push_str("Your final message is the review document: a JSON object in the output schema you were given, and nothing else. thoth stores it as .agent/review.json; do not try to write that file yourself. Leave \"note\" empty (\"\") when you have nothing to add. For example:\n");
     s.push_str("{\"verdict\":\"PASS\",\"findings\":{\"criteria\":[{\"id\":\"");
     s.push_str(criterion_ids.first().map(|s| s.as_str()).unwrap_or("AC1"));
@@ -137,8 +114,6 @@ pub fn build_review_prompt(
 
 const OMITTED_TAIL: &str = " bytes omitted ...";
 
-/// E5: codex keeps the head and tail of a long output and puts
-/// `... N bytes omitted ...` in between.
 pub fn output_was_truncated(output: &str) -> bool {
     output.match_indices(OMITTED_TAIL).any(|(at, _)| {
         let before = &output[..at];
@@ -147,8 +122,6 @@ pub fn output_was_truncated(output: &str) -> bool {
     })
 }
 
-/// E6 plus the strings in the codex binary. Not verified against a real
-/// usage-limit error: none could be triggered (scope §1 E6, §3).
 pub fn looks_like_codex_quota(message: &str) -> bool {
     let compact: String = message.chars().filter(|c| !c.is_whitespace()).collect();
     message.contains("usage_limit_reached")
@@ -162,8 +135,6 @@ fn s(v: &serde_json::Value) -> Option<String> {
     v.as_str().map(|x| x.to_string())
 }
 
-/// An E6 error message: a string that is itself JSON with a numeric
-/// `status`. The whole string stays the text, so nothing codex said is lost.
 fn error_result(message: Option<String>, subtype: &str) -> ResultEvent {
     let text = message.unwrap_or_default();
     let status = serde_json::from_str::<serde_json::Value>(&text)
@@ -183,20 +154,9 @@ fn error_result(message: Option<String>, subtype: &str) -> ResultEvent {
     }
 }
 
-/// RES-1a: a research task's implementer gets network access inside its
-/// `workspace-write` sandbox, which has none by default. The key is in
-/// codex-cli 0.154's config key table under `sandbox_workspace_write`; a
-/// non-boolean value is rejected (`expected a boolean`) and with it the
-/// model's permission text reads `Network access is enabled.` (checked
-/// offline). A misspelt key is silently ignored, so it is spelt once, here.
 pub const RESEARCH_NETWORK_ACCESS: &str = "sandbox_workspace_write.network_access=true";
-/// RES-1a: codex's hosted web search tool, live results. codex-cli 0.154
-/// accepts `disabled`, `cached`, `indexed` and `live` for `web_search` (any
-/// other value is `unknown variant`). `--search` is the same switch, but
-/// `codex exec --help` does not list it, so it goes in as config.
 pub const RESEARCH_WEB_SEARCH: &str = "web_search=\"live\"";
 
-/// The flags every codex worker gets, fresh or resumed (scope §2.2).
 const LOCKDOWN: &[&str] = &[
     "-c",
     "approval_policy=\"never\"",
@@ -213,9 +173,6 @@ const LOCKDOWN: &[&str] = &[
 
 impl CodexAdapter {
     fn build_command_for(&self, req: &LaunchRequest<'_>, windows: bool) -> CommandPlan {
-        // Every option goes before `resume`: codex-cli 0.154 rejects `-C`,
-        // `--add-dir` and `-s` after `exec resume <thread>` as unexpected
-        // arguments (measured 2026-09-27).
         let mut args: Vec<String> = vec![
             "exec".to_string(),
             "--json".to_string(),
@@ -224,11 +181,8 @@ impl CodexAdapter {
         ];
         args.extend(super::effort::launch_args("codex", req.effort.as_deref()));
         if req.resume_session_id.is_some() {
-            // E2: `exec resume` refuses `-s`; the sandbox goes in as config.
             args.extend(["-c".to_string(), "sandbox_mode=\"workspace-write\"".to_string()]);
         } else if req.review_output.is_some() {
-            // Scope §2.4: the reviewer changes nothing, not even its report,
-            // which codex writes to `-o` from outside the sandbox.
             args.extend(["-s".to_string(), "read-only".to_string()]);
         } else {
             args.extend(["-s".to_string(), "workspace-write".to_string()]);
@@ -240,8 +194,6 @@ impl CodexAdapter {
             args.extend(["-c".to_string(), RESEARCH_WEB_SEARCH.to_string()]);
         }
         if windows {
-            // `--ignore-user-config` leaves codex on Windows with no sandbox
-            // implementation, so it rejects every command and write.
             args.extend(["-c".to_string(), "windows.sandbox=\"unelevated\"".to_string()]);
         }
         args.extend(LOCKDOWN.iter().map(|a| a.to_string()));
@@ -256,9 +208,6 @@ impl CodexAdapter {
         if let Some(thread) = req.resume_session_id {
             args.extend(["resume".to_string(), thread.to_string()]);
         }
-        // W3: `-` makes codex read the prompt from stdin (measured
-        // 2026-10-06 on 0.154, fresh and `resume <thread> -`), keeping it off
-        // the command line.
         args.push("-".to_string());
         let mut env = vec![("CODEX_HOME".to_string(), req.config_dir.to_string())];
         env.extend(req.extra_env.iter().cloned());
@@ -273,15 +222,10 @@ impl CodexAdapter {
 }
 
 impl HarnessAdapter for CodexAdapter {
-    /// `--allowed-tools` and `--settings` do not apply: codex's tools are
-    /// fixed by the sandbox and the disabled features, and its commands are
-    /// captured from the stream rather than through hooks.
     fn build_command(&self, req: &LaunchRequest<'_>) -> CommandPlan {
         self.build_command_for(req, cfg!(windows))
     }
 
-    /// Stored verbatim even for a research task: codex never reads the list,
-    /// and its network is opened by `LaunchRequest::research` instead.
     fn implementer_allowed_tools(&self, given: &str, _research: bool) -> String {
         given.to_string()
     }
@@ -310,15 +254,9 @@ impl HarnessAdapter for CodexAdapter {
         self.parse_auth_output(true, stdout, "")
     }
 
-    /// `codex login status` prints "Logged in using ChatGPT" and exits 0 when
-    /// logged in, and prints neither email nor plan.
     fn parse_auth_output(&self, success: bool, stdout: &str, stderr: &str) -> Result<AuthStatus> {
         Ok(AuthStatus {
             logged_in: success && (stdout.contains("Logged in") || stderr.contains("Logged in")),
-            // FC-1: fake-codex prints this when logged out. The real codex's
-            // logged-out text has not been verified; if it reads differently,
-            // the only cost is that the run stays `failed` - never a false
-            // logout.
             signed_out: stdout.contains("Not logged in") || stderr.contains("Not logged in"),
             ..Default::default()
         })
@@ -345,11 +283,6 @@ impl HarnessAdapter for CodexAdapter {
                 let usage = &v["usage"];
                 let input_tokens = usage["input_tokens"].as_i64();
                 let output_tokens = usage["output_tokens"].as_i64();
-                // OpenAI's `input_tokens` already holds the cached part and
-                // `output_tokens` the reasoning part. `cache_write` stays out
-                // of the total: the samples are all 0, so they cannot show
-                // whether it is inside `input_tokens`; leaving it out never
-                // counts a token twice.
                 let total_tokens = if input_tokens.is_none() && output_tokens.is_none() {
                     None
                 } else {
@@ -364,8 +297,6 @@ impl HarnessAdapter for CodexAdapter {
                     cache_write_tokens: usage["cache_write_input_tokens"].as_i64(),
                     reasoning_tokens: usage["reasoning_output_tokens"].as_i64(),
                     total_tokens,
-                    // The usage is the whole thread's so far, across
-                    // `exec resume` too.
                     usage_cumulative: true,
                     ..Default::default()
                 })
@@ -400,17 +331,14 @@ impl HarnessAdapter for CodexAdapter {
         check_model(profile_id, model, known_models)
     }
 
-    /// Codex names its thread only in `thread.started`.
     fn names_session_late(&self) -> bool {
         true
     }
 
-    /// Scope §2.4: the reviewer's sandbox cannot open the database (E3a).
     fn reads_review_packet(&self) -> bool {
         true
     }
 
-    /// The index is in the packet file it is told to read.
     fn build_review_prompt(
         &self,
         task_id: &str,
@@ -419,7 +347,6 @@ impl HarnessAdapter for CodexAdapter {
         _thoth_exe: &str,
         diff_code: Option<&str>,
         _index_rows: &[crate::evidence::IndexRow],
-        // In the packet file too (`## Protected files changed`).
         _protected_changes: &[String],
         sources: Option<&[crate::review_json::SourceToCheck]>,
     ) -> String {
@@ -429,7 +356,6 @@ impl HarnessAdapter for CodexAdapter {
         build_review_prompt(task_id, spec, criterion_ids, diff_code)
     }
 
-    /// SR-2: a read-only sandbox; the final message is the document.
     fn build_spec_review_prompt(
         &self,
         task_id: &str,
@@ -485,7 +411,6 @@ mod tests {
         }
     }
 
-    // DT-1 u2: turn.completed carries the whole thread's usage.
     #[test]
     fn turn_completed_carries_every_token_kind_and_a_cumulative_usage() {
         let r = result_on_line(COMMIT, 7, "turn.completed");
@@ -506,7 +431,6 @@ mod tests {
         assert_eq!(r.total_tokens, Some(21907));
         assert!(r.usage_cumulative);
 
-        // turn.failed carries no usage
         let r = result_on_line(BAD_MODEL, 5, "turn.failed");
         assert_eq!(r.input_tokens, None);
         assert_eq!(r.output_tokens, None);
@@ -539,10 +463,6 @@ mod tests {
         }
     }
 
-    /// RES-1a AC3: a research implementer's four tokens sit right after the
-    /// sandbox pair (fresh `-s`, resume `-c sandbox_mode`) and before the
-    /// Windows pair. Literal strings, not the constants: a misspelt key would
-    /// be silently ignored by codex, so the test pins the spelling.
     #[test]
     fn build_command_opens_the_network_for_a_research_implementer() {
         for resume in [None, Some("01a0e237-7be7-77b2-88de-ea7ef9beec3c")] {
@@ -636,9 +556,6 @@ mod tests {
         assert_eq!(plan.stdin.as_deref(), Some("PROMPT-BODY"));
     }
 
-    /// Measured on codex-cli 0.154 (2026-09-27): every option goes before the
-    /// `resume` subcommand; `exec resume <id> -C ...` and `... -s ...` are
-    /// rejected as unexpected arguments.
     #[test]
     fn build_command_resumes_the_thread_with_every_option_before_resume() {
         let mut req = request(Some("01a0e237-7be7-77b2-88de-ea7ef9beec3c"));
@@ -665,8 +582,6 @@ mod tests {
         assert_eq!(plan.stdin.as_deref(), Some(crate::adapter::claude_code::RESUME_PROMPT));
     }
 
-    /// Scope §2.4 / E3b: a reviewer is read-only, and its verdict is the
-    /// schema-constrained final message codex itself writes to `-o`.
     #[test]
     fn build_command_for_a_reviewer_is_read_only_with_the_schema_and_output_file() {
         let mut req = request(None);
@@ -704,8 +619,6 @@ mod tests {
         req
     }
 
-    /// The `-c model_reasoning_effort` pair follows `-m MODEL` directly, so it
-    /// is also before `resume`; the windows flag decides only the sandbox pair.
     #[test]
     fn effort_pair_follows_the_model_on_a_fresh_run_with_and_without_the_windows_flag() {
         for windows in [false, true] {
@@ -845,16 +758,17 @@ mod tests {
         let rule = p.find(crate::review_json::INTERFACE_TEST_RULE).expect("the interface rule");
         assert!(rules < rule && rule < output, "{p}");
         assert!(p.contains("\n5. New or changed tests must check behaviour through the interface"), "{p}");
-        // TESTS-1 (AC6): the suite-evidence rule is rule 6, right after the
-        // interface rule, once, and the last rule before ## Output
         const SUITE_RULE: &str = "The implementer is told to run only the tests the spec names; the whole suite is run by the control plane's verify, which appears in the evidence index as rows labelled verify: with collected_by control_plane. Do not judge a criterion unmet or UNVERIFIED because the implementer did not run the whole suite itself, and do not count an implementer's cut-off or empty whole-suite output as missing evidence when a verify row covers the same check. Use only a candidate verify row for the same run and check, with successful completion and usable output; a verify@base: row, a failed, refused, timed-out or incomplete verify does not prove that check passed. When no usable verify row exists for a check, report what is missing in an extra finding with category evidence; do not treat an existing row as success or waive an explicit evidence requirement.";
         let suite = p.find(SUITE_RULE).expect("the suite rule");
         assert!(rule < suite && suite < output, "{p}");
         assert_eq!(p.matches(SUITE_RULE).count(), 1, "{p}");
-        // REV-3 (AC2): the required-checks rule follows it as rule 7, the
-        // last rule before ## Output.
+        let tail = if cfg!(windows) {
+            format!("\n\n{}\n\n## Output\n", crate::adapter::CODEX_WINDOWS_ENCODING_NOTE)
+        } else {
+            "\n\n## Output\n".to_string()
+        };
         assert!(p.contains(&format!(
-            "\n5. {}\n6. {SUITE_RULE}\n7. {}\n\n## Output\n",
+            "\n5. {}\n6. {SUITE_RULE}\n7. {}{tail}",
             crate::review_json::INTERFACE_TEST_RULE,
             crate::review_json::REQUIRED_CHECKS_RULE
         )), "{p}");
@@ -872,9 +786,6 @@ mod tests {
         ] {
             assert!(after.contains(line), "missing {line:?} in:\n{after}");
         }
-        // REV-1 (AC2): the shared verdict rule replaces "PASS only if every
-        // criterion is met", and every category line names its class, both
-        // taken from the public definitions in src/review_json.rs.
         assert!(p.contains(&format!("\n4. {}\n", crate::review_json::VERDICT_RULE)), "{p}");
         assert!(!p.contains("PASS only if every criterion is met"), "{p}");
         for c in crate::review_json::CATEGORIES {
@@ -886,9 +797,6 @@ mod tests {
         assert!(!p.contains("evidence show"), "{p}");
     }
 
-    /// `--ignore-user-config` leaves codex on Windows without a sandbox
-    /// implementation (measured 2026-09-29), so all three launch shapes carry
-    /// `-c windows.sandbox="unelevated"`, before `-C` and before `resume`.
     #[test]
     fn windows_launches_carry_the_sandbox_pair_before_dash_c_and_resume() {
         let mut reviewer = request(None);
@@ -993,7 +901,6 @@ mod tests {
             StreamEvent::Init { session_id, model, cwd, tools } => {
                 assert_eq!(session_id.as_deref(), Some("01a0e237-7be7-77b2-88de-ea7ef9beec3c"));
                 assert_eq!((model, cwd), (&None, &None));
-                // AGY-1: only agy reports a tool list
                 assert_eq!(tools, &None);
             }
             other => panic!("expected Init, got {other:?}"),
@@ -1023,7 +930,6 @@ mod tests {
             }
             _ => unreachable!(),
         }
-        // item.started of a command, file_change and agent_message are items
         let items: Vec<&str> = evs
             .iter()
             .filter_map(|e| match e {
@@ -1052,7 +958,6 @@ mod tests {
     fn the_bad_model_fixture_yields_an_error_then_a_failed_turn_that_is_not_quota() {
         let evs = parse_all(BAD_MODEL);
         assert!(matches!(&evs[0], StreamEvent::Init { .. }));
-        // the warning item is an item of type error, not a harness failure
         assert!(matches!(&evs[1], StreamEvent::Item { item_type, .. } if item_type == "error"));
         match &evs[3] {
             StreamEvent::HarnessError(r) => {
@@ -1117,8 +1022,6 @@ mod tests {
         assert!(output_was_truncated("head\n... 7 bytes omitted ...\ntail"));
     }
 
-    /// Built in the E6 shape with the usage-limit strings found in the codex
-    /// binary. Unverified against a real codex usage-limit error (scope §3).
     #[test]
     fn a_usage_limit_error_in_the_e6_shape_is_quota() {
         let inner = serde_json::json!({"type": "error", "status": 429, "error": {

@@ -69,48 +69,33 @@ const SAMPLE_EVENTS_NEW = {
 
 const EMPTY_EVENTS = { last_seq: 43, events: [] }
 
-// The store key for /repo, spelled in parts: written whole, the letter, colon and slash
-// in the middle read as a drive-letter path to the repository's portability check.
 const CURSOR_KEY = ['events_cursor', '/repo'].join(':')
 
 type Reply = { exitCode?: number; stdout?: string; stderr?: string } | 'throw'
 
 type World = {
-  /** Replies by thoth's arguments joined with spaces (`status --json`). */
   replies: Record<string, Reply>
   calls: { argv: readonly string[]; env: Record<string, string> | undefined; cwd: string | undefined }[]
   toasts: string[]
   submitted: string[]
   opened: string[]
-  /** Every value the plugin stored, by key, as last written. */
   stored: Map<string, unknown>
   clock: MockClock
-  /** How many times `thoth status --json` ran. */
   statusRuns: () => number
-  /** While true, the store replacement's `set` answers with a denial. */
   storeSetFails: boolean
-  /** While true, the store replacement's `get` answers with a denial. */
   storeGetFails: boolean
-  /** What `ui.copy` was asked to copy. */
   copied: string[]
-  /** The decisions plugin's cards; undefined: that plugin is not installed. */
   cards: unknown[] | undefined
-  /** How many times `thoth checks list --json` ran. */
   checkRuns: () => number
-  /** The ids of the panes `ui.close` was asked to close. */
   closed: string[]
-  /** How many times `thoth models --json` ran. */
   modelRuns: () => number
-  /** One-shot: the next thoth call with these arguments (joined with spaces) waits for `until` before it answers. */
   hold?: { key: string; until: Promise<void> }
 }
 
 const json = (value: unknown): Reply => ({ stdout: JSON.stringify(value) })
 
-/** What the engine itself draws in the band when the plugin passes; the engine tags it with the mod that drew it. */
 const ENGINE_BAND = { type: 'Text', children: ['engine band'], part: { plugin: 'test' } } as const
 
-// A session on /repo whose thoth answers from `replies`, unlisted commands an empty object.
 function world(on: On, replies: Record<string, Reply>): World {
   const w: World = {
     replies,
@@ -143,7 +128,6 @@ function world(on: On, replies: Record<string, Reply>): World {
     w.copied.push(e.text)
     return { value: { isCopied: true } }
   })
-  // A store in memory the test can read back (mock.store keeps its own out of reach).
   on('store.get', (_, e) => {
     if (w.storeGetFails) return { deny: 'store is unreadable' }
     return { value: w.stored.get(e.key) }
@@ -204,7 +188,6 @@ const SAMPLE_REPLIES = (): Record<string, Reply> => ({
 
 async function start($: Engine, w: World): Promise<void> {
   await $.session.start({ cwd: '/repo' })
-  // session.start leaves the first refresh running; let it finish.
   await w.clock.settle()
 }
 
@@ -270,7 +253,6 @@ test('report_button_runs_thoth_report_open', async ($, on) => {
     expect(w.toasts).toEqual([])
     await ui.unmount()
   }
-  // A report that cannot open says so in one toast.
   w.replies['report --open'] = { exitCode: 1, stderr: 'no browser' }
   const ui = await pane($, 'terminal')
   await ui.press({ key: 'report:T3' })
@@ -292,14 +274,12 @@ test('band_shows_only_when_something_runs_or_waits', { options: { language: 'zh-
     expect(w.opened).toContain('thoth')
     await ui.unmount()
 
-    // A survey holds the band: the engine's own drawing stands.
     const survey = await band($, surface, { ...BAND_PROPS, hasSurvey: true })
     expect(await survey.find({ text: /Thoth · / })).toBeUndefined()
     expect(await survey.find({ text: 'engine band' })).toBeDefined()
     await survey.unmount()
   }
 
-  // No open tasks: the band leaves its place.
   w.replies['status --json'] = json({ tasks: [] })
   await w.clock.advance(10_000)
   for (const surface of SURFACES) {
@@ -443,7 +423,6 @@ test('not_initialised_shows_a_hint_not_a_dump', { options: { language: 'zh-TW' }
   }
   expect(w.calls.some(call => call.argv.includes('usage'))).toBe(false)
 
-  // No thoth at all.
   w.replies['status --json'] = 'throw'
   await w.clock.advance(60_000)
   for (const surface of SURFACES) {
@@ -454,7 +433,6 @@ test('not_initialised_shows_a_hint_not_a_dump', { options: { language: 'zh-TW' }
     await ui.unmount()
   }
 
-  // Any other failure names its first stderr line.
   w.replies['status --json'] = { exitCode: 2, stderr: 'database is locked\nmore detail\n' }
   await w.clock.advance(60_000)
   const ui = await pane($, 'terminal')
@@ -502,7 +480,7 @@ test('en_labels_by_default', async ($, on) => {
     await ui.unmount()
     const line = await band($, surface)
     expect((await line.find({ type: 'Text', text: /Thoth · / }))?.text).toContain('2 running')
-    expect(await line.find({ type: 'Button', text: 'Open' })).toBeDefined()
+    expect(await line.find({ type: 'Button', text: 'Open panel' })).toBeDefined()
     await line.unmount()
   }
 })
@@ -532,7 +510,6 @@ test('refresh_interval_is_10s_while_running_and_60s_when_idle', async ($, on) =>
   await w.clock.advance(10_000)
   expect(w.statusRuns()).toBe(2)
 
-  // Nothing queued or running: the next refresh waits a minute.
   w.replies['status --json'] = json({ tasks: [task('T1', 'S3-9 handoff', 'in_review')] })
   await w.clock.advance(10_000)
   expect(w.statusRuns()).toBe(3)
@@ -566,7 +543,6 @@ const TWO_TOASTS = ['MOD-2 stream was rejected', 'codex-a ran out of quota; its 
 test('two_windows_each_get_the_notifications', async ($, on) => {
   const w = world(on, SAMPLE_REPLIES())
   await start($, w)
-  // Another window has read 41-43 and moved the shared value on.
   w.stored.set(CURSOR_KEY, 43)
   w.calls.length = 0
   await w.clock.advance(10_000)
@@ -655,7 +631,6 @@ const CHECKS_REPLY = json({
 })
 const HEADINGS = [/^── Needs you /, /^── Commander is on it /, /^── In progress /, /^── Account quota /]
 
-/** The Text strings of the pane strictly between two section headings (by index in HEADINGS). */
 async function between(ui: Awaited<ReturnType<typeof pane>>, from: number, to: number): Promise<string[]> {
   const all = (await ui.findAll({ type: 'Text' })).map(node => node.text ?? '')
   const at = (n: number) => all.findIndex(text => HEADINGS[n]!.test(text))
@@ -727,7 +702,6 @@ test('the_band_counts_checks_with_the_commander', async ($, on) => {
     expect(text).not.toContain('need you')
   }
 
-  // The first refresh after a change is still within the minute; the one after it reruns checks.
   w.cards = [{ id: 'a' }, { id: 'b' }]
   w.replies['checks list --json'] = json({ checks: [] })
   await w.clock.advance(10_000)
@@ -886,7 +860,6 @@ const WATCH_REPLIES = (): Record<string, Reply> => ({
   [`transcript ${RUN_B} --offset 0 --json`]: json(TRANSCRIPT_B0),
 })
 
-/** Starts a session and presses Watch worker on T2. */
 async function watchT2($: Engine, w: World): Promise<void> {
   await start($, w)
   const ui = await pane($, 'terminal')
@@ -988,8 +961,6 @@ test('a_newer_run_replaces_the_transcript', async ($, on) => {
 
 test('closing_the_run_pane_stops_the_polling', async ($, on) => {
   const w = world(on, WATCH_REPLIES())
-  // What the plugin wrote to `watching` and `worker`, with how many panes `ui.close` had been asked
-  // to close by then: the writes of the close handler are the ones that come after the close.
   const writes: string[] = []
   on('state.set', (_, e, next) => {
     if (e.plugin === 'thoth' && (e.key === 'watching' || e.key === 'worker')) {
@@ -1000,13 +971,9 @@ test('closing_the_run_pane_stops_the_polling', async ($, on) => {
   await watchT2($, w)
   w.closed.length = 0
   writes.length = 0
-  // The test engine's `$` has no `ui.close` (the engine sets `origin` itself) and a hook of the test
-  // may not call it: a new session is the one way to make the engine close the pane the plugin
-  // left open, which raises `ui.close` through the plugin's own handler.
   await $.session.start({ cwd: '/repo' })
   await w.clock.settle()
   expect(w.closed).toEqual(['thoth-run'])
-  // session.start clears both keys before it closes the pane; the handler clears them again after.
   expect(writes).toEqual([
     'watching=null@0',
     'worker=null@0',
@@ -1078,7 +1045,6 @@ test('a_queued_run_waits_and_a_task_without_runs_says_so', async ($, on) => {
 test('a_failing_transcript_keeps_the_steps_already_shown', async ($, on) => {
   const w = world(on, WATCH_REPLIES())
   await watchT2($, w)
-  // The first refresh raises its event toasts; the failing read comes after them.
   await w.clock.advance(10_000)
   w.replies[`transcript ${RUN_B} --offset 1234 --json`] = { exitCode: 1, stderr: 'boom2' }
   const toasts = [...w.toasts]
@@ -1197,7 +1163,6 @@ test('the_decision_table_line_and_button_sit_after_the_quota', async ($, on) => 
     expect(w.toasts).toEqual([])
     await ui.unmount()
   }
-  // A page that cannot open says so in one toast.
   w.replies['report --open --section decision-table'] = { exitCode: 1, stderr: 'no browser' }
   const ui = await pane($, 'terminal')
   await ui.press({ key: 'table' })
@@ -1547,8 +1512,6 @@ test('band_keeps_what_the_mods_after_it_draw', async ($, on) => {
   }
 })
 
-// PANEL-3: login names, review in progress, and Cancel / Close task / Dispatch again with a second press.
-
 const RUN_REV = '01M5RUNREVIEWAAAAAAAAAAAAA'
 const RUN_IMPL = '01M5RUNIMPLAAAAAAAAAAAAAAA'
 const RUN_SPEC = '01M5RUNSPECAAAAAAAAAAAAAAA'
@@ -1584,7 +1547,6 @@ const LIVE_REPLIES = (): Record<string, Reply> => ({
   'profile list --json': json(PROFILE_LIST),
 })
 const WRITES = ['cancel', 'task', 'dispatch']
-/** Every thoth command the panel ran that writes, as its arguments joined with spaces. */
 const writes = (w: World) =>
   w.calls.filter(call => call.argv[0] !== 'git' && WRITES.includes(call.argv[1] ?? '')).map(call => call.argv.slice(1).join(' '))
 const profileListRuns = (w: World) => w.calls.filter(call => call.argv.slice(1).join(' ') === 'profile list --json').length
@@ -1612,7 +1574,6 @@ test('panel3_a_running_review_is_in_progress_with_its_account_and_model', async 
     await ui.unmount()
   }
 
-  // The review ends: the task waits on the commander again.
   w.replies['status --json'] = json({
     tasks: LIVE_STATUS.tasks.map(t => (t.task_id === 'T1' ? { ...t, live_run: null } : t)),
   })
@@ -1681,7 +1642,6 @@ test('panel3_a_running_review_alone_refreshes_every_ten_seconds', async ($, on) 
   await w.clock.advance(10_000)
   expect(w.statusRuns()).toBe(2)
 
-  // Without a live run the same task waits on the commander: the next refresh is a minute away.
   w.replies['status --json'] = json({ tasks: [task('T1', 'S3-9 handoff', 'in_review', { live_run: null })] })
   await w.clock.advance(10_000)
   expect(w.statusRuns()).toBe(3)
@@ -1752,7 +1712,6 @@ test('panel3_profile_list_runs_at_most_once_a_minute_and_a_failure_means_no_name
   await ui.unmount()
 })
 
-/** Presses `key` on a fresh terminal pane, lets the panel settle, and gives back the pane drawn after it. */
 async function pressAndRedraw($: Engine, w: World, key: string) {
   const ui = await pane($, 'terminal')
   await ui.press({ key })
@@ -1782,7 +1741,6 @@ test('panel3_cancel_asks_first_and_runs_once_on_yes', async ($, on) => {
   expect(await ui.find({ type: 'Text', text: CANCEL_EN.implementer })).toBeDefined()
   expect((await ui.find({ type: 'Button', key: 'confirm:T2' }))?.text).toBe('Yes, cancel')
   expect((await ui.find({ type: 'Button', key: 'back:T2' }))?.text).toBe('Back')
-  // A second press while thoth answers runs nothing more.
   await Promise.all([ui.press({ key: 'confirm:T2' }), ui.press({ key: 'confirm:T2' })])
   await ui.unmount()
   await w.clock.settle()
@@ -2030,8 +1988,6 @@ test('panel3_a_refused_dispatch_is_told', async ($, on) => {
   expect(w.toasts.filter(text => text.startsWith('Dispatched again'))).toEqual([])
 })
 
-// ---- SMALL-15: the MOD-1d and MOD-2 plugin bugs ----
-
 const THOTH_COMMAND = {
   command: 'thoth',
   args: '',
@@ -2039,7 +1995,6 @@ const THOTH_COMMAND = {
   presentation: { isFullscreen: true, columns: 160 },
 } as const
 
-/** Makes the next call with these thoth arguments wait; the returned function lets it answer. */
 function holdNext(w: World, key: string): () => void {
   let release: () => void = () => {}
   const until = new Promise<void>(resolve => {
@@ -2061,7 +2016,6 @@ test('small15_a_forced_command_during_a_refresh_runs_again_after_it', async ($, 
   const release = holdNext(w, 'status --json')
   await start($, w)
   expect(ranCount(w, 'status --json')).toBe(1)
-  // The command waits for the running refresh and the forced one after it: do not await it before the release.
   const command = $.command.run(THOTH_COMMAND)
   release()
   const ran = await command
@@ -2089,7 +2043,6 @@ test('small15_unforced_requests_during_a_refresh_are_still_dropped', async ($, o
   await w.clock.settle()
   expect(ranCount(w, 'status --json')).toBe(2)
   expect(ranCount(w, 'checks list --json')).toBe(2)
-  // One timer is pending after the last refresh, not two.
   await w.clock.advance(10_000)
   expect(ranCount(w, 'status --json')).toBe(3)
 })
@@ -2121,7 +2074,6 @@ test('small15_a_failing_checks_list_keeps_the_rows_last_read', async ($, on) => 
     expect(await bandCounts($)).toContain('5 with the commander')
     expect(w.toasts.filter(text => text.includes('boom'))).toEqual([])
 
-    // A failed read still counts as a read: one more in the next minute, not one at every refresh.
     for (let i = 0; i < 6; i++) await w.clock.advance(10_000)
     expect(ranCount(w, 'checks list --json')).toBe(before + 2)
     ui = await pane($, 'terminal')
@@ -2161,7 +2113,6 @@ test('small15_a_checks_list_that_works_again_replaces_the_rows', async ($, on) =
   await w.clock.settle()
   expect(await rows()).toEqual(["● doc waiting for the commander's approval"])
 
-  // A new session starts from no rows, even when the first read of it fails.
   w.replies['checks list --json'] = { exitCode: 1, stderr: 'boom' }
   await start($, w)
   expect(await rows()).toEqual([])
@@ -2184,7 +2135,6 @@ test('small15_a_watch_press_during_another_tasks_poll_polls_the_pressed_task_at_
   await watchT2($, w)
   const main = await pane($, 'terminal')
   const release = holdNext(w, 'status T2 --json')
-  // The main refresh's poll for T2 waits at the hold.
   await w.clock.advance(10_000)
   expect(ranCount(w, 'status T2 --json')).toBe(2)
   await main.press({ key: 'watch:T1' })
@@ -2219,4 +2169,144 @@ test('small15_several_presses_during_one_poll_poll_only_the_last_task', async ($
   expect(lines[0]).toBe('MOD-2 stream · implementer · claude-b · sonnet · running')
   expect(lines).toContain('│ Fixing')
   await ui.unmount()
+})
+
+const openButtonReads = (label: string) => async ($: Engine, on: On) => {
+  const w = world(on, SAMPLE_REPLIES())
+  await start($, w)
+  for (const surface of SURFACES) {
+    w.opened.length = 0
+    const ui = await band($, surface)
+    expect((await ui.find({ type: 'Button', key: 'open' }))?.text).toBe(label)
+    await ui.press({ key: 'open' })
+    expect(w.opened).toEqual(['thoth'])
+    await ui.unmount()
+  }
+}
+
+test('small22_the_open_button_reads_open_panel', openButtonReads('Open panel'))
+
+test('small22_the_open_button_reads_open_panel_in_zh_tw', { options: { language: 'zh-TW' } }, openButtonReads('打開面板'))
+
+const IDLE_REPLIES = (): Record<string, Reply> => ({ ...SAMPLE_REPLIES(), 'status --json': json({ tasks: [] }) })
+const ONE_RUNNING = { tasks: [task('T2', 'S3-11 codex quota', 'running')] }
+const commandsOf = (w: World) => w.calls.map(call => call.argv.slice(1).join(' '))
+
+async function sendMessage($: Engine, w: World): Promise<void> {
+  await $.prompt.submit({ text: 'hello', wait: false, origin: { kind: 'composer' } })
+  await w.clock.settle()
+}
+
+async function statusRunsDuring(w: World, ms: number): Promise<number> {
+  const before = w.statusRuns()
+  await w.clock.advance(ms)
+  return w.statusRuns() - before
+}
+
+async function expectEngineBand($: Engine): Promise<void> {
+  for (const surface of SURFACES) {
+    const ui = await band($, surface)
+    expect(await ui.drawn()).toEqual(ENGINE_BAND)
+    await ui.unmount()
+  }
+}
+
+test('small22_a_task_started_after_a_message_shows_the_band_within_3_seconds', async ($, on) => {
+  const w = world(on, IDLE_REPLIES())
+  await start($, w)
+  await expectEngineBand($)
+  await sendMessage($, w)
+  w.calls.length = 0
+  await w.clock.advance(3_000)
+  expect(commandsOf(w)).toEqual(['status --json'])
+
+  w.replies['status --json'] = json(ONE_RUNNING)
+  w.calls.length = 0
+  await w.clock.advance(3_000)
+  expect(commandsOf(w)).toContain('profile usage --json')
+  for (const surface of SURFACES) {
+    const ui = await band($, surface)
+    expect((await ui.find({ type: 'Text', text: /Thoth · / }))?.text).toContain('1 running')
+    expect(await ui.find({ type: 'Button', key: 'open' })).toBeDefined()
+    await ui.unmount()
+  }
+})
+
+test('small22_light_checks_stop_once_a_task_is_in_progress', async ($, on) => {
+  const w = world(on, IDLE_REPLIES())
+  await start($, w)
+  await sendMessage($, w)
+  w.replies['status --json'] = json(ONE_RUNNING)
+  await w.clock.advance(3_000)
+  expect(await statusRunsDuring(w, 9_000)).toBe(0)
+  expect(await statusRunsDuring(w, 1_000)).toBe(1)
+})
+
+test('small22_no_light_check_without_a_message', async ($, on) => {
+  const w = world(on, IDLE_REPLIES())
+  await start($, w)
+  expect(await statusRunsDuring(w, 30_000)).toBe(0)
+})
+
+test('small22_no_light_check_after_15_minutes', async ($, on) => {
+  const w = world(on, IDLE_REPLIES())
+  await start($, w)
+  await sendMessage($, w)
+  expect(await statusRunsDuring(w, 30_000)).toBeGreaterThanOrEqual(10)
+  await w.clock.advance(15 * 60_000 + 1_000 - 30_000)
+  expect(await statusRunsDuring(w, 30_000)).toBeLessThanOrEqual(1)
+})
+
+test('small22_a_tool_call_restarts_the_15_minutes', async ($, on) => {
+  const w = world(on, IDLE_REPLIES())
+  on('tool.call', () => ({ result: 'done' }))
+  await start($, w)
+  await sendMessage($, w)
+  await w.clock.advance(14 * 60_000)
+  await $.tool.call({ tool: 'Bash', command: 'true' })
+  await w.clock.settle()
+  await w.clock.advance(15 * 60_000 - 30_000)
+  expect(await statusRunsDuring(w, 30_000)).toBeGreaterThanOrEqual(10)
+  await w.clock.advance(1_000)
+  expect(await statusRunsDuring(w, 30_000)).toBeLessThanOrEqual(1)
+})
+
+test('small22_a_light_check_that_fails_draws_nothing', async ($, on) => {
+  const w = world(on, IDLE_REPLIES())
+  await start($, w)
+  await sendMessage($, w)
+  w.toasts.length = 0
+  const failures: Reply[] = [
+    { exitCode: 1, stdout: JSON.stringify(ONE_RUNNING), stderr: 'boom' },
+    { stdout: 'not json' },
+  ]
+  for (const failure of failures) {
+    w.replies['status --json'] = failure
+    w.calls.length = 0
+    await w.clock.advance(3_000)
+    expect(commandsOf(w)).toEqual(['status --json'])
+    await expectEngineBand($)
+    expect(w.toasts).toEqual([])
+  }
+})
+
+test('small22_a_light_check_that_meets_a_running_refresh_draws_the_band_after_it', async ($, on) => {
+  const w = world(on, IDLE_REPLIES())
+  await start($, w)
+  await sendMessage($, w)
+  const releaseLight = holdNext(w, 'status --json')
+  await w.clock.advance(3_000)
+  const releaseRefresh = holdNext(w, 'profile usage --json')
+  await sendMessage($, w)
+  w.replies['status --json'] = json(ONE_RUNNING)
+  releaseLight()
+  await w.clock.settle()
+  releaseRefresh()
+  await w.clock.settle()
+  for (const surface of SURFACES) {
+    const ui = await band($, surface)
+    expect((await ui.find({ type: 'Text', text: /Thoth · / }))?.text).toContain('1 running')
+    expect(await ui.find({ type: 'Button', key: 'open' })).toBeDefined()
+    await ui.unmount()
+  }
 })

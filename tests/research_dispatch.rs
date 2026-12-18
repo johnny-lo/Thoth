@@ -1,7 +1,3 @@
-//! RES-1a: a research task's worker gets its harness's web tools, delivers
-//! `research` claims with sources, and Thoth checks their shape on ingest.
-//! Always the three fakes (which open no URL) and a temporary THOTH_HOME.
-
 mod common;
 
 use common::Fixture;
@@ -11,16 +7,12 @@ use std::path::{Path, PathBuf};
 const DEFAULT_TOOLS: &str = "Bash,Read,Write,Edit,Glob,Grep";
 const CODEX_MODEL: &str = "gpt-5.6-luna";
 const AGY_MODEL: &str = "gemini-3.8-flash-low";
-/// `AGY_IMPLEMENTER_TOOLS` (AGY-1: agy 1.4.4's `read_file`, `write_file`
-/// and `edit_file` beside the 1.4.2 names), which the integration tests
-/// cannot import.
 const AGY_TOOLS: &[&str] = &[
     "run_command", "command_status", "send_command_input", "read_file", "view_file", "list_dir",
     "find_by_name", "grep_search", "write_file", "edit_file", "write_to_file",
     "replace_file_content", "multi_replace_file_content", "sed_file", "finish", "wait",
     "wait_5_seconds",
 ];
-/// The four argv tokens that open a codex research worker's network.
 const CODEX_NETWORK: [&str; 4] = [
     "-c", "sandbox_workspace_write.network_access=true",
     "-c", "web_search=\"live\"",
@@ -45,8 +37,6 @@ fn json_ok(f: &Fixture, args: &[&str]) -> Value {
     serde_json::from_slice(&f.run_ok(c, &args.join(" "))).expect("valid json")
 }
 
-/// `file://` plus the absolute path with `/` separators: `file:///C:/...` on
-/// Windows, `file:///tmp/...` on Linux (the path already starts with `/`).
 fn file_url(p: &Path) -> String {
     let s = p.display().to_string().replace('\\', "/");
     if s.starts_with('/') {
@@ -56,8 +46,6 @@ fn file_url(p: &Path) -> String {
     }
 }
 
-/// Waits until the task is one of `wanted` and its run has ended, so nothing
-/// below races a live runner.
 fn settle(f: &Fixture, task_id: &str, run_id: &str, wanted: &[&str]) -> String {
     let status = f.wait_for_task_status(task_id, wanted, 120);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -74,7 +62,6 @@ fn settle(f: &Fixture, task_id: &str, run_id: &str, wanted: &[&str]) -> String {
     }
 }
 
-/// Every argv a fake logged to `log` (one JSON line each), oldest first.
 fn logged_args(log: &Path) -> Vec<Vec<String>> {
     std::fs::read_to_string(log)
         .unwrap_or_default()
@@ -100,7 +87,6 @@ fn contains_run(args: &[String], run: &[&str]) -> bool {
     args.windows(run.len()).any(|w| w.iter().zip(run).all(|(a, b)| a == b))
 }
 
-/// Every event of `ty` on the task, oldest first, from `events --json`.
 fn task_events(f: &Fixture, task_id: &str, ty: &str) -> Vec<Value> {
     json_ok(f, &["events", "--since", "0", "--task", task_id, "--json"])["events"]
         .as_array()
@@ -111,8 +97,6 @@ fn task_events(f: &Fixture, task_id: &str, ty: &str) -> Vec<Value> {
         .collect()
 }
 
-/// Dispatches the claude-b fake with `scenario` and extra env; returns the
-/// parsed `dispatch --json`.
 fn dispatch_claude(f: &Fixture, task_id: &str, scenario: &str, env: &[(&str, &Path)]) -> Value {
     let mut c = f.cmd();
     c.env("FAKE_SCENARIO", scenario)
@@ -124,8 +108,6 @@ fn dispatch_claude(f: &Fixture, task_id: &str, scenario: &str, env: &[(&str, &Pa
     serde_json::from_slice(&f.run_ok(c, "dispatch")).unwrap()
 }
 
-/// (a) the whole Claude path: web tools on the launch, sources through ingest,
-/// `task result` and `review packet`.
 #[test]
 fn a_claude_research_task_gets_web_tools_and_its_sources_reach_result_and_packet() {
     let f = setup();
@@ -195,8 +177,6 @@ fn a_claude_research_task_gets_web_tools_and_its_sources_reach_result_and_packet
     assert!(md.contains(&url_b), "{md}");
 }
 
-/// (b) and (g): the same fixture as a code task gets no web tool and no
-/// research section; a research task's prompt has the section.
 #[test]
 fn a_code_task_gets_no_web_tools_and_no_research_section() {
     let f = setup();
@@ -228,7 +208,6 @@ fn a_code_task_gets_no_web_tools_and_no_research_section() {
     assert!(section < shape, "the section comes before the result.json shape");
 }
 
-/// (c) rule 7 and the empty-sources half of rule 1, from the fake's delivery.
 #[test]
 fn research_deliveries_without_sourced_claims_are_unverified() {
     let f = setup();
@@ -250,13 +229,11 @@ fn research_deliveries_without_sourced_claims_are_unverified() {
     assert_eq!(detail["rule"], 1, "{detail}");
     assert!(detail["reason"].as_str().unwrap().contains("sources"), "{detail}");
 
-    // a code task's delivery with no research claim is not rule 7's business
     let (code, _) = f.create_task(&spec("code"));
     let d = dispatch_claude(&f, &code, "research_unsourced", &[]);
     assert_eq!(settle(&f, &code, d["run_id"].as_str().unwrap(), &["in_review", "unverified"]), "in_review");
 }
 
-/// (d) the rest of rule 1, through `thoth submit -f`.
 #[test]
 fn submitted_research_results_with_a_bad_url_or_misplaced_sources_are_rule_1() {
     let f = setup();
@@ -292,9 +269,6 @@ fn submitted_research_results_with_a_bad_url_or_misplaced_sources_are_rule_1() {
     assert!(detail["reason"].as_str().unwrap().contains("sources"), "{detail}");
 }
 
-/// (e) codex: the four network tokens after the sandbox pair for a research
-/// implementer, only live web search for a source checker, none for code; a research run's
-/// `web_search` item is expected, a code run's is not.
 #[test]
 fn a_codex_research_worker_has_its_network_opened_and_its_reviewer_does_not() {
     let f = setup();
@@ -358,8 +332,6 @@ fn a_codex_research_worker_has_its_network_opened_and_its_reviewer_does_not() {
     assert!(!review_args.iter().any(|a| a.contains("network_access")), "{review_args:?}");
 }
 
-/// (f) agy: the policy file the hook reads lists the two web tools for a
-/// research task, on top of the implementer list, and never a subagent tool.
 #[test]
 fn an_agy_research_worker_has_the_two_web_tools_in_its_policy() {
     let f = setup();

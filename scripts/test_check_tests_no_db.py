@@ -1,10 +1,4 @@
 #!/usr/bin/env python3
-"""Tests for scripts/check_tests_no_db.py. Run: python scripts/test_check_tests_no_db.py
-
-Only temporary directories are used. These are the deliberately wrong
-examples the check has to catch (decisions 2026-09-29): every red case here
-is a real violation that a reviewer would otherwise have to find by hand.
-"""
 import io
 import os
 import stat
@@ -42,7 +36,6 @@ def cli(*args, cwd=None):
 
 
 def snapshot(root):
-    """Every file under root with its bytes, so a run can be proven read-only."""
     return {
         p.relative_to(root).as_posix(): p.read_bytes()
         for p in sorted(root.rglob("*"))
@@ -176,7 +169,7 @@ class RedTests(TmpCase):
         code, out, _ = self.check()
         self.assertEqual(code, 1)
         self.assertIn("tests/many.rs: 9 line(s)", out)
-        self.assertEqual(out.count("tests/many.rs:"), 6, out)  # the summary line + 5 shown
+        self.assertEqual(out.count("tests/many.rs:"), 6, out)
         self.assertIn("tests/many.rs:5:", out)
         self.assertNotIn("tests/many.rs:6:", out)
 
@@ -284,19 +277,12 @@ class InputErrorTests(TmpCase):
         self.assertEqual(elsewhere, here)
         absolute = self.check("--allowlist", str(self.root / "lists" / "allow.txt"), cwd=str(self.root.parent))
         self.assertEqual(absolute, here)
-        # the default lives under --root too
         self.allow("tests/one.rs 1\ntests/common/mod.rs 2\n")
         self.assertEqual(self.check(cwd=str(self.root.parent))[0], 0)
 
 
 class ScanErrorTests(TmpCase):
-    """Review round 1 (error_path): a directory the scan cannot list is an
-    error with the path and the reason, never a green result over a partial
-    scan. (`Path.rglob` on Python 3.13 swallows the OSError of a directory
-    listing; the check must not.)"""
-
     def run_in_process(self, *args, denied_dir="fixtures"):
-        """Run main() with os.scandir refusing `denied_dir`; (code, out, err)."""
         real_scandir = os.scandir
 
         def denied(path=".", *a, **k):
@@ -319,7 +305,6 @@ class ScanErrorTests(TmpCase):
         self.assertIn("tests/fixtures", err)
         self.assertIn("Permission denied", err)
         self.assertIn("cannot list", err)
-        # the same tree lists fine without the refusal
         code, out, err = self.run_in_process(denied_dir="no-such-directory")
         self.assertEqual(code, 1, (out, err))
         self.assertIn("tests/fixtures/hidden.rs: 1 line(s)", out)
@@ -350,15 +335,6 @@ class ScanErrorTests(TmpCase):
 
 
 class AllowlistInputTests(TmpCase):
-    """Review round 2 (error_path): an allowlist path is normalised (`./`
-    segments, doubled slashes, `\\` separators) before it is stored, compared
-    with the scan and checked for duplicates, so `tests/common/./mod.rs` names
-    `tests/common/mod.rs` and is not reported as a missing file next to an
-    unlisted one; and a count is a plain ASCII non-negative integer: `²`
-    passes str.isdigit() but int() raises on it, and a fullwidth `１` or an
-    Arabic-Indic `٣` would be accepted as 1 or 3. Both are refused with the
-    allowlist path, the line number and the reason, never a traceback."""
-
     def test_a_dot_segment_or_backslash_in_a_listed_path_names_the_same_file(self):
         self.three_files()
         for spelling in (
@@ -373,8 +349,6 @@ class AllowlistInputTests(TmpCase):
             self.assertTrue(out.startswith("ok"), (spelling, out))
             self.assertNotIn("does not exist", out)
             self.assertNotIn("not in the allowlist", out)
-        # the normalised path is what the messages use, so a wrong count is
-        # reported against the file the scan knows
         self.allow("tests/one.rs 1\ntests/common/./mod.rs 5\n")
         code, out, _ = self.check()
         self.assertEqual(code, 1, out)
@@ -390,7 +364,7 @@ class AllowlistInputTests(TmpCase):
         self.assertEqual(out, "")
         self.assertIn("tests_db_allowlist.txt:2", err)
         self.assertIn("tests/one.rs is listed more than once", err)
-        self.assertIn("tests/./one.rs", err)  # the spelling as written, so the line is easy to find
+        self.assertIn("tests/./one.rs", err)
 
     def test_a_count_that_is_not_an_ascii_integer_is_refused_without_a_traceback(self):
         self.three_files()
@@ -404,7 +378,6 @@ class AllowlistInputTests(TmpCase):
             self.assertIn("non-negative integer", err)
             self.assertIn(bad, err)
             self.assertNotIn("Traceback", err)
-        # in-process too: parse_allowlist raises CheckError, not ValueError
         bad_list = self.allow("tests/common/mod.rs ²\n")
         with self.assertRaises(check_tests_no_db.CheckError) as caught:
             check_tests_no_db.parse_allowlist(bad_list)
@@ -420,10 +393,6 @@ class AllowlistInputTests(TmpCase):
 
 
 class StreamEncodingTests(TmpCase):
-    """AC3: the entry point puts stdin, stdout and stderr on UTF-8 whatever the
-    console code page, so a Traditional Chinese Windows (cp950) reads and
-    writes the same bytes as Linux."""
-
     def test_main_switches_all_three_standard_streams_from_cp950_to_utf8(self):
         self.write("tests/中文.rs", ONE_HIT)
         streams = {

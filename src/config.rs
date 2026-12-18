@@ -1,16 +1,12 @@
 use anyhow::{anyhow, Result};
 use std::path::PathBuf;
 
-/// Layout of the Thoth state directory (`THOTH_HOME`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paths {
     pub home: PathBuf,
 }
 
 impl Paths {
-    /// Resolve the state directory: `THOTH_HOME`, else `~/.thoth`. Thoth was
-    /// renamed from agentctl on 2026-09-30 and never reads or moves the old
-    /// `AGENTCTL_HOME` / `~/.agentctl`; it refuses and prints how to move it.
     pub fn from_env() -> Result<Paths> {
         if let Some(v) = std::env::var_os("THOTH_HOME") {
             return Ok(Paths::from_root(PathBuf::from(v)));
@@ -92,23 +88,15 @@ impl Paths {
     }
 }
 
-/// What `Paths::from_env` would decide, without refusing: `thoth doctor`
-/// reports the old-directory and old-variable cases instead of stopping on
-/// them. `home` is where the state directory is (or would be).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateDirProbe {
     pub home: PathBuf,
-    /// `"env"` (THOTH_HOME) or `"default"` (`~/.thoth`).
     pub source: &'static str,
     pub exists: bool,
-    /// `~/.agentctl` when it exists and `~/.thoth` does not.
     pub old_dir_only: Option<PathBuf>,
-    /// The value of AGENTCTL_HOME when it is set and THOTH_HOME is not.
     pub agentctl_var_only: Option<String>,
 }
 
-/// The user's home directory: `USERPROFILE` when set and non-empty, else
-/// `HOME` when set and non-empty, else `None`.
 pub fn home_dir_from(get: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
     ["USERPROFILE", "HOME"]
         .iter()
@@ -116,8 +104,6 @@ pub fn home_dir_from(get: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option
         .map(PathBuf::from)
 }
 
-/// The rules of `Paths::from_env`, with its two refusals turned into fields.
-/// Errs only when THOTH_HOME is unset and neither USERPROFILE nor HOME is set to a non-empty value.
 pub fn probe_state_dir() -> Result<StateDirProbe> {
     if let Some(v) = std::env::var_os("THOTH_HOME") {
         let home = PathBuf::from(v);
@@ -135,7 +121,6 @@ pub fn probe_state_dir() -> Result<StateDirProbe> {
         .ok_or_else(|| anyhow!("neither THOTH_HOME nor USERPROFILE/HOME is set"))?;
     let new_home = profile.join(".thoth");
     let old_home = profile.join(".agentctl");
-    // As in `from_env`, the old variable is decided before the old directory.
     let old_dir_only = (agentctl_var_only.is_none() && !new_home.exists() && old_home.exists())
         .then_some(old_home);
     Ok(StateDirProbe {
@@ -147,20 +132,14 @@ pub fn probe_state_dir() -> Result<StateDirProbe> {
     })
 }
 
-/// The harness executable to launch. Overridable so tests can point at the fake.
 pub fn claude_bin() -> String {
     crate::commands::settings::effective("claude-bin")
 }
 
-/// The codex executable, for profiles with harness `codex`. Overridable so
-/// tests can point at `fake-codex`.
 pub fn codex_bin() -> String {
     crate::commands::settings::effective("codex-bin")
 }
 
-/// Canonicalize a path and strip Windows' `\\?\` verbatim prefix, so every path
-/// Thoth stores or exports looks like the one the user typed and the one other
-/// tools report. Used by `ids::repo_id_for` and by `profile add`.
 pub fn canonical_display(p: &std::path::Path) -> Result<String> {
     let canon = std::fs::canonicalize(p)
         .map_err(|e| anyhow!("cannot canonicalize {}: {e}", p.display()))?;
@@ -203,9 +182,7 @@ mod tests {
     #[test]
     fn claude_bin_defaults_to_claude() {
         let _guard = crate::ENV_LOCK.lock().unwrap();
-        // THOTH_CLAUDE_BIN is not set in a clean test process.
         std::env::remove_var("THOTH_CLAUDE_BIN");
-        // An empty state directory, so a developer's config.json cannot answer.
         let empty = tempfile::tempdir().unwrap();
         let prev = std::env::var_os("THOTH_HOME");
         std::env::set_var("THOTH_HOME", empty.path());
@@ -216,8 +193,6 @@ mod tests {
         }
     }
 
-    /// Sets/clears the state-dir variables and both home variables, runs `f`,
-    /// then restores them. Callers hold the shared environment lock.
     fn with_env(thoth: Option<&std::path::Path>, agentctl: Option<&str>, home: &std::path::Path, f: impl FnOnce()) {
         let keys = ["THOTH_HOME", "AGENTCTL_HOME", "USERPROFILE", "HOME"];
         let prev: Vec<_> = keys.iter().map(std::env::var_os).collect();

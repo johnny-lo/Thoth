@@ -1,23 +1,9 @@
 use anyhow::Result;
 use rusqlite::Connection;
 
-/// `global.db` gained nothing in Phase 2, so it stayed at 1. v2 (DT-1) adds
-/// `profiles.shared`: the operator's mark that a profile is also used by hand.
-/// v3 (TIER-1) adds `profiles.plan` and `profiles.plan_seen_at`. v4
-/// (MODELS-1) adds `profiles.models` (JSON) and `profiles.models_seen_at`.
-/// v5 (PANEL-3) adds `profiles.login_name` and `profiles.login_name_seen_at`.
 pub const GLOBAL_SCHEMA_VERSION: i64 = 5;
-/// `repos/<id>/state.db` is v2 as of Phase 2: `tasks.attempt_cap`,
-/// `runs.harness_bin`, and the evidence/review indexes. v3 adds the approved
-/// `checks` catalogue. v4 adds `checks.exe_pin` (`hash` or `path`). v5 adds
-/// the four token columns of `runs` (DT-1). v6 adds `check_approvals`: every
-/// approval a check was given, not only the latest (LESS-1). `checks.scope`
-/// (VSCOPE-1) is added to any state.db without a version of its own: see
-/// `ensure_check_scope`.
 pub const STATE_SCHEMA_VERSION: i64 = 6;
 
-/// v3: the per-repo catalogue of approved checks. Lives in state.db, not in the
-/// repo, so a worker cannot edit what the human approved.
 pub const STATE_V3_CHECKS: &str = r#"
 CREATE TABLE IF NOT EXISTS checks (
   check_id             TEXT PRIMARY KEY,
@@ -33,13 +19,8 @@ CREATE TABLE IF NOT EXISTS checks (
 );
 "#;
 
-/// v6: every approval of a check, newest the highest `seq`. `source` is
-/// `main`, `run` or `migrated`; `run_id` is set for `run`. The `checks` row's
-/// `approved_*` columns stay a copy of the newest one.
 pub const STATE_V6_CHECK_APPROVALS: &str = "CREATE TABLE IF NOT EXISTS check_approvals (seq INTEGER PRIMARY KEY AUTOINCREMENT, check_id TEXT NOT NULL, approved_at TEXT NOT NULL, fingerprint TEXT NOT NULL, detail TEXT, approved_commit TEXT, source TEXT NOT NULL, run_id TEXT); CREATE INDEX IF NOT EXISTS idx_check_approvals_check ON check_approvals(check_id);";
 
-/// global.db v1. `JSON`-documented columns are declared TEXT because SQLite
-/// would give an unknown type name NUMERIC affinity (see plan Open question 6).
 pub const GLOBAL_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY);
 
@@ -85,8 +66,6 @@ pub fn migrate_global(conn: &Connection) -> Result<()> {
     if current_version(conn)? >= GLOBAL_SCHEMA_VERSION {
         return Ok(());
     }
-    // v1's tables, then the v2 column, then the v3, v4 and v5 columns; every
-    // step tolerates being replayed.
     conn.execute_batch(GLOBAL_V1)?;
     add_column_if_missing(conn, "profiles", "shared", "INTEGER NOT NULL DEFAULT 0")?;
     add_column_if_missing(conn, "profiles", "plan", "TEXT")?;
@@ -102,8 +81,6 @@ pub fn migrate_global(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// repos/<id>/state.db v1 = v6 section 10.5 verbatim in column names and order,
-/// plus the Phase 1 additions from brief section 6 and plan Open questions 3 and 4.
 pub const STATE_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY);
 
@@ -204,16 +181,6 @@ CREATE INDEX IF NOT EXISTS idx_evidence_task ON evidence(task_id);
 CREATE INDEX IF NOT EXISTS idx_events_task   ON events(task_id);
 "#;
 
-/// brief §6's v2 index set. Every statement is `IF NOT EXISTS`, so this batch
-/// is safe to replay.
-///
-/// `idx_evidence_task_code` is the backstop behind `evidence::next_code`:
-/// two writers allocating a code for the same task at the same moment cannot
-/// both land, whatever they each computed. Creating it on an existing database
-/// would fail if that database already held two rows with the same
-/// `(task_id, code)` - Phase 1 never wrote an `evidence` row at all, so there
-/// are none, and a future migration that has to cope with real duplicates
-/// would need a de-duplication step first.
 pub const STATE_V2_INDEXES: &str = r#"
 CREATE UNIQUE INDEX IF NOT EXISTS idx_evidence_task_code ON evidence(task_id, code);
 CREATE INDEX IF NOT EXISTS idx_claim_evidence_claim      ON claim_evidence(claim_id);
@@ -221,11 +188,6 @@ CREATE INDEX IF NOT EXISTS idx_reviews_target            ON reviews(target_run_i
 CREATE INDEX IF NOT EXISTS idx_reviews_reviewer          ON reviews(reviewer_run_id);
 "#;
 
-/// Whether `table` already has `column`.
-///
-/// The table name is interpolated rather than bound: SQLite's pragma
-/// table-valued functions do not accept a bound parameter for their argument,
-/// and every caller passes a hardcoded name from this file.
 pub fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool> {
     let sql = format!("SELECT name FROM pragma_table_info('{table}')");
     let mut stmt = conn.prepare(&sql)?;
@@ -235,9 +197,6 @@ pub fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<boo
     Ok(names.iter().any(|n| n == column))
 }
 
-/// `ALTER TABLE ... ADD COLUMN` is not itself re-entrant (SQLite raises
-/// "duplicate column name"), so every added column goes through this guard.
-/// Returns whether the column was actually added.
 pub fn add_column_if_missing(
     conn: &Connection,
     table: &str,
@@ -251,11 +210,6 @@ pub fn add_column_if_missing(
     Ok(true)
 }
 
-/// brief §6's v1 → v2 delta, written so it can be replayed on a v1 database, a
-/// half-migrated one, or a v2 one and always leave the same shape.
-///
-/// `attempt_cap`'s default is a literal, which is what lets SQLite apply it to
-/// rows that already exist rather than leaving them NULL.
 pub fn migrate_state_v1_to_v2(conn: &Connection) -> Result<()> {
     add_column_if_missing(conn, "tasks", "attempt_cap", "INTEGER DEFAULT 2")?;
     add_column_if_missing(conn, "runs", "harness_bin", "TEXT")?;
@@ -263,21 +217,16 @@ pub fn migrate_state_v1_to_v2(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// v2 → v3: only adds a table, so replaying it is always safe.
 pub fn migrate_state_v2_to_v3(conn: &Connection) -> Result<()> {
     conn.execute_batch(STATE_V3_CHECKS)?;
     Ok(())
 }
 
-/// v3 → v4: how a check pins its program. Existing rows take the default,
-/// `hash` (the program's path and bytes), so their approvals stay valid.
 pub fn migrate_state_v3_to_v4(conn: &Connection) -> Result<()> {
     add_column_if_missing(conn, "checks", "exe_pin", "TEXT NOT NULL DEFAULT 'hash'")?;
     Ok(())
 }
 
-/// v4 → v5: the token kinds a run reported, besides `input_tokens` and
-/// `output_tokens`. NULL means the harness reported nothing of that kind.
 pub fn migrate_state_v4_to_v5(conn: &Connection) -> Result<()> {
     for column in ["cache_read_tokens", "cache_write_tokens", "reasoning_tokens", "total_tokens"] {
         add_column_if_missing(conn, "runs", column, "INTEGER")?;
@@ -285,9 +234,6 @@ pub fn migrate_state_v4_to_v5(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// v5 → v6: adds `check_approvals` and copies each check's current approval
-/// into it as `migrated`. A check that already has a row there is skipped, so
-/// replaying the step inserts nothing twice.
 pub fn migrate_state_v5_to_v6(conn: &Connection) -> Result<()> {
     conn.execute_batch(STATE_V6_CHECK_APPROVALS)?;
     conn.execute(
@@ -304,19 +250,11 @@ pub fn migrate_state_v5_to_v6(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// VSCOPE-1: a check's scope. Existing rows stay NULL - unscoped - so their
-/// fingerprints, and so their approvals, are unchanged. Added on every open,
-/// up-to-date database included, rather than as a v7 step: it is one
-/// nullable column that every reader already does without (`thoth doctor`
-/// reads it as NULL when it is missing), and replaying it costs one pragma.
 pub fn ensure_check_scope(conn: &Connection) -> Result<()> {
     add_column_if_missing(conn, "checks", "scope", "TEXT")?;
     Ok(())
 }
 
-/// The columns added on every open rather than by a version step: the check
-/// scope (VSCOPE-1) and the recorded process starts (CANCEL-1,
-/// `starts::ensure_columns`).
 fn ensure_unversioned_columns(conn: &Connection) -> Result<()> {
     ensure_check_scope(conn)?;
     super::starts::ensure_columns(conn)
@@ -327,8 +265,6 @@ pub fn migrate_state(conn: &Connection) -> Result<()> {
     if from >= STATE_SCHEMA_VERSION {
         return ensure_unversioned_columns(conn);
     }
-    // A brand-new database needs the v1 tables first; a Phase 1 database
-    // already has them and only needs the delta.
     if from < 1 {
         conn.execute_batch(STATE_V1)?;
     }
@@ -338,8 +274,6 @@ pub fn migrate_state(conn: &Connection) -> Result<()> {
     migrate_state_v4_to_v5(conn)?;
     migrate_state_v5_to_v6(conn)?;
     ensure_unversioned_columns(conn)?;
-    // `current_version` is MAX(version), so leaving the old `1` row in place
-    // is harmless and keeps the row history.
     conn.execute(
         "INSERT OR IGNORE INTO schema_version (version) VALUES (?1)",
         [STATE_SCHEMA_VERSION],
@@ -381,12 +315,10 @@ mod tests {
         }
         assert_eq!(current_version(&conn).unwrap(), GLOBAL_SCHEMA_VERSION);
 
-        // running it twice must not fail and must not bump the version
         migrate_global(&conn).unwrap();
         assert_eq!(current_version(&conn).unwrap(), GLOBAL_SCHEMA_VERSION);
     }
 
-    // DT-1 u7: a v1 global.db gains `profiles.shared`, off for every profile.
     #[test]
     fn a_v1_global_db_gains_the_shared_column_off_for_existing_profiles() {
         let conn = Connection::open_in_memory().unwrap();
@@ -420,8 +352,6 @@ mod tests {
         assert_eq!(current_version(&conn).unwrap(), GLOBAL_SCHEMA_VERSION);
     }
 
-    // TIER-1: a v2 global.db gains `profiles.plan` and `profiles.plan_seen_at`,
-    // NULL for every existing profile.
     #[test]
     fn a_v2_global_db_gains_the_plan_columns_as_null_and_the_step_is_reentrant() {
         let conn = Connection::open_in_memory().unwrap();
@@ -444,7 +374,6 @@ mod tests {
         assert!(!column_exists(&conn, "profiles", "plan_seen_at").unwrap());
 
         migrate_global(&conn).unwrap();
-        // MODELS-1: the migration now ends at v4.
         assert_eq!(current_version(&conn).unwrap(), GLOBAL_SCHEMA_VERSION);
         assert!(column_exists(&conn, "profiles", "plan").unwrap());
         assert!(column_exists(&conn, "profiles", "plan_seen_at").unwrap());
@@ -468,9 +397,6 @@ mod tests {
         assert_eq!(current_version(&conn).unwrap(), GLOBAL_SCHEMA_VERSION);
     }
 
-    // MODELS-1: a v3 global.db gains `profiles.models` and
-    // `profiles.models_seen_at`, NULL for every existing profile; `plan` and
-    // `shared` are untouched, and the step can be replayed.
     #[test]
     fn a_v3_global_db_gains_the_model_columns_as_null_and_the_step_is_reentrant() {
         let conn = Connection::open_in_memory().unwrap();
@@ -522,9 +448,6 @@ mod tests {
         assert_eq!(current_version(&conn).unwrap(), GLOBAL_SCHEMA_VERSION);
     }
 
-    // PANEL-3: a v4 global.db gains `profiles.login_name` and
-    // `profiles.login_name_seen_at`, NULL for every existing profile; the
-    // other columns are untouched, and the step can be replayed.
     #[test]
     fn a_v4_global_db_gains_the_login_name_columns_as_null_and_the_step_is_reentrant() {
         let conn = Connection::open_in_memory().unwrap();
@@ -606,13 +529,11 @@ mod tests {
             "input_tokens", "output_tokens", "started_at", "ended_at", "runner_pid",
             "worker_pid", "heartbeat_at", "cancel_requested", "timeout_seconds", "run_dir",
             "error_text",
-            // Phase 2 (final-review Important 3 follow-up)
             "harness_bin",
         ] {
             assert!(cols.contains(&c.to_string()), "runs is missing {c}: {cols:?}");
         }
 
-        // re-entrant, and a fresh database lands directly on v6
         migrate_state(&conn).unwrap();
         assert_eq!(current_version(&conn).unwrap(), STATE_SCHEMA_VERSION);
         assert_eq!(STATE_SCHEMA_VERSION, 6);
@@ -635,10 +556,6 @@ mod tests {
         }
     }
 
-    /// brief §13: the migration must run on a database Phase 1 built. This
-    /// builds exactly that - `STATE_V1` plus `schema_version = 1` - with one
-    /// pre-existing task row, so the `ADD COLUMN ... DEFAULT 2` backfill is
-    /// observable rather than assumed.
     #[test]
     fn a_v1_state_db_migrates_to_v2_and_the_delta_is_reentrant() {
         let conn = Connection::open_in_memory().unwrap();
@@ -669,9 +586,6 @@ mod tests {
             .unwrap();
         assert_eq!(title, "t", "the migration must not disturb existing data");
 
-        // Re-entrancy, both ways round: through `migrate_state` (which
-        // short-circuits on the version) and through the delta itself (which
-        // is the part that has to tolerate being replayed).
         migrate_state(&conn).unwrap();
         migrate_state_v1_to_v2(&conn).unwrap();
         migrate_state_v1_to_v2(&conn).unwrap();
@@ -679,8 +593,6 @@ mod tests {
         assert_eq!(index_count(&conn, "idx_evidence_task_code"), 1);
     }
 
-    /// A v2 database (Phase 2 shape) with a task in it: the v3 step adds the
-    /// `checks` table, leaves the task alone, and can be replayed.
     #[test]
     fn a_v2_state_db_migrates_to_v3_and_the_delta_is_reentrant() {
         let conn = Connection::open_in_memory().unwrap();
@@ -719,8 +631,6 @@ mod tests {
         assert_eq!(current_version(&conn).unwrap(), STATE_SCHEMA_VERSION);
     }
 
-    /// A v3 database with a check in it: the v4 step adds `exe_pin`, and the
-    /// existing row reads as `hash`.
     #[test]
     fn a_v3_state_db_gains_exe_pin_with_hash_for_existing_rows() {
         let conn = Connection::open_in_memory().unwrap();
@@ -746,7 +656,6 @@ mod tests {
         assert_eq!(crate::checks::get_check(&conn, "t").unwrap().unwrap().exe_pin, "hash");
     }
 
-    // DT-1 u4: a v4 database with a run in it gains four NULL token columns.
     #[test]
     fn a_v4_state_db_gains_the_token_columns_as_null_and_the_step_is_reentrant() {
         let conn = Connection::open_in_memory().unwrap();
@@ -798,8 +707,6 @@ mod tests {
         assert_eq!(current_version(&conn).unwrap(), 6);
     }
 
-    // LESS-1: a v5 database's current approval becomes one `migrated` row of
-    // `check_approvals`; a pending check gets none; the step is re-entrant.
     #[test]
     fn a_v5_state_db_gains_check_approvals_with_its_current_approval() {
         let conn = Connection::open_in_memory().unwrap();
@@ -855,13 +762,11 @@ mod tests {
             [],
         )
         .unwrap();
-        // same code, different task: fine
         conn.execute(
             "INSERT INTO evidence (evidence_id, code, task_id) VALUES ('EV_B','E001','T2')",
             [],
         )
         .unwrap();
-        // same code, same task: refused by idx_evidence_task_code
         assert!(
             conn.execute(
                 "INSERT INTO evidence (evidence_id, code, task_id) VALUES ('EV_C','E001','T1')",

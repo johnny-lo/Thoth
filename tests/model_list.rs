@@ -1,17 +1,3 @@
-//! MODELS-1: each account's usable models keep themselves up to date. An
-//! antigravity profile's list is read from `agy models` on every login check
-//! and stored; a launch outside it is refused before anything is written. A
-//! claude-code profile learns a model it cannot run from a
-//! `credits_required` result and refuses it until the plan changes or
-//! `profile forget-model`. Always the fakes and a temporary THOTH_HOME.
-//!
-//! Only the interface: every run, event, task and profile fact is read from
-//! `status --json`, `events --json`, `profile list --json` and `models
-//! --json`, and every fixture is built by dispatching the fakes. Nothing here
-//! opens state.db or global.db; what the CLI does not show (the detail of a
-//! `model_unavailable` quota event, the age note of an old list) is checked
-//! by unit tests of the public functions that write and read it.
-
 mod common;
 
 use common::Fixture;
@@ -20,7 +6,6 @@ use std::path::{Path, PathBuf};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
-/// `Fixture::add_agy_profile`, as in tests/antigravity.rs.
 trait AgyFixture {
     fn add_agy_profile(&self, id: &str) -> PathBuf;
 }
@@ -44,7 +29,6 @@ fn setup() -> Fixture {
     f
 }
 
-/// Exit code, stdout and stderr.
 fn run(c: &mut assert_cmd::Command) -> (i32, String, String) {
     let out = c.output().unwrap();
     (
@@ -66,8 +50,6 @@ fn args_log(f: &Fixture) -> PathBuf {
     f.home_path().join("fake-agy-args.jsonl")
 }
 
-/// `thoth` with the fake agy wired for a launch: its data dir, args log and
-/// the models it knows (`FAKE_AGY_MODELS`).
 fn agy_cmd(f: &Fixture, cfg: &Path, task_id: &str, models: &str) -> assert_cmd::Command {
     let mut c = f.cmd();
     c.env("FAKE_SCENARIO", "ok")
@@ -78,7 +60,6 @@ fn agy_cmd(f: &Fixture, cfg: &Path, task_id: &str, models: &str) -> assert_cmd::
     c
 }
 
-/// `profile check agy-a --json` with the fake knowing `models`.
 fn check_agy(f: &Fixture, models: &str) -> Value {
     let mut c = f.cmd();
     c.env("FAKE_AGY_MODELS", models).args(["profile", "check", "agy-a", "--json"]);
@@ -121,7 +102,6 @@ fn model_entry<'a>(profile: &'a Value, model: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no {model} in {profile}"))
 }
 
-/// `status TASK --json`.
 fn status_of(f: &Fixture, task_id: &str) -> Value {
     json_of(f, &["status", task_id, "--json"])
 }
@@ -130,12 +110,10 @@ fn task_status(f: &Fixture, task_id: &str) -> String {
     status_of(f, task_id)["status"].as_str().unwrap().to_string()
 }
 
-/// The task's runs from `status --json`.
 fn runs_of(f: &Fixture, task_id: &str) -> Vec<Value> {
     status_of(f, task_id)["runs"].as_array().unwrap().clone()
 }
 
-/// One run of the task, by id, from `status --json`.
 fn run_of(f: &Fixture, task_id: &str, run_id: &str) -> Value {
     runs_of(f, task_id)
         .into_iter()
@@ -143,7 +121,6 @@ fn run_of(f: &Fixture, task_id: &str, run_id: &str) -> Value {
         .unwrap_or_else(|| panic!("no run {run_id} in status of {task_id}"))
 }
 
-/// Every event of the repo (or of one task) from `events --json`, in seq order.
 fn events(f: &Fixture, task_id: Option<&str>) -> Vec<Value> {
     let mut args = vec!["events", "--json"];
     if let Some(t) = task_id {
@@ -156,7 +133,6 @@ fn event_types(f: &Fixture, task_id: &str) -> Vec<String> {
     events(f, Some(task_id)).iter().map(|e| e["type"].as_str().unwrap().to_string()).collect()
 }
 
-/// `profile list --json` entry of one profile.
 fn profile_row(f: &Fixture, id: &str) -> Value {
     json_of(f, &["profile", "list", "--json"])["profiles"]
         .as_array()
@@ -167,7 +143,6 @@ fn profile_row(f: &Fixture, id: &str) -> Value {
         .unwrap_or_else(|| panic!("no profile {id}"))
 }
 
-/// Every `-p` launch the fake agy logged.
 fn stream_launches(f: &Fixture) -> usize {
     std::fs::read_to_string(args_log(f))
         .unwrap_or_default()
@@ -178,8 +153,6 @@ fn stream_launches(f: &Fixture) -> usize {
         .count()
 }
 
-/// A task that is `in_review` with a completed implementer run on claude-b
-/// (the fake's `ok` scenario), for `review start`.
 fn reviewable_task(f: &Fixture) -> String {
     f.add_profile("claude-b");
     let (task_id, _) = f.create_task(Fixture::SPEC_TWO_AC);
@@ -188,7 +161,6 @@ fn reviewable_task(f: &Fixture) -> String {
     task_id
 }
 
-/// A claude-b dispatch of `model` in `scenario`, with `--effort medium`.
 fn claude_dispatch(f: &Fixture, task: &str, model: &str, scenario: &str) -> assert_cmd::Command {
     let mut c = f.cmd();
     c.env("FAKE_SCENARIO", scenario)
@@ -197,9 +169,6 @@ fn claude_dispatch(f: &Fixture, task: &str, model: &str, scenario: &str) -> asse
     c
 }
 
-/// An agy run of `model` that crashed after its init line (`interrupted`,
-/// `crash`), so it can be resumed. `hide_list` makes the dispatch's login
-/// check read no list (`FAKE_AGY_HIDE_MODELS`), so nothing is stored by it.
 fn crashed_agy_run(f: &Fixture, cfg: &Path, task_id: &str, model: &str, models: &str, hide_list: bool) -> String {
     let mut c = agy_cmd(f, cfg, task_id, models);
     if hide_list {
@@ -215,15 +184,12 @@ fn crashed_agy_run(f: &Fixture, cfg: &Path, task_id: &str, model: &str, models: 
     run_id
 }
 
-// t1 ------------------------------------------------------------------------
-
 #[test]
 fn profile_check_stores_the_agy_list_and_models_shows_it() {
     let f = setup();
     f.add_agy_profile("agy-a");
     f.add_profile("claude-a");
 
-    // nothing stored yet
     let v = models_json(&f);
     let agy = profile_entry(&v, "agy-a");
     assert_eq!(agy["models_source"], "agy_models", "{v}");
@@ -257,14 +223,12 @@ fn profile_check_stores_the_agy_list_and_models_shows_it() {
     let text = models_text(&f);
     assert!(text.contains(&format!("agy-a (google, antigravity) [agy_models]\n  models read at {seen}\n  a-model (Fake display name for a-model)")), "{text}");
 
-    // the other sources keep their keys; claude has no time
     let claude = profile_entry(&v, "claude-a");
     assert_eq!(claude["models_source"], "fixed_list", "{v}");
     assert_eq!(claude["models_seen_at"], Value::Null, "{v}");
     assert_eq!(claude["note"], "fixed list, not confirmed per account", "{v}");
     assert!(!text.contains("claude-a (anthropic, claude-code) [fixed_list]\n  models read at"), "{text}");
 
-    // the human check line, and the keys when the check carries no list
     let mut c = f.cmd();
     c.env("FAKE_AGY_MODELS", "a-model").args(["profile", "check", "agy-a"]);
     let (code, stdout, _) = run(&mut c);
@@ -281,17 +245,12 @@ fn profile_check_stores_the_agy_list_and_models_shows_it() {
     c.args(["profile", "check", "claude-a"]);
     let (_, stdout, _) = run(&mut c);
     assert!(stdout.trim().ends_with(" models=-"), "{stdout}");
-    // a check that reads no list keeps the stored one
     let v = check_agy(&f, "");
     assert_eq!(v["models_count"], Value::Null, "{v}");
     let v = models_json(&f);
     assert_eq!(profile_entry(&v, "agy-a")["models"].as_array().unwrap().len(), 1, "{v}");
 }
 
-/// `models_seen_at` for a codex profile comes from its cache: `fetched_at`
-/// re-formatted in UTC whatever offset codex wrote it in (review 1), else
-/// the file's time, else null. (The note for an agy list a day old cannot be
-/// produced through the CLI; `discover`'s unit test covers it.)
 #[test]
 fn models_reads_the_codex_fetch_time_in_utc_or_the_files_time() {
     let f = setup();
@@ -321,8 +280,6 @@ fn models_reads_the_codex_fetch_time_in_utc_or_the_files_time() {
     assert_eq!(profile_entry(&v, "codex-a")["models_seen_at"], Value::Null, "{v}");
 }
 
-// t2 ------------------------------------------------------------------------
-
 #[test]
 fn a_model_outside_the_agy_list_is_refused_before_anything_is_written() {
     let f = setup();
@@ -336,7 +293,6 @@ fn a_model_outside_the_agy_list_is_refused_before_anything_is_written() {
         }
     };
 
-    // dispatch, human and --json
     let mut c = agy_cmd(&f, &cfg, &task_id, "a-model,b-model");
     c.args(["dispatch", &task_id, "--profile", "agy-a", "--model", "c-model", "--effort", "medium"]);
     let (code, stdout, stderr) = run(&mut c);
@@ -352,7 +308,6 @@ fn a_model_outside_the_agy_list_is_refused_before_anything_is_written() {
     assert!(err["error"].as_str().unwrap().contains("C-Model"), "{err}");
     assert_eq!(task_status(&f, &task_id), "queued");
 
-    // spec review start
     let mut c = agy_cmd(&f, &cfg, &task_id, "a-model,b-model");
     c.args(["spec", "review", "start", &task_id, "--profile", "agy-a", "--model", "c-model", "--effort", "medium"]);
     let (code, _, stderr) = run(&mut c);
@@ -362,7 +317,6 @@ fn a_model_outside_the_agy_list_is_refused_before_anything_is_written() {
     assert!(runs_of(&f, &task_id).is_empty());
     assert_eq!(events(&f, None), events_before, "no event was written by the three refusals");
 
-    // review start: the candidate's evidence may be recorded first, nothing else
     let reviewed = reviewable_task(&f);
     let runs_before = runs_of(&f, &reviewed);
     let types_before = event_types(&f, &reviewed);
@@ -379,8 +333,6 @@ fn a_model_outside_the_agy_list_is_refused_before_anything_is_written() {
 
     assert_eq!(stream_launches(&f), 0);
 }
-
-// t3 ------------------------------------------------------------------------
 
 #[test]
 fn the_list_just_read_wins_over_the_stored_one() {
@@ -405,8 +357,6 @@ fn the_list_just_read_wins_over_the_stored_one() {
     assert_eq!(stream_launches(&f), 1);
 }
 
-// t4 ------------------------------------------------------------------------
-
 #[test]
 fn without_any_list_the_launch_goes_ahead_with_a_warning() {
     let f = setup();
@@ -420,10 +370,8 @@ fn without_any_list_the_launch_goes_ahead_with_a_warning() {
     assert!(warnings.iter().any(|w| w == "no model list for agy-a; model x-model was not checked"), "{v}");
     let models = models_json(&f);
     assert_eq!(profile_entry(&models, "agy-a")["models"], serde_json::json!([]), "{models}");
-    // the fake knows no model, so the run itself fails
     assert_eq!(f.wait_for(&task_id, "120s").1, "failed");
 
-    // the same warning in the human output
     let (task2, _) = f.create_task(Fixture::SPEC);
     let mut c = agy_cmd(&f, &cfg, &task2, "");
     c.args(["dispatch", &task2, "--profile", "agy-a", "--model", "x-model", "--effort", "medium"]);
@@ -433,17 +381,13 @@ fn without_any_list_the_launch_goes_ahead_with_a_warning() {
     f.wait_for(&task2, "120s");
 }
 
-// t5 ------------------------------------------------------------------------
-
 #[test]
 fn resume_checks_the_stored_list() {
     let f = setup();
     let cfg = f.add_agy_profile("agy-a");
     let (task_id, _) = f.create_task(Fixture::SPEC);
-    // a crashed run of c-model, dispatched while c-model was listed
     let run_id = crashed_agy_run(&f, &cfg, &task_id, "c-model", "a-model,b-model,c-model", false);
 
-    // the list read since no longer has c-model: refused, nothing changes
     check_agy(&f, "a-model,b-model");
     let mut c = f.cmd();
     c.args(["resume", &run_id]);
@@ -456,7 +400,6 @@ fn resume_checks_the_stored_list() {
     assert_eq!(task_status(&f, &task_id), "interrupted");
     assert_eq!(runs_of(&f, &task_id).len(), 1, "no new run row");
 
-    // listed again: the resume goes ahead without the warning
     check_agy(&f, "a-model,b-model,c-model");
     let mut c = agy_cmd(&f, &cfg, &task_id, "a-model,b-model,c-model");
     c.env("FAKE_SCENARIO", "resume").args(["resume", &run_id, "--json"]);
@@ -466,8 +409,6 @@ fn resume_checks_the_stored_list() {
     f.wait_for(&task_id, "120s");
 }
 
-/// `resume` of an agy run with no list stored warns and goes ahead: the run
-/// was dispatched while the login check read no list, so none was stored.
 #[test]
 fn resume_without_a_stored_list_warns() {
     let f = setup();
@@ -491,8 +432,6 @@ fn resume_without_a_stored_list_warns() {
     f.wait_for(&task_id, "120s");
 }
 
-// t6, t7 --------------------------------------------------------------------
-
 #[test]
 fn a_credits_required_result_fails_the_run_and_the_model_is_refused_until_forgotten() {
     let f = setup();
@@ -502,16 +441,13 @@ fn a_credits_required_result_fails_the_run_and_the_model_is_refused_until_forgot
     let run_id = d["run_id"].as_str().unwrap().to_string();
     assert_eq!(f.wait_for(&task, "120s").1, "failed");
 
-    // the run: failed, no interrupted_reason, the model-unavailable note
     let r = run_of(&f, &task, &run_id);
     assert_eq!(r["status"], "failed", "{r}");
     assert_eq!(r["interrupted_reason"], Value::Null, "{r}");
     let error = r["error_text"].as_str().unwrap();
     assert!(error.starts_with("model unavailable on this account: Fable 5.1 requires usage credits."), "{error}");
     assert_eq!(r["profiles_with_quota"], Value::Null, "not a quota stop: {r}");
-    // the profile is not parked
     assert_eq!(profile_row(&f, "claude-b")["status"], "active");
-    // the run's events: model_unavailable, and none of a quota stop's
     let run_events: Vec<Value> = events(&f, Some(&task)).into_iter().filter(|e| e["run_id"] == run_id.as_str()).collect();
     let types: Vec<&str> = run_events.iter().map(|e| e["type"].as_str().unwrap()).collect();
     assert!(types.contains(&"model_unavailable"), "{types:?}");
@@ -523,7 +459,6 @@ fn a_credits_required_result_fails_the_run_and_the_model_is_refused_until_forgot
     assert_eq!(detail["api_error"], "model_requires_usage_credits", "{detail}");
     assert!(detail["note"].as_str().unwrap().starts_with("model unavailable on this account:"), "{detail}");
 
-    // t7: `thoth models` shows the record (its seen_at, reason and run)
     let v = models_json(&f);
     let fable = model_entry(profile_entry(&v, "claude-b"), "fable");
     let ts = fable["unavailable"]["seen_at"].as_str().expect("seen_at").to_string();
@@ -534,7 +469,6 @@ fn a_credits_required_result_fails_the_run_and_the_model_is_refused_until_forgot
     let text = models_text(&f);
     assert!(text.contains(&format!("  fable (fable) — no score; Thoth runs 1 reviewed 0 PASS 0 REJECT 0 — unavailable since {ts}: Fable 5.1 requires usage credits.")), "{text}");
 
-    // the next dispatch of fable is refused before anything is written
     let runs_before = runs_of(&f, &task);
     let events_before = events(&f, None);
     let (code, stdout, stderr) = run(&mut claude_dispatch(&f, &task, "Fable", "ok"));
@@ -549,16 +483,18 @@ fn a_credits_required_result_fails_the_run_and_the_model_is_refused_until_forgot
     assert_eq!(runs_of(&f, &task), runs_before);
     assert_eq!(events(&f, None), events_before);
 
-    // another model goes ahead
     let d = parse(&String::from_utf8(f.run_ok(claude_dispatch(&f, &task, "sonnet", "ok"), "dispatch")).unwrap());
     assert_eq!(d["ok"], true, "{d}");
     assert_eq!(f.wait_for(&task, "120s").1, "in_review");
 
-    // forget-model: fable is accepted again, and `models` shows nothing
     let mut c = f.cmd();
     c.args(["profile", "forget-model", "claude-b", "FABLE", "--json"]);
     let v = parse(&String::from_utf8(f.run_ok(c, "profile forget-model")).unwrap());
-    assert_eq!(v, serde_json::json!({"ok": true, "profile_id": "claude-b", "model": "FABLE"}), "{v}");
+    assert_eq!(
+        v,
+        serde_json::json!({"ok": true, "profile_id": "claude-b", "model": "FABLE", "headline": v["headline"], "next_commands": []}),
+        "{v}"
+    );
     assert_eq!(profile_row(&f, "claude-b")["status"], "active");
     let v = models_json(&f);
     assert_eq!(model_entry(profile_entry(&v, "claude-b"), "fable")["unavailable"], Value::Null, "{v}");
@@ -573,8 +509,6 @@ fn a_credits_required_result_fails_the_run_and_the_model_is_refused_until_forgot
     assert!(stderr.contains("no such profile: nobody"), "{stderr}");
 }
 
-/// A changed plan clears the record: the dispatch's own login check stores
-/// the plan it sees, and the recorded `pro` no longer applies under `max`.
 #[test]
 fn a_changed_plan_lets_the_model_through_again() {
     let f = setup();
@@ -595,14 +529,11 @@ fn a_changed_plan_lets_the_model_through_again() {
     let v = models_json(&f);
     assert_eq!(model_entry(profile_entry(&v, "claude-b"), "fable")["unavailable"], Value::Null, "{v}");
 
-    // back on `pro`, the record applies again
     let (code, _, stderr) = run(&mut claude_dispatch(&f, &task, "fable", "ok"));
     assert_eq!(code, 1, "{stderr}");
     assert!(stderr.contains("forget-model"), "{stderr}");
     assert_eq!(profile_row(&f, "claude-b")["plan"], "pro");
 }
-
-// t9 ------------------------------------------------------------------------
 
 #[test]
 fn a_codex_refusal_lists_the_cache_slugs_when_there_is_a_cache() {

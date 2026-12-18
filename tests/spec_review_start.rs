@@ -1,7 +1,3 @@
-//! SR-2: `thoth spec review start`, Thoth's own read-only spec reviewer run
-//! (role `spec_reviewer`), its verdict recorded as a `spec_review` event the
-//! first-dispatch gate reads, and a task status it never touches.
-
 mod common;
 
 use common::Fixture;
@@ -13,9 +9,6 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 const IMPORTANT: &str = r#"{"goal":"guard the ledger","acceptance_criteria":["AC1: rejects a double spend","AC2: logs the rejection"],"constraints":[],"non_goals":[],"excluded_alternatives":[],"risk":"important"}"#;
 const REWRITTEN: &str = r#"{"goal":"guard the ledger, rejecting a double spend before it is written","acceptance_criteria":["AC1: rejects a double spend","AC2: logs the rejection"],"constraints":[],"non_goals":[],"excluded_alternatives":[],"risk":"important"}"#;
 
-// --- copied from tests/spec_review.rs -----------------------------------------
-
-/// `COUNT(*)` of `task_id`'s events of exactly one `type`.
 fn count_events(f: &Fixture, task_id: &str, event_type: &str) -> i64 {
     f.state_conn()
         .query_row(
@@ -26,7 +19,6 @@ fn count_events(f: &Fixture, task_id: &str, event_type: &str) -> i64 {
         .unwrap()
 }
 
-/// `(run_id, detail)` of every event of one type of a task, in seq order.
 fn event_rows(f: &Fixture, task_id: &str, event_type: &str) -> Vec<(Option<String>, Value)> {
     let conn = f.state_conn();
     let mut stmt = conn
@@ -100,9 +92,6 @@ fn set_status(f: &Fixture, task: &str, status: &str) {
         .unwrap();
 }
 
-// --- copied from tests/antigravity.rs -----------------------------------------
-
-/// `Fixture::add_agy_profile`: registers an antigravity profile.
 trait AgyFixture {
     fn add_agy_profile(&self, id: &str) -> std::path::PathBuf;
 }
@@ -120,8 +109,6 @@ impl AgyFixture for common::Fixture {
 fn agy_data(f: &common::Fixture) -> std::path::PathBuf {
     f.home_path().join("profiles").join("agy-a")
 }
-
-// --- copied from tests/spec_review.rs: the MCP server -------------------------
 
 struct Server {
     child: Child,
@@ -184,8 +171,6 @@ impl Drop for Server {
     }
 }
 
-// --- this file's own helpers --------------------------------------------------
-
 fn standard() -> Fixture {
     let f = common::fixture();
     f.cmd().arg("init").assert().success();
@@ -214,7 +199,6 @@ fn start_cmd(
     c
 }
 
-/// `spec review start TASK --profile P --json` plus `extra`, exit 0.
 fn spec_start(
     f: &Fixture,
     task: &str,
@@ -229,7 +213,6 @@ fn spec_start(
     serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap()
 }
 
-/// `spec review start` that must fail; returns its stderr.
 fn spec_start_err(f: &Fixture, task: &str, profile: &str, extra: &[&str], envs: &[(&str, &str)]) -> String {
     let out = start_cmd(f, task, profile, "crash", extra, envs)
         .assert()
@@ -276,7 +259,6 @@ fn run_status(f: &Fixture, run: &str) -> String {
         .unwrap()
 }
 
-/// Polls every 250 ms, at most `secs`, until the run's status is `wanted`.
 fn wait_run_status(f: &Fixture, run: &str, wanted: &str, secs: u64) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
     loop {
@@ -293,7 +275,6 @@ fn wait_run_status(f: &Fixture, run: &str, wanted: &str, secs: u64) {
     }
 }
 
-/// The detail of the newest `status_change` event written on `run`.
 fn last_status_change_of_run(f: &Fixture, run: &str) -> Value {
     let detail: String = f
         .state_conn()
@@ -318,7 +299,6 @@ fn s(v: &Value) -> String {
     v.as_str().unwrap().to_string()
 }
 
-/// AGY-1: every event of `ty` on `run`, oldest first, through `events --json`.
 fn cli_events(f: &Fixture, task: &str, run: &str, ty: &str) -> Vec<Value> {
     let mut c = f.cmd();
     c.args(["events", "--since", "0", "--task", task, "--json"]);
@@ -331,8 +311,6 @@ fn cli_events(f: &Fixture, task: &str, run: &str, ty: &str) -> Vec<Value> {
         .map(|e| e["detail"].clone())
         .collect()
 }
-
-// --- the tests ----------------------------------------------------------------
 
 #[test]
 fn a_codex_spec_reviewer_approve_is_recorded_and_lets_the_task_dispatch() {
@@ -511,7 +489,6 @@ fn an_agy_spec_reviewer_answers_through_structured_output() {
         &["--model", "gemini-3.8-flash-high"],
         &[("FAKE_AGY_DATA_DIR", &data)],
     );
-    // AGY-1: `read_file` (agy 1.4.4) beside `view_file`; still no write or shell name
     assert_eq!(r["allowed_tools"], "read_file,view_file,list_dir,find_by_name,grep_search,finish,wait,wait_5_seconds");
     let run = s(&r["run_id"]);
     let w = wait_run(&f, &run);
@@ -521,9 +498,6 @@ fn an_agy_spec_reviewer_answers_through_structured_output() {
     let report: Value = serde_json::from_str(&std::fs::read_to_string(&report_path).unwrap()).unwrap();
     assert_eq!(report["verdict"], "APPROVE");
     assert_eq!(show_json(&f, &task)["approved"], true);
-    // AGY-1 (AC5): the fake spec reviewer's write and shell attempts are
-    // denied as known names, its `read_file` of the spec is not, and the
-    // verdict still comes through structured_output.
     let wt = PathBuf::from(s(&r["worktree"]));
     assert!(!wt.join("agy_reviewer_leak.txt").exists());
     assert!(!wt.join("agy_reviewer_leak2.txt").exists());
@@ -542,7 +516,6 @@ fn an_agy_spec_reviewer_answers_through_structured_output() {
     assert_eq!(policy["role"], "spec_reviewer", "{policy}");
     assert_eq!(policy["allowed_tools"], json!(["read_file", "view_file", "list_dir", "find_by_name", "grep_search", "finish", "wait", "wait_5_seconds"]), "{policy}");
 
-    // No structured_output: nothing to ingest.
     let g = standard();
     g.add_agy_profile("agy-a");
     let (task, _) = g.create_task(IMPORTANT);
@@ -653,11 +626,9 @@ fn spec_review_start_refuses_and_writes_nothing() {
     assert_eq!(before, 0);
     let events_before = f.events_of(&task).len();
 
-    // (a) a bad --effort
     let err = spec_start_err(&f, &task, "claude-a", &["--model", "haiku", "--effort", "banana"], &[]);
     assert!(err.contains("banana"), "{err}");
 
-    // (b) the task is pass, cancelled, accepted or running
     for status in ["pass", "cancelled", "accepted", "running"] {
         set_status(&f, &task, status);
         let err = spec_start_err(&f, &task, "claude-a", &["--model", "haiku"], &[]);
@@ -668,7 +639,6 @@ fn spec_review_start_refuses_and_writes_nothing() {
     }
     set_status(&f, &task, "queued");
 
-    // (c) inside a run
     let out = start_cmd(&f, &task, "claude-a", "crash", &["--model", "haiku"], &[])
         .env("THOTH_RUN_ID", "X")
         .assert()
@@ -679,11 +649,9 @@ fn spec_review_start_refuses_and_writes_nothing() {
     let err = String::from_utf8(out).unwrap();
     assert!(err.contains("refuses to run with THOTH_RUN_ID set"), "{err}");
 
-    // (d) no such profile
     let err = spec_start_err(&f, &task, "nope-a", &["--model", "haiku"], &[]);
     assert!(err.contains("no such profile: nope-a"), "{err}");
 
-    // (e) without --model nothing is picked (RJ-1): refused, naming --model
     let err = spec_start_err(&f, &task, "codex-a", &[], &[]);
     assert!(err.contains("--model") && err.contains("missing"), "{err}");
 
@@ -691,7 +659,6 @@ fn spec_review_start_refuses_and_writes_nothing() {
     assert_eq!(f.events_of(&task).len(), events_before);
     assert!(!spec_review_dir(&f, &task).exists());
 
-    // (f) a live run of the task
     let gate = f.home_path().join("gate");
     let gate_s = gate.display().to_string();
     let r = spec_start(
@@ -813,7 +780,6 @@ fn the_runner_sweep_removes_the_spec_review_worktree_when_the_task_is_cancelled(
     c.args(["cancel", &implementer, "--json"]);
     f.run_ok(c, "cancel");
     f.wait_for_task_status(&task, &["cancelled"], 60);
-    // The runner's sweep happens after the task is settled.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let spec_review_removal = || {
         event_rows(&f, &task, "worktree_removed")
@@ -824,8 +790,6 @@ fn the_runner_sweep_removes_the_spec_review_worktree_when_the_task_is_cancelled(
     while spec_review_removal().is_none() && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
-    // The worker worktree (a later run id) is removed after it, so the
-    // spec_review removal is the newest one of its kind, not of all.
     let removal = spec_review_removal().expect("no worktree_removed of kind spec_review");
     assert_eq!(removal["source"], "runner");
     assert_eq!(removal["kind"], "spec_review");
@@ -844,10 +808,6 @@ fn mcp_starts_a_spec_review_and_waits_for_it() {
 
     let list = srv.send(&json!({"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}));
     let tools = list["result"]["tools"].as_array().unwrap();
-    // thoth_review_confirm sits after thoth_review_start, one place before
-    // these.
-    // AUTO-1a: no hard-coded total (the pipeline tools were added); every
-    // tool is listed once and thoth_guide stays last.
     let unique: std::collections::BTreeSet<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(unique.len(), tools.len());
     assert_eq!(tools.last().unwrap()["name"], "thoth_guide");
@@ -867,8 +827,6 @@ fn mcp_starts_a_spec_review_and_waits_for_it() {
     assert_eq!(started["result"]["isError"], false, "{started}");
     let run = s(&started["result"]["structuredContent"]["run_id"]);
     assert!(!run.is_empty());
-    // thoth_task_create stores the spec object re-serialized, not IMPORTANT's
-    // bytes, so the fingerprint is of the bytes the task holds.
     let stored: String = f
         .state_conn()
         .query_row("SELECT spec FROM tasks WHERE task_id=?1", [&task], |r| r.get(0))
@@ -908,11 +866,6 @@ fn help_lists_spec_review_start() {
     assert!(start.contains("did not write the spec"), "{start}");
 }
 
-/// SR-4 (AC3): a review-mode run (no `--edit`) keeps its old behavior: its
-/// `spec_review` event and `show --json`'s `newest` carry `refused_edits`
-/// `[]`, and the human `show` has no refused line. Every command drops the
-/// inherited variables whose names hold KEY, TOKEN, SECRET or PASSWORD
-/// (names only) and reads Thoth through the CLI.
 #[test]
 fn sr4_a_review_mode_run_lists_no_refused_edits() {
     let f = common::fixture();
@@ -920,7 +873,6 @@ fn sr4_a_review_mode_run_lists_no_refused_edits() {
         let mut c = f.cmd();
         for (name, _) in std::env::vars_os() {
             let upper = name.to_string_lossy().to_ascii_uppercase();
-            // GITENV-1: with GIT_CONFIG_KEY_n the count and values go too, so git never sees a count without its keys
             if ["KEY", "TOKEN", "SECRET", "PASSWORD"].iter().any(|w| upper.contains(w)) || upper == "GIT_CONFIG_COUNT" || upper.starts_with("GIT_CONFIG_VALUE_") {
                 c.env_remove(&name);
             }

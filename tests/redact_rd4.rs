@@ -1,22 +1,13 @@
-//! RD-4: the five holes of the final review. Diagnostics on stderr, JSON
-//! object keys, worker variables that copy a known value under another name,
-//! and human lines cut before they were masked. Every fake secret is built by
-//! concatenation, so no full key format appears in this file; only variable
-//! names are ever read from the test process's environment.
-
 mod common;
 
 use common::Fixture;
 use serde_json::{json, Value};
 use std::path::Path;
 
-/// A github-format token.
 fn token() -> String {
     format!("{}{}", ["gh", "p_"].concat(), "Dummy0123Dummy0123Dummy0123Dummy0123")
 }
 
-/// Values in none of the seven formats, at least 40 characters, not starting
-/// with x and not all digits; all three differ.
 fn v() -> String {
     ["dummy", "Rd4Opaque", "Value0123456789", "abcdefghijKLMNOP"].concat()
 }
@@ -29,13 +20,10 @@ fn v3() -> String {
     ["dummy", "Rd4Plain", "Value0123456789", "GHIJKLMNOPQRSTUVW"].concat()
 }
 
-/// `f.cmd()` without any variable of the test process whose name holds KEY,
-/// TOKEN, SECRET or PASSWORD (names only), so the host's values take no part.
 fn clean(f: &Fixture) -> assert_cmd::Command {
     let mut c = f.cmd();
     for (name, _) in std::env::vars_os() {
         let upper = name.to_string_lossy().to_ascii_uppercase();
-        // GITENV-1: with GIT_CONFIG_KEY_n the count and values go too, so git never sees a count without its keys
         if ["KEY", "TOKEN", "SECRET", "PASSWORD"].iter().any(|w| upper.contains(w)) || upper == "GIT_CONFIG_COUNT" || upper.starts_with("GIT_CONFIG_VALUE_") {
             c.env_remove(&name);
         }
@@ -43,7 +31,6 @@ fn clean(f: &Fixture) -> assert_cmd::Command {
     c
 }
 
-/// `clean` with `RD4_TEST_TOKEN=V`.
 fn with_v(f: &Fixture) -> assert_cmd::Command {
     let mut c = clean(f);
     c.env("RD4_TEST_TOKEN", v());
@@ -59,7 +46,6 @@ fn run(mut c: assert_cmd::Command) -> (Option<i32>, String, String) {
     )
 }
 
-/// stdout of a command that must exit 0.
 fn ok(c: assert_cmd::Command, what: &str) -> String {
     let (code, out, err) = run(c);
     assert_eq!(code, Some(0), "{what}: {err}");
@@ -70,7 +56,6 @@ fn ok_json(c: assert_cmd::Command, what: &str) -> Value {
     serde_json::from_str(ok(c, what).trim()).unwrap()
 }
 
-/// `text` holds no `n`-character piece of `secret` from `from` on.
 fn no_piece(text: &str, secret: &str, from: usize, n: usize) {
     assert!(!text.contains(secret), "the whole secret is in the output");
     let tail = &secret[from..];
@@ -79,7 +64,6 @@ fn no_piece(text: &str, secret: &str, from: usize, n: usize) {
     }
 }
 
-/// init and a claude profile, every command through `clean`.
 fn setup(f: &Fixture) {
     let mut c = clean(f);
     c.arg("init");
@@ -98,7 +82,6 @@ fn write_spec(f: &Fixture, name: &str, spec: &str) -> std::path::PathBuf {
     p
 }
 
-/// `task create -f SPEC --json` through `clean`; the task id.
 fn create(f: &Fixture, spec: &str) -> String {
     let p = write_spec(f, "spec.json", spec);
     let mut c = clean(f);
@@ -125,16 +108,12 @@ fn wait_run(f: &Fixture, run_id: &str) -> Value {
     ok_json(c, "wait --run")
 }
 
-/// A two-criterion spec with an extra `metadata` object, written as raw text.
 fn spec_with_metadata(metadata: &str) -> String {
     format!(
         r#"{{"goal":"say hello twice","acceptance_criteria":["AC1: prints hello","AC2: exits zero"],"constraints":[],"non_goals":[],"excluded_alternatives":[],"risk":"normal","metadata":{metadata}}}"#
     )
 }
 
-// --- AC1: stderr ------------------------------------------------------------
-
-/// AC1 (a): a token passed as an extra argument is masked in the parse error.
 #[test]
 fn rd4_a_parse_error_masks_a_token_argument() {
     let f = common::fixture();
@@ -147,7 +126,6 @@ fn rd4_a_parse_error_masks_a_token_argument() {
     no_piece(&err, &t, 4, 16);
 }
 
-/// AC1 (b): a known value passed as an argument is masked by its name.
 #[test]
 fn rd4_a_parse_error_masks_a_known_value_argument() {
     let f = common::fixture();
@@ -159,7 +137,6 @@ fn rd4_a_parse_error_masks_a_known_value_argument() {
     assert!(!err.contains(&v()[..8]), "{err}");
 }
 
-/// AC1 (c): with nothing to mask the parse error is as it was.
 #[test]
 fn rd4_a_parse_error_without_a_secret_is_unchanged() {
     let f = common::fixture();
@@ -171,10 +148,6 @@ fn rd4_a_parse_error_without_a_secret_is_unchanged() {
     assert!(!err.contains("[redacted:"), "{err}");
 }
 
-// --- AC2: object keys ---------------------------------------------------------
-
-/// AC2 (i): a key spelled with a `\u` escape is still refused, by create and
-/// by update-spec, and nothing is stored.
 #[test]
 fn rd4_a_secret_in_an_object_key_is_refused() {
     let f = common::fixture();
@@ -217,7 +190,6 @@ fn rd4_a_secret_in_an_object_key_is_refused() {
     assert_eq!(event_count(&f, &task), events_before, "an event was written");
 }
 
-/// AC2 (ii): a key stored before its value became known leaves masked.
 #[test]
 fn rd4_a_known_value_in_a_stored_key_is_masked_on_output() {
     let f = common::fixture();
@@ -248,9 +220,6 @@ fn rd4_a_known_value_in_a_stored_key_is_masked_on_output() {
     assert_eq!(masked, renamed, "something besides the key changed");
 }
 
-// --- AC3: worker environment ------------------------------------------------------
-
-/// Each line of a `FAKE_ENV_LOG` file: the names one launch saw.
 fn names(path: &Path) -> Vec<Vec<String>> {
     let launches: Vec<Vec<String>> = std::fs::read_to_string(path)
         .unwrap_or_default()
@@ -265,8 +234,6 @@ fn names(path: &Path) -> Vec<Vec<String>> {
     launches
 }
 
-/// AC3 (a)-(c): copies of a known value are taken away whatever their name,
-/// a variable that only contains one (PATH) and an unknown value stay.
 #[test]
 fn rd4_worker_loses_aliases_of_known_values() {
     let f = common::fixture();
@@ -300,9 +267,6 @@ fn rd4_worker_loses_aliases_of_known_values() {
     }
 }
 
-// --- AC4: masked before cut -------------------------------------------------------
-
-/// AC4 (a): a source quote is masked whole before `task result` cuts it.
 #[test]
 fn rd4_task_result_masks_a_quote_before_cutting_it() {
     let f = common::fixture();
@@ -310,8 +274,6 @@ fn rd4_task_result_masks_a_quote_before_cutting_it() {
     let spec = r#"{"goal":"find out how the uploader retries","acceptance_criteria":["AC1: the report is written"],"constraints":[],"non_goals":[],"excluded_alternatives":[],"risk":"low","checks":[],"task_type":"research"}"#;
     let task = create(&f, spec);
     let quote = format!("{} {}", "x".repeat(99), v());
-    // research_ok gives the rest to its second research claim, which must
-    // have a source too, so a plain second one is added
     let sources = json!([
         {"url": "https://example.invalid/rd4", "quote": quote},
         {"url": "https://example.invalid/plain", "quote": "plain quote"},
@@ -337,8 +299,6 @@ fn rd4_task_result_masks_a_quote_before_cutting_it() {
     assert!(!out.contains("[redacted:"), "{out}");
 }
 
-/// AC4 (b): an edit's `after` is masked whole before `spec review show`
-/// cuts it.
 #[test]
 fn rd4_spec_review_show_masks_an_edit_before_cutting_it() {
     let f = common::fixture();

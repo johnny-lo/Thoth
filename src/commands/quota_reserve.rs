@@ -1,20 +1,9 @@
-//! SMALL-9a: the quota reserve the user sets (`quota-reserve-percent`). With
-//! N above 0, an account whose deciding quota window has used at least 100
-//! minus N percent and has not reset is marked by `recommend`
-//! (`reserve_blocked`) and refused by every launch command. Both read the
-//! stored readings through `usage::ranked_candidates` and decide with
-//! `blocking_window`, so they agree; nothing here refreshes quota. Thoth
-//! still picks no account (RJ-1): the human sets the number, and only a
-//! missing reading lets a launch through, with a note.
-
 use crate::commands::usage::{self, RankedCandidate, Window};
 use anyhow::{bail, Result};
 
-/// The deciding window that holds an account back.
 #[derive(Clone, Debug)]
 pub(crate) struct Block {
     pub(crate) percent: u64,
-    /// The window name, with the quota group for antigravity.
     pub(crate) label: String,
     pub(crate) used: f64,
     pub(crate) observed_at: String,
@@ -26,7 +15,6 @@ impl Block {
         100 - self.percent
     }
 
-    /// The candidate's `reasons` entry.
     pub(crate) fn reason(&self) -> String {
         format!(
             "held back by quota-reserve-percent {}: {} is {}% used (observed at {}), at least {}% and not reset",
@@ -38,7 +26,6 @@ impl Block {
         )
     }
 
-    /// A launch's refusal.
     fn refusal(&self, profile_id: &str, role: &str, task_id: &str) -> String {
         let resets = self.resets_at.as_deref().unwrap_or("unknown");
         format!(
@@ -52,10 +39,6 @@ impl Block {
     }
 }
 
-/// The fullest of the deciding windows `decision` that is at or above
-/// 100 minus `percent` and has not reset (an unknown reset time counts as not
-/// reset, as for `exhausted`), whatever the reading's age; `None` when
-/// `percent` is 0 or no window is that full.
 pub(crate) fn blocking_window(decision: &[Window], percent: u64) -> Option<Block> {
     if percent == 0 {
         return None;
@@ -77,12 +60,6 @@ pub(crate) fn blocking_window(decision: &[Window], percent: u64) -> Option<Block
     })
 }
 
-/// The reserve check of one launch on `profile_id`, given the ranking the
-/// launch already read for its task and model: `Err` is the refusal, which
-/// the caller returns before it writes anything; `Ok(Some(note))` lets the
-/// launch go ahead with a warning, because the deciding windows are empty
-/// (no reading, or every window already reset) or the facts could not be
-/// read; `Ok(None)` when the reserve is off or the account is below it.
 pub(crate) fn launch_gate(
     percent: u64,
     profile_id: &str,
@@ -130,13 +107,8 @@ mod tests {
     use super::*;
     use crate::config::Paths;
 
-    // The other reserve scenarios are CLI tests in tests/quota_reserve.rs;
-    // only an unreadable ranking cannot be built there without opening the
-    // database.
     #[test]
     fn unreadable_quota_facts_let_the_launch_go_ahead_with_the_note() {
-        // A state directory with no global database: the ranking's read of
-        // the quota facts fails for real.
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::from_root(dir.path().join("missing-home"));
         let ranked = crate::commands::usage::ranked_candidates(&paths, "implementer", Some("T1"), Some("m"));

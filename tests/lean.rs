@@ -1,11 +1,3 @@
-//! LEAN-1: Thoth works a delivery's protected changes out from its diff (no
-//! per-file declaration, no rule 6 refusal), finds changed inline Rust test
-//! regions (`inline_test`), keeps the commander's approval and the review
-//! gate, slims the worker prompt, and refuses low/normal specs over 20,480
-//! bytes. Everything is observed through the CLI: `--json` output, events,
-//! evidence and the files a run leaves (prompt.txt). Fake workers only, in a
-//! temporary THOTH_HOME and repo.
-
 mod common;
 
 use common::Fixture;
@@ -15,16 +7,10 @@ use std::path::{Path, PathBuf};
 const REASON: &str = "lean fixture: fake worker in a temporary repo";
 const SPEC_NORMAL: &str = r#"{"goal":"say hello","acceptance_criteria":["AC1: prints hello"],"constraints":[],"non_goals":[],"excluded_alternatives":[],"risk":"normal"}"#;
 
-// --- running thoth ------------------------------------------------------------
-
-/// `f.cmd()` without any inherited variable whose name holds KEY, TOKEN,
-/// SECRET or PASSWORD (names only are read), and without the two benchmark
-/// keys.
 fn cmd(f: &Fixture) -> assert_cmd::Command {
     let mut c = f.cmd();
     for name in std::env::vars_os().map(|(name, _)| name) {
         let upper = name.to_string_lossy().to_uppercase();
-        // GITENV-1: with GIT_CONFIG_KEY_n the count and values go too, so git never sees a count without its keys
         if ["KEY", "TOKEN", "SECRET", "PASSWORD"].iter().any(|w| upper.contains(w)) || upper == "GIT_CONFIG_COUNT" || upper.starts_with("GIT_CONFIG_VALUE_") {
             c.env_remove(&name);
         }
@@ -59,7 +45,6 @@ fn exec(f: &Fixture, args: &[&str], envs: &[(&str, &str)]) -> Out {
     }
 }
 
-/// Runs `args`, which must exit 0, and returns its stdout as JSON.
 fn ok(f: &Fixture, args: &[&str], envs: &[(&str, &str)]) -> Value {
     let mut c = cmd(f);
     for (k, v) in envs {
@@ -80,10 +65,6 @@ fn write_home_file(f: &Fixture, name: &str, body: &[u8]) -> String {
     p.display().to_string()
 }
 
-// --- fixtures ---------------------------------------------------------------------
-
-/// An initialised repo whose line ends git keeps as written, with two Claude
-/// profiles.
 fn initialised() -> Fixture {
     let f = common::fixture();
     common::git(&f.repo_path(), &["config", "core.autocrlf", "false"]);
@@ -106,7 +87,6 @@ fn add_profile(f: &Fixture, id: &str, provider: &str, harness: &str) -> PathBuf 
     cfg
 }
 
-/// Writes `files` into the main repo and commits them.
 fn commit_files(f: &Fixture, files: &[(&str, &[u8])], msg: &str) {
     let repo = f.repo_path();
     for (path, body) in files {
@@ -118,15 +98,12 @@ fn commit_files(f: &Fixture, files: &[(&str, &[u8])], msg: &str) {
     common::git(&repo, &["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", msg]);
 }
 
-/// `task create` of `spec`: (task, base commit).
 fn create(f: &Fixture, spec: &str) -> (String, String) {
     let file = write_home_file(f, "spec.json", spec.as_bytes());
     let v = ok(f, &["task", "create", "--title", "lean", "-f", &file, "--json"], &[]);
     (s(&v["task_id"]), s(&v["base_commit"]))
 }
 
-/// The plan file `FAKE_EDIT_PLAN` names: `write` (`text` or `hex`),
-/// `delete`, `gitlink`.
 fn plan_file(f: &Fixture, name: &str, plan: &Value) -> String {
     write_home_file(f, name, plan.to_string().as_bytes())
 }
@@ -135,7 +112,6 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// `dispatch` of the fake Claude worker's `scenario`, with the plan, if any.
 fn dispatch(f: &Fixture, task: &str, scenario: &str, plan: Option<&str>) -> Value {
     let mut envs = vec![("FAKE_SCENARIO", scenario), ("FAKE_TASK_ID", task)];
     if let Some(p) = plan {
@@ -148,7 +124,6 @@ fn dispatch(f: &Fixture, task: &str, scenario: &str, plan: Option<&str>) -> Valu
     )
 }
 
-/// `wait TASK --json`'s status.
 fn wait(f: &Fixture, task: &str) -> String {
     s(&ok(f, &["wait", task, "--timeout", "180s", "--json"], &[])["status"])
 }
@@ -165,7 +140,6 @@ fn run_events(f: &Fixture, task: &str, run: &str, ty: &str) -> Vec<Value> {
     events(f, task).into_iter().filter(|e| e["run_id"] == run && e["type"] == ty).collect()
 }
 
-/// The `detail` of a run's newest diff evidence, from `evidence list`.
 fn diff_detail(f: &Fixture, task: &str, run: &str) -> Value {
     ok(f, &["evidence", "list", task, "--json"], &[])["evidence"]
         .as_array()
@@ -186,7 +160,6 @@ fn runs(f: &Fixture, task: &str) -> Vec<Value> {
     ok(f, &["status", task, "--json"], &[])["runs"].as_array().unwrap().clone()
 }
 
-/// prompt.txt of a run, found through `status TASK --json`'s `runs[].run_dir`.
 fn prompt_of(f: &Fixture, task: &str, run: &str) -> String {
     let row = runs(f, task)
         .into_iter()
@@ -204,15 +177,10 @@ fn first_command_code(f: &Fixture, task: &str) -> String {
         .expect("a command evidence row")["code"])
 }
 
-// --- AC1 and AC3: the list without declarations, and the commander's approval ---
-
 const KEEP_TEST: &str = "#[test]\nfn keep() { assert!(true); }\n";
 const GONE_TEST: &str = "#[test]\nfn gone() { assert!(true); }\n";
 const INLINE_BASE: &str = "pub fn one() -> u8 {\n    1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn one_is_one() {\n        assert_eq!(super::one(), 1);\n    }\n}\n";
 
-/// A normal-risk task whose fake worker modifies an existing test, deletes
-/// another, modifies a check input, adds a check-word file and changes an
-/// inline test region, and declares none of it. Returns (task, run).
 fn undeclared_candidate(f: &Fixture) -> (String, String) {
     commit_files(
         f,
@@ -252,15 +220,12 @@ fn ac1_expected() -> Value {
     ])
 }
 
-/// AC1 (dispatch), AC3: in_review with no declaration; the list is complete
-/// and sorted; the gate and the approval work on it, inline_test included.
 #[test]
 fn an_undeclared_delivery_is_in_review_and_waits_for_the_commanders_approval() {
     let f = initialised();
     let (task, run) = undeclared_candidate(&f);
     assert_eq!(wait(&f, &task), "in_review", "{}", f.explain_task(&task));
 
-    // AC1: the diff evidence lists every attributed path, sorted, kinds kept
     let detail = diff_detail(&f, &task, &run);
     assert_eq!(detail["protected_changes"], ac1_expected(), "{detail:#}");
     assert_eq!(detail["inline_test_errors"], json!([]));
@@ -271,12 +236,10 @@ fn an_undeclared_delivery_is_in_review_and_waits_for_the_commanders_approval() {
         "no rule 6"
     );
 
-    // AC1: no claims were made up for the worker
     let result = ok(&f, &["task", "result", &task, "--run", &run, "--json"], &[]);
     let kinds: Vec<String> = result["claims"].as_array().unwrap().iter().map(|c| s(&c["kind"])).collect();
     assert_eq!(kinds, ["test_result", "completion"], "{result:#}");
 
-    // AC3: the packet, both formats, without any claim
     let packet = ok(&f, &["review", "packet", &task, "--json"], &[]);
     let listed: Vec<Value> = packet["protected_changes"]
         .as_array()
@@ -301,7 +264,6 @@ fn an_undeclared_delivery_is_in_review_and_waits_for_the_commanders_approval() {
         assert!(section.contains(line), "{line}\n{section}");
     }
 
-    // AC3: review start and a PASS record wait for the commander
     let review_args = [
         "review", "start", &task, "--profile", "claude-a", "--model", "haiku", "--effort", "medium",
         "--reason", REASON, "--json",
@@ -328,7 +290,6 @@ fn an_undeclared_delivery_is_in_review_and_waits_for_the_commanders_approval() {
     assert!(o.stderr.contains("src/inline.rs (modified, inline_test)"), "{}", o.stderr);
     assert_eq!(s(&ok(&f, &["status", &task, "--json"], &[])["status"]), "in_review");
 
-    // AC3: the approval takes the inline test with the others
     let v = ok(&f, &["checks", "approve", "--run", &run, "--reason", "R-lean", "--json"], &[]);
     assert_eq!(
         v["protected_approved"],
@@ -347,7 +308,6 @@ fn an_undeclared_delivery_is_in_review_and_waits_for_the_commanders_approval() {
         "{approved:?}"
     );
 
-    // AC3: the retry passes the gate; the reviewer's prompt has the same list
     let started = ok(&f, &review_args, &review_env);
     let reviewer = s(&started["run_id"]);
     ok(&f, &["wait", "--run", &reviewer, "--timeout", "180s", "--json"], &[]);
@@ -364,9 +324,6 @@ fn an_undeclared_delivery_is_in_review_and_waits_for_the_commanders_approval() {
     assert_eq!(ok(&f, &["status", &task, "--json"], &[])["status"], "pass");
 }
 
-/// AC1 (submit), AC4's reference-only key: `submit` of a finished run takes
-/// a delivery without per-file claims, keeps an optional, incomplete one as
-/// written, and still refuses a citation of evidence that does not exist.
 #[test]
 fn submit_takes_a_delivery_without_per_file_claims_and_keeps_other_rules() {
     let f = initialised();
@@ -385,7 +342,6 @@ fn submit_takes_a_delivery_without_per_file_claims_and_keeps_other_rules() {
     let result = ok(&f, &["task", "result", &task, "--run", &run, "--json"], &[]);
     assert_eq!(result["claims"], json!([{"kind": "test_result", "text": "suite green again", "evidence": [code], "sources": []}]));
 
-    // an optional claim naming one of the five files: accepted and kept
     let partial = json!({
         "task_id": task, "status": "completed", "summary": "with one optional note",
         "claims": [
@@ -400,7 +356,6 @@ fn submit_takes_a_delivery_without_per_file_claims_and_keeps_other_rules() {
     let texts: Vec<String> = result["claims"].as_array().unwrap().iter().map(|c| s(&c["text"])).collect();
     assert_eq!(texts, ["suite green again", "tests/keep_test.rs: AC1 needed the stricter assertion"]);
 
-    // other validation is unchanged: a code that is not evidence is rule 3
     let bad = json!({
         "task_id": task, "status": "completed", "summary": "cites nothing real",
         "claims": [{"kind": "test_result", "text": "green", "evidence": ["E999"]}],
@@ -413,8 +368,6 @@ fn submit_takes_a_delivery_without_per_file_claims_and_keeps_other_rules() {
     assert_eq!(invalid.last().unwrap()["detail"]["rule"], 3, "{invalid:?}");
     assert!(!invalid.iter().any(|e| e["detail"]["rule"] == 6), "{invalid:?}");
 }
-
-// --- AC2: inline test regions ---------------------------------------------------
 
 const REGION: &str = "pub fn a() -> u8 {\n    1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn a_is_one() {\n        assert_eq!(super::a(), 1);\n    }\n}\n";
 const TWO_TESTS: &str = "pub fn a() {}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn first() {\n        assert!(1 < 2);\n    }\n\n    #[test]\n    fn second() {\n        assert!(2 < 3);\n    }\n}\n";
@@ -429,7 +382,6 @@ const TRAILING: &str = "#[inline] // only the test calls this\nfn a() {}\n\n#[de
 const CFG_FN: &str = "#[cfg(test)]\nfn helper() -> u8 {\n    1\n}\n";
 const ADDED_TEST: &str = "    #[test]\n    fn added() {\n        assert!(true);\n    }\n";
 
-/// `REGION` with an extra test appended inside its module.
 fn region_with_extra(base: &str) -> String {
     let at = base.rfind("}\n").unwrap();
     format!("{}{ADDED_TEST}{}", &base[..at], &base[at..])
@@ -439,7 +391,6 @@ fn crlf(text: &str) -> String {
     text.replace('\n', "\r\n")
 }
 
-/// Non-UTF-8 bytes in the production half and inside the region.
 fn legacy_bytes(test_line: &str) -> Vec<u8> {
     let mut b: Vec<u8> = b"pub fn g() {}\n// caf\xe9\n\n#[cfg(test)]\nmod tests {\n    // \xff legacy\n".to_vec();
     b.extend_from_slice(test_line.as_bytes());
@@ -447,13 +398,11 @@ fn legacy_bytes(test_line: &str) -> Vec<u8> {
     b
 }
 
-/// AC2: every inline case the spec names, in one candidate.
 #[test]
 fn inline_test_regions_are_listed_only_when_existing_test_lines_change() {
     let f = initialised();
     let legacy = legacy_bytes("    #[test]\n    fn g() {\n        super::g();\n    }\n");
     let base: Vec<(&str, Vec<u8>)> = vec![
-        // not listed
         ("src/prod_edit.rs", REGION.into()),
         ("src/add_tests.rs", REGION.into()),
         ("src/first_region.rs", "pub fn b() {}\n".into()),
@@ -462,7 +411,6 @@ fn inline_test_regions_are_listed_only_when_existing_test_lines_change() {
         ("src/cfg_fn.rs", CFG_FN.into()),
         ("src/crlf_insert.rs", crlf(REGION).into_bytes()),
         ("src/legacy_insert.rs", legacy.clone()),
-        // listed
         ("src/change_line.rs", REGION.into()),
         ("src/delete_one.rs", TWO_TESTS.into()),
         ("src/reorder.rs", TWO_TESTS.into()),
@@ -527,15 +475,12 @@ fn inline_test_regions_are_listed_only_when_existing_test_lines_change() {
         "{detail:#}"
     );
     assert_eq!(detail["inline_test_errors"], json!([]), "{detail:#}");
-    // every file of the plan was really in the diff, so the misses are misses
     let changed: Vec<String> = detail["files_changed"].as_array().unwrap().iter().map(s).collect();
     for p in ["src/prod_edit.rs", "src/add_tests.rs", "src/first_region.rs", "src/new_file.rs", "src/near_misses.rs", "src/trailing.rs", "src/cfg_fn.rs", "src/crlf_insert.rs", "src/legacy_insert.rs"] {
         assert!(changed.iter().any(|c| c == p), "{p} not in the diff: {changed:?}");
     }
 }
 
-/// AC2: a file whose content cannot be read at the candidate (it became a
-/// gitlink) is listed as inline_test and explained in inline_test_errors.
 #[test]
 fn an_unreadable_rust_file_is_listed_and_explained() {
     let f = initialised();
@@ -552,10 +497,6 @@ fn an_unreadable_rust_file_is_listed_and_explained() {
     assert!(s(&errors[0]["error"]).contains("at the candidate"), "{errors:?}");
 }
 
-/// AC3: across a reroute, the list is counted from the task's base: an
-/// inline change an earlier run made still counts, a file the task added
-/// stays new, and a change main brought in through a merge is not the
-/// task's; `integration_tip` names the tip used.
 #[test]
 fn inline_changes_follow_the_tasks_base_across_a_reroute_and_a_merge_of_main() {
     let f = initialised();
@@ -567,8 +508,6 @@ fn inline_changes_follow_the_tasks_base_across_a_reroute_and_a_merge_of_main() {
     let (task, base) = create(&f, SPEC_NORMAL);
     let changed_assert = REGION.replace("assert_eq!(super::a(), 1);", "assert_eq!(super::a(), 2);");
 
-    // run 1 changes src/x.rs's test and adds src/fresh.rs; its result cites a
-    // code that does not exist, so it is unverified
     let plan1 = plan_file(
         &f,
         "plan-r1.json",
@@ -579,13 +518,11 @@ fn inline_changes_follow_the_tasks_base_across_a_reroute_and_a_merge_of_main() {
     assert_eq!(wait(&f, &task), "unverified");
     assert_eq!(diff_detail(&f, &task, &run1)["protected_changes"], entries(&[("src/x.rs", "modified", "inline_test")]));
 
-    // main changes src/tipped.rs's test; the worktree merges main
     commit_files(&f, &[("src/tipped.rs", changed_assert.as_bytes())], "main changes a test");
     let tip = common::git(&f.repo_path(), &["rev-parse", "HEAD"]);
     let wt = PathBuf::from(s(&d1["worktree"]));
     common::git(&wt, &["-c", "user.email=t@example.com", "-c", "user.name=t", "merge", "--no-edit", "main"]);
 
-    // run 2, the reroute, changes the test of the file the task added
     let plan2 = plan_file(&f, "plan-r2.json", &json!({"write": [{"path": "src/fresh.rs", "text": changed_assert}]}));
     let d2 = dispatch(&f, &task, "hooks", Some(&plan2));
     assert_eq!(d2["worktree_reused"], true, "{d2}");
@@ -595,15 +532,11 @@ fn inline_changes_follow_the_tasks_base_across_a_reroute_and_a_merge_of_main() {
     assert_eq!(detail["protected_base"], base.as_str());
     assert_eq!(detail["integration_tip"], tip.as_str());
     assert_eq!(detail["protected_changes"], entries(&[("src/x.rs", "modified", "inline_test")]), "{detail:#}");
-    // src/tipped.rs differs from the base, so leaving it out was the tip's
-    // doing; SMALL-9c: the diff itself leaves it out too and says so
     let changed: Vec<String> = detail["files_changed"].as_array().unwrap().iter().map(s).collect();
     assert!(!changed.iter().any(|c| c == "src/tipped.rs"), "{changed:?}");
     assert_eq!(detail["integrated_files"], json!(["src/tipped.rs"]), "{detail:#}");
     assert_eq!(detail["diff_from_rule"], "merge_base", "{detail:#}");
 }
-
-// --- AC4: the worker prompt -------------------------------------------------------
 
 fn assert_lean_worker_prompt(who: &str, p: &str) {
     let at = p.find("\n## Protected files\n").unwrap_or_else(|| panic!("{who}: no section\n{p}"));
@@ -627,12 +560,10 @@ fn assert_lean_worker_prompt(who: &str, p: &str) {
         p.contains("In the summary, say what you intended, its limitations and the decisions you made. Do not reproduce file lists, command logs, exit codes or usage: Thoth already records them."),
         "{who}: {p}"
     );
-    // kept: the evidence contract and the checks section
     assert!(p.contains("MUST cite at least one code from that file"), "{who}");
     assert!(p.contains("## Checks the control plane will re-run"), "{who}");
 }
 
-/// AC4: the prompt.txt of a fake Claude, codex and antigravity worker.
 #[test]
 fn every_worker_prompt_drops_the_per_file_duty_and_explains_the_recording() {
     let f = initialised();
@@ -657,7 +588,6 @@ fn every_worker_prompt_drops_the_per_file_duty_and_explains_the_recording() {
         assert_lean_worker_prompt(profile, &prompt_of(&f, &task, &run));
     }
 
-    // a research task keeps its source instructions
     let research = r#"{"goal":"find out","acceptance_criteria":["AC1: says where"],"risk":"normal","task_type":"research"}"#;
     let (task, _) = create(&f, research);
     let d = ok(
@@ -671,9 +601,6 @@ fn every_worker_prompt_drops_the_per_file_duty_and_explains_the_recording() {
     assert_lean_worker_prompt("claude research", &p);
 }
 
-// --- AC5: the risk-sensitive size limit -------------------------------------------
-
-/// A valid spec of exactly `bytes` bytes, with `risk` when given.
 fn sized(bytes: usize, risk: Option<&str>) -> String {
     let make = |pad: &str| {
         let mut v = json!({"goal": "g", "acceptance_criteria": ["AC1: x"], "constraints": [pad]});
@@ -698,7 +625,6 @@ fn lint(f: &Fixture, body: &str) -> (i32, Value) {
     (o.code, o.json())
 }
 
-/// AC5: `spec lint` at the four sizes, every risk, and invalid JSON.
 #[test]
 fn spec_lint_size_rules_follow_the_risk() {
     let f = initialised();
@@ -710,7 +636,9 @@ fn spec_lint_size_rules_follow_the_risk() {
             let (errors, warnings) = (rules(&v, "errors"), rules(&v, "warnings"));
             match bytes {
                 20_480 => {
-                    assert_eq!((code, errors.len(), warnings.len()), (0, 0, 0), "{label}");
+                    assert!(errors.is_empty(), "{label}");
+                    assert_eq!(warnings, ["spec_warn_bytes"], "{label}");
+                    assert_eq!(code, 0, "{label}");
                 }
                 40_961 => {
                     assert_eq!(errors, ["too_large"], "{label}");
@@ -734,7 +662,6 @@ fn spec_lint_size_rules_follow_the_risk() {
             }
         }
     }
-    // invalid JSON: no readable risk, so normal
     for (bytes, expected) in [
         (20_480, vec!["invalid_spec"]),
         (20_481, vec!["large", "invalid_spec"]),
@@ -749,9 +676,6 @@ fn spec_lint_size_rules_follow_the_risk() {
     }
 }
 
-/// AC5: `task create` and `task update-spec` refuse a 21KB normal spec and
-/// write nothing; the same content at important risk is created, with the
-/// warning.
 #[test]
 fn task_create_and_update_spec_refuse_a_large_normal_spec() {
     let f = initialised();
@@ -784,14 +708,10 @@ fn task_create_and_update_spec_refuse_a_large_normal_spec() {
     assert_eq!(events(&f, &task), task_events_before);
 }
 
-/// What a refused launch must leave unchanged.
 fn snapshot(f: &Fixture, task: &str) -> (Value, Vec<Value>, Vec<Value>) {
     (ok(f, &["task", "show", task, "--json"], &[]), events(f, task), runs(f, task))
 }
 
-/// AC5: spec review start (with and without --edit) lints the stored spec,
-/// and confirm lints the proposed one; a blocking `large` starts no run and
-/// replaces no spec.
 #[test]
 fn spec_review_start_and_confirm_refuse_a_stored_large_normal_spec() {
     let f = initialised();
@@ -805,9 +725,6 @@ fn spec_review_start_and_confirm_refuse_a_stored_large_normal_spec() {
         args.into_iter().map(str::to_string).collect::<Vec<String>>()
     };
 
-    // a spec stored before LEAN-1 (21KB at normal risk was only warned about):
-    // the debug-only lint switch, for this one command, lets `task create`
-    // store it
     let file = write_home_file(&f, "stored-big.json", big.as_bytes());
     let v = ok(
         &f,
@@ -826,11 +743,7 @@ fn spec_review_start_and_confirm_refuse_a_stored_large_normal_spec() {
         assert_eq!(snapshot(&f, &task), before, "{extra:?}");
     }
 
-    // confirm: an edit review of a small normal spec, whose proposed spec is
-    // then one stored before LEAN-1
     let (task, _) = create(&f, r#"{"goal":"guard the ledger","acceptance_criteria":["AC1: rejects a double spend"],"constraints":["no new crate"],"non_goals":["rewriting the transport"],"excluded_alternatives":[],"risk":"normal"}"#);
-    // the edit review proposes a 21KB constraint: a proposed spec stored before
-    // LEAN-1, made with the debug-only lint switch for this one command
     let doc = json!({
         "verdict": "REVISE",
         "criteria": [{"id": "AC1", "verdict": "ok", "findings": []}],

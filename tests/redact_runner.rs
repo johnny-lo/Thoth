@@ -1,17 +1,9 @@
-//! RD-1 (RD-1c): what the runner and dispatch hand a worker or reviewer -
-//! the prompt, a spec reviewer's input files and the handoff file - leaves
-//! masked, and a spec edit that copies a mask marker back is refused. Every
-//! fake secret is built by concatenation, so no full key format appears in
-//! this file.
-
 mod common;
 
 use common::Fixture;
 use std::path::PathBuf;
 
-/// The exact value the tests put in `RD_TEST_TOKEN`, on single commands only.
 const RD_VALUE: &str = "dummy-rd-env-secret-1";
-/// The exact value the tests put in `RD_TEST_PASSWORD`: it needs JSON escapes.
 const RD_PASSWORD: &str = "dummy&<pass\"word\\1";
 const ALNUM36: &str = "dummyDUMMY0123456789dummyDUMMY012345";
 const CODEX_MODEL: &str = "gpt-5.6-luna";
@@ -24,19 +16,14 @@ fn openai_key() -> String {
     format!("{}{}", ["s", "k-"].concat(), "dummyproj0123456789dummy")
 }
 
-/// A private key BEGIN line with no END line after it.
 fn key_header() -> String {
     ["-----BEGIN ", "RSA PRIVATE KEY-----"].concat()
 }
 
-/// `f.cmd()` without any variable of the test process whose name holds KEY,
-/// TOKEN, SECRET or PASSWORD (only the names are read), so the host's own
-/// values never take part.
 fn clean(f: &Fixture) -> assert_cmd::Command {
     let mut c = f.cmd();
     for (name, _) in std::env::vars_os() {
         let upper = name.to_string_lossy().to_ascii_uppercase();
-        // GITENV-1: with GIT_CONFIG_KEY_n the count and values go too, so git never sees a count without its keys
         if ["KEY", "TOKEN", "SECRET", "PASSWORD"].iter().any(|w| upper.contains(w)) || upper == "GIT_CONFIG_COUNT" || upper.starts_with("GIT_CONFIG_VALUE_") {
             c.env_remove(&name);
         }
@@ -44,8 +31,6 @@ fn clean(f: &Fixture) -> assert_cmd::Command {
     c
 }
 
-/// init, a claude profile, a two-criterion task, and the `hooks` fake
-/// worker's candidate at in_review. Returns (task_id, implementer run_id).
 fn candidate(f: &Fixture) -> (String, String) {
     clean(f).arg("init").assert().success();
     f.add_profile("claude-b");
@@ -74,8 +59,6 @@ fn set_label(f: &Fixture, task: &str, code: &str, text: &str) {
         .unwrap();
 }
 
-/// `text` holds neither `secret` nor any 8 consecutive characters of it
-/// from `prefix_len` on.
 fn no_secret(text: &str, secret: &str, prefix_len: usize) {
     assert!(!text.contains(secret), "the whole secret is in the output");
     let tail = &secret[prefix_len..];
@@ -85,19 +68,16 @@ fn no_secret(text: &str, secret: &str, prefix_len: usize) {
     }
 }
 
-/// `RD_PASSWORD` in its JSON-escaped form, without the quotes.
 fn password_escaped() -> String {
     let quoted = serde_json::to_string(RD_PASSWORD).unwrap();
     quoted[1..quoted.len() - 1].to_string()
 }
 
-/// Neither form of `RD_PASSWORD`, nor 8 characters of either.
 fn no_password(text: &str) {
     no_secret(text, RD_PASSWORD, 0);
     no_secret(text, &password_escaped(), 0);
 }
 
-/// The first command evidence row's code.
 fn first_command_code(f: &Fixture, task: &str) -> String {
     f.evidence_rows(task)
         .into_iter()
@@ -108,14 +88,12 @@ fn first_command_code(f: &Fixture, task: &str) -> String {
         .to_string()
 }
 
-/// Replaces the task's stored spec.
 fn set_spec(f: &Fixture, task: &str, spec: &str) {
     f.state_conn()
         .execute("UPDATE tasks SET spec = ?1 WHERE task_id = ?2", [spec, task])
         .unwrap();
 }
 
-/// `base` (a spec) with the openai test key appended to its goal.
 fn spec_with_key_in_goal(base: &str) -> String {
     let mut v: serde_json::Value = serde_json::from_str(base).unwrap();
     let goal = format!("{} {}", v["goal"].as_str().unwrap(), openai_key());
@@ -127,7 +105,6 @@ fn json_of(out: Vec<u8>) -> serde_json::Value {
     serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap()
 }
 
-/// `wait --run RUN` until it settles.
 fn wait_run(f: &Fixture, run: &str) {
     clean(f)
         .args(["wait", "--run", run, "--timeout", "180s", "--json"])
@@ -143,7 +120,6 @@ fn prompt_of(f: &Fixture, task: &str, run: &str) -> String {
     std::fs::read_to_string(run_dir(f, task, run).join("prompt.txt")).unwrap()
 }
 
-/// The `secret_redacted` events of run `run` with exit `exit`.
 fn redactions(f: &Fixture, task: &str, run: &str, exit: &str) -> Vec<serde_json::Value> {
     f.events_json(task)
         .into_iter()
@@ -156,8 +132,6 @@ fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// AC6 (t1): a Claude Code reviewer's prompt and a codex reviewer's prompt
-/// carry markers instead of secrets; a clean prompt is not touched.
 #[test]
 fn redact_a_claude_reviewers_prompt_carries_no_secret() {
     let f = common::fixture();
@@ -190,7 +164,6 @@ fn redact_a_claude_reviewers_prompt_carries_no_secret() {
     assert!(received.contains("[redacted:openai-key]"));
     assert_eq!(redactions(&f, &task, &review, "prompt").len(), 1);
 
-    // a codex reviewer's prompt carries only the goal and the criteria
     let f = common::fixture();
     let (task, _) = candidate(&f);
     let code = first_command_code(&f, &task);
@@ -214,8 +187,6 @@ fn redact_a_claude_reviewers_prompt_carries_no_secret() {
     assert!(prompt.contains("[redacted:openai-key]"));
 }
 
-/// AC6 (t2): a rework prompt whose finding holds a key header with no END
-/// still has every section after the findings.
 #[test]
 fn redact_a_rework_prompt_survives_an_unterminated_key_header() {
     let f = common::fixture();
@@ -262,9 +233,6 @@ fn redact_a_rework_prompt_survives_an_unterminated_key_header() {
     assert_eq!(redactions(&f, &task, &rework, "prompt").len(), 1);
 }
 
-/// AC6 (t3): a handoff to codex masks `.agent/handoff.md` and its run-dir
-/// copy, hashes what it wrote, and records the event right after
-/// `handoff_written`.
 #[test]
 fn redact_a_handoff_to_another_provider_masks_the_handoff_file() {
     let f = common::fixture();
@@ -321,8 +289,6 @@ fn redact_a_handoff_to_another_provider_masks_the_handoff_file() {
     assert!(prompt.contains("[redacted:openai-key]"));
 }
 
-/// AC6 (t4): a spec reviewer reads valid, masked JSON, while the review is
-/// still bound to the stored spec's fingerprint.
 #[test]
 fn redact_spec_review_input_keeps_json_and_original_fingerprint() {
     let f = common::fixture();
@@ -379,13 +345,6 @@ fn redact_spec_review_input_keeps_json_and_original_fingerprint() {
     assert_eq!(redactions(&f, &task, &run, "spec_review_input").len(), 1);
 }
 
-/// AC6 (t5): an edit that copies a mask marker from the masked spec is
-/// refused, and the stored spec stays as it was. SR-4 (AC5): the refusal is
-/// that edit's alone - it is listed in the REVISE's `refused_edits` and the
-/// fake's other edit (a constraint appended) is kept - where before SR-4 the
-/// whole review was `spec_review_invalid` at stage `edits`. The refusal's
-/// reason, its `show` line and the `events` output carry no piece of the
-/// secret.
 #[test]
 fn redact_a_spec_edit_carrying_a_marker_is_refused() {
     let f = common::fixture();
@@ -453,7 +412,6 @@ fn redact_a_spec_edit_carrying_a_marker_is_refused() {
     let reason = refused[0]["reason"].as_str().unwrap();
     assert!(reason.contains("carries a mask marker the stored spec does not have"), "{reason}");
     no_secret(reason, RD_VALUE, 0);
-    // the fake's appended constraint survives, under its own index
     assert_eq!(d["edit_count"], 1, "{d}");
     assert_eq!(d["edits"][0]["index"], 1);
     assert_eq!(d["edits"][0]["field"], "constraints");
@@ -471,7 +429,6 @@ fn redact_a_spec_edit_carrying_a_marker_is_refused() {
     .unwrap();
     let line = human.lines().find(|l| l.starts_with("  refused edit 0  acceptance_criteria  ")).unwrap_or_else(|| panic!("{human}"));
     no_secret(line, RD_VALUE, 0);
-    // the refusal itself never leaks the secret through events
     let refused_text = serde_json::to_string(&d["refused_edits"]).unwrap();
     no_secret(&refused_text, RD_VALUE, 0);
     assert_eq!(spec_of(), before);

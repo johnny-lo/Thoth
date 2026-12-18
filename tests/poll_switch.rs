@@ -1,12 +1,3 @@
-//! TEST-2: the test-only switch `THOTH_TEST_POLL_MS` (debug builds only)
-//! shortens the 1 s poll of the runner and of both `thoth wait` forms; the
-//! fixture's `cmd` sets it to 100 ms. Observed only through the CLI and its
-//! `--json`: a spec review held by `FAKE_REVIEW_GATE` with a 1 s run timeout
-//! beats the timeout only when the runner polls faster than once a second,
-//! and staggered waits all answer soon after a cancelled run ends only when
-//! they poll faster than once a second. Always the fakes and a temporary
-//! THOTH_HOME; the database and run directories are never read.
-
 mod common;
 
 use common::Fixture;
@@ -33,7 +24,6 @@ fn rfc3339(s: &str, what: &str) -> OffsetDateTime {
     OffsetDateTime::parse(s, &Rfc3339).unwrap_or_else(|e| panic!("{what} is not RFC 3339 ({e}): {s}"))
 }
 
-/// Polls `status TASK --json` until the run has a `started_at`, and returns it.
 fn started_at(f: &Fixture, task: &str, run: &str) -> OffsetDateTime {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
@@ -46,9 +36,6 @@ fn started_at(f: &Fixture, task: &str, run: &str) -> OffsetDateTime {
     }
 }
 
-/// Starts a gated spec review with a 1 s run timeout (with or without the
-/// switch), opens the gate 0.2 s after the run's `started_at`, and returns
-/// `wait --run RUN --json`.
 fn gated_spec_review(with_switch: bool) -> Value {
     let (f, task) = setup();
     let gate = f.home_path().join("release-the-spec-reviewer");
@@ -103,8 +90,6 @@ fn both_waits_answer_soon_after_the_run_ends_when_the_switch_is_set() {
     let run = started["run_id"].as_str().unwrap_or_else(|| panic!("no run_id: {started}")).to_string();
     f.wait_for_task_status(&task, &["running"], 60);
 
-    // Ten waits, alternating task and run form, started about 0.1 s apart;
-    // each thread notes the system time the moment its wait exits.
     let mut waits = Vec::new();
     for i in 0..10 {
         let form = if i % 2 == 0 { "task" } else { "run" };

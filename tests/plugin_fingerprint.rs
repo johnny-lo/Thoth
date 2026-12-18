@@ -23,8 +23,6 @@ fn files(dir: &Path, base: &Path, out: &mut Vec<(String, PathBuf)>) {
     }
 }
 
-/// sha256 over every regular file: relative path, `\n`, content with `\r\n`
-/// turned into `\n`, `\0`; files in byte order of the relative path.
 fn fingerprint(root: &Path) -> String {
     let mut list = Vec::new();
     files(root, root, &mut list);

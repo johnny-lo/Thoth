@@ -1,7 +1,3 @@
-//! What happened to one task so far (RJ-2): its attempts, how often it was
-//! rejected, and its newest implementer and reviewer runs. Facts only; whether
-//! to raise the model or effort is the commander's call.
-
 use crate::commands::usage;
 use crate::config::Paths;
 use crate::db::{reports, state};
@@ -18,7 +14,6 @@ pub(crate) struct RunFacts {
     pub(crate) effort_requested: Option<String>,
     pub(crate) effort: Option<String>,
     pub(crate) status: String,
-    /// An implementer's newest review verdict; the verdict a reviewer gave.
     pub(crate) verdict: Option<String>,
 }
 
@@ -67,9 +62,6 @@ impl TaskHistory {
         })
     }
 
-    /// The reminder line(s) before the account list; the reviewer line only
-    /// for `--role reviewer`. `no runs yet` only when the task has no run of
-    /// any role; a task with a spec review but no implementer run yet says so.
     pub(crate) fn human(&self, role: &str) -> Vec<String> {
         let mut lines = Vec::new();
         match &self.last_implementer {
@@ -115,8 +107,6 @@ fn newest_run(conn: &Connection, task_id: &str, role: &str) -> Result<Option<Run
     }))
 }
 
-/// The history of the task whose full id is `task_id`, looked up in every
-/// registered repository; the one that has the task answers.
 pub(crate) fn build(paths: &Paths, repos: &[String], task_id: &str) -> Result<Option<TaskHistory>> {
     for repo in repos {
         let path = paths.state_db(repo);
@@ -129,8 +119,6 @@ pub(crate) fn build(paths: &Paths, repos: &[String], task_id: &str) -> Result<Op
         if exists.is_none() {
             continue;
         }
-        // The highest attempt of any run of the task, a spec review's included
-        // (it carries the attempt the next dispatch will use), 0 without a run.
         let attempts = state::max_attempt(&conn, task_id)?.unwrap_or(0);
         let rejects = state::list_reviews_for_task(&conn, task_id)?
             .iter()

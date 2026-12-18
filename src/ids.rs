@@ -16,18 +16,14 @@ pub fn new_claim_id() -> String {
     ulid::Ulid::generate().to_string()
 }
 
-// Retired in Task 3: production (and first) caller is `evidence::insert_row`.
 pub fn new_evidence_id() -> String {
     ulid::Ulid::generate().to_string()
 }
 
-// Retired in Task 7: production caller is `commands::review::ingest_review`,
-// which mints the `reviews.review_id` it writes.
 pub fn new_review_id() -> String {
     ulid::Ulid::generate().to_string()
 }
 
-/// Pre-generated `--session-id` for the harness so resume has a handle.
 pub fn new_session_uuid() -> String {
     uuid::Uuid::new_v4().to_string()
 }
@@ -37,14 +33,6 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// `sha256(canonical repo root)[..12]`. The canonical form uses forward
-/// slashes, and on Windows it is also lowercased, because Windows paths are
-/// case-insensitive: `C:\r` and `c:\r` must map to one repo id. Linux paths
-/// are case-sensitive - `/r/A` and `/r/a` are two different repositories - so
-/// there the case is kept (Linux support,
-/// docs/post-phase2/linux-support-scope-2026-09-26.md §3.3; Windows ids are
-/// unchanged). The `\\?\` stripping lives in `config::canonical_display` so
-/// `profile add` normalises identically.
 pub fn repo_id_for(root: &Path) -> Result<String> {
     let s = crate::config::canonical_display(root)?;
     let s = s.replace('\\', "/").trim_end_matches('/').to_string();
@@ -69,8 +57,6 @@ pub enum IdResolveError {
     Ambiguous(Vec<String>),
 }
 
-/// Accept a full ULID or a unique prefix of at least 6 characters.
-/// ULIDs are uppercase Crockford base32, so the needle is uppercased first.
 pub fn resolve_prefix(candidates: &[String], needle: &str) -> Result<String, IdResolveError> {
     if candidates.iter().any(|c| c == needle) {
         return Ok(needle.to_string());
@@ -129,8 +115,6 @@ mod tests {
         assert_eq!(a, again, "repo_id must be stable for the same path");
     }
 
-    /// Linux paths are case-sensitive, so two repositories whose roots differ
-    /// only in case must not share a state directory.
     #[test]
     #[cfg(not(windows))]
     fn repo_id_keeps_case_where_paths_are_case_sensitive() {

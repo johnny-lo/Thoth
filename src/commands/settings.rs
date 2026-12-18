@@ -1,10 +1,3 @@
-//! Every user-owned setting, in one registry: where it is stored, which
-//! environment variable overrides it and what it defaults to. The values live
-//! in `$THOTH_HOME/config.json`; precedence is environment variable, then
-//! config.json, then the built-in default (command-line flags beat all three).
-//! The two score API keys live in `$THOTH_HOME/secrets.json` instead (see
-//! `secrets`), with the same precedence, and are shown only as set or unset.
-
 use crate::commands::arena::DEFAULT_ARENA_URL;
 use crate::commands::models::{DEFAULT_AA_URL, DEFAULT_SCORES_URL};
 use crate::commands::secrets;
@@ -97,31 +90,30 @@ pub(crate) const REGISTRY: &[Setting] = &[
         "API key for the AI Stupid Level scores; shown only as set or unset; store it with thoth config set-secret."),
     setting("artificialanalysis-api-key", None, Some("ARTIFICIALANALYSIS_API_KEY"), Kind::Secret, "unset", false,
         "API key for the Artificial Analysis scores; shown only as set or unset; store it with thoth config set-secret."),
-    // AUTO-1a: last, so every earlier setting keeps its place in the list.
     setting("verify-slots", Some("verify_slots"), None, Kind::Integer, "1", true,
         "How many pipeline verify runs may run at once on this computer, across repositories (1 to 8); a manually started verify does not count."),
+    setting("spec-warn-bytes", Some("spec_warn_bytes"), None, Kind::Integer, "15000", true,
+        "The spec lint warning spec_warn_bytes is reported for a spec over this many bytes."),
+    setting("first-turn-warn-tokens", Some("first_turn_warn_tokens"), None, Kind::Integer, "60000", true,
+        "thoth doctor warns when a profile's newest recorded first model call in this repository carried more than this many tokens of context."),
+    setting("review-standard-file", Some("review_standard_file"), None, Kind::Text, "unset", true,
+        "Absolute path of a UTF-8 text file (at most 16384 bytes) holding your review standard; every code review and fix confirm reads it when it starts and gives it to the reviewer. unset: reviews use the standard built into Thoth."),
 ];
 
 fn find(key: &str) -> Option<&'static Setting> {
     REGISTRY.iter().find(|s| s.key == key)
 }
 
-/// The environment variables of the secret settings, in registry order:
-/// taken out of every worker's environment (RD-2, H15).
 pub(crate) fn secret_env_vars() -> Vec<&'static str> {
     REGISTRY.iter().filter(|s| s.kind == Kind::Secret).filter_map(|s| s.env).collect()
 }
 
-/// The keys that may appear in config.json.
 pub(crate) fn stored_keys() -> Vec<&'static str> {
     REGISTRY.iter().filter_map(|s| s.stored).collect()
 }
 
-/// Stored keys of settings that were taken out (RJ-1): an old config.json may
-/// still hold them. They have no effect and are not reported as unknown.
 pub(crate) const RETIRED_KEYS: &[&str] = &["same_provider_rotation"];
 
-/// `config get`, `set` and `unset` refuse a retired setting by name.
 fn refuse_retired(key: &str) -> Result<()> {
     if RETIRED_KEYS.iter().any(|k| k.replace('_', "-") == key) {
         bail!("the setting {key} was removed and has no effect; Thoth no longer picks profiles for you");
@@ -135,7 +127,6 @@ pub(crate) struct Loaded {
     pub(crate) problem: Option<String>,
 }
 
-/// Reads `home/config.json`; prints nothing.
 pub(crate) fn load(home: &Path) -> Loaded {
     let path = home.join("config.json");
     let text = match fs::read_to_string(&path) {
@@ -157,7 +148,6 @@ pub(crate) struct Resolved {
     pub(crate) source: &'static str,
 }
 
-/// The value of the setting's environment variable when it counts as set.
 fn env_value(s: &Setting) -> Option<String> {
     let raw = std::env::var(s.env?).ok()?;
     match s.kind {
@@ -171,8 +161,6 @@ fn env_value(s: &Setting) -> Option<String> {
     }
 }
 
-/// The whole numbers an integer setting takes: 0 to 99 for the quota
-/// reserve, at least 1 for the rest.
 fn integer_range(s: &Setting) -> (u64, u64) {
     match s.key {
         "quota-reserve-percent" => (0, 99),
@@ -194,8 +182,6 @@ fn normalize_language(raw: &str) -> Option<&'static str> {
     }
 }
 
-/// The stored value when it is present and of the right type. A secret's
-/// stored value comes from `secrets` (secrets.json) and reads back as `set`.
 fn file_value(s: &Setting, map: &Map<String, Value>, secrets: &Map<String, Value>) -> Option<String> {
     if s.kind == Kind::Secret {
         return secret_file_value(s, secrets).map(|_| "set".to_string());
@@ -210,8 +196,6 @@ fn file_value(s: &Setting, map: &Map<String, Value>, secrets: &Map<String, Value
     }
 }
 
-/// The key stored in secrets.json for `s`, trimmed, when it is a non-blank
-/// string; the only function that hands the content on.
 fn secret_file_value(s: &Setting, secrets: &Map<String, Value>) -> Option<String> {
     secrets
         .get(&secrets::secret_stored_name(s))?
@@ -221,9 +205,6 @@ fn secret_file_value(s: &Setting, secrets: &Map<String, Value>) -> Option<String
         .map(str::to_string)
 }
 
-/// The secrets.json keys that count for `s`: loaded only for a secret, and
-/// never while THOTH_RUN_ID is set (a worker's thoth sees the environment
-/// only, G8). Every other setting gets an empty map without opening the file.
 fn secrets_for(s: &Setting, home: Option<&Path>) -> Map<String, Value> {
     match home {
         Some(home) if s.kind == Kind::Secret && std::env::var_os("THOTH_RUN_ID").is_none() => {
@@ -233,11 +214,6 @@ fn secrets_for(s: &Setting, home: Option<&Path>) -> Map<String, Value> {
     }
 }
 
-/// The API key `key` names, for the code that spends it (`models --refresh`
-/// and the automatic refresh): the environment variable when it is set and
-/// not blank, else the value stored in secrets.json, unless THOTH_RUN_ID is
-/// set, in which case the file is not opened. `None` for anything that is
-/// not a secret.
 pub(crate) fn secret(home: &Path, key: &str) -> Option<String> {
     let s = find(key).filter(|s| s.kind == Kind::Secret)?;
     if let Some(v) = env_value(s) {
@@ -267,7 +243,6 @@ fn valid_machine_name(name: &str) -> bool {
         && !name.starts_with(['.', '-'])
 }
 
-/// Makes any string usable as a file stem in the records folder.
 fn sanitize_machine_name(raw: &str) -> String {
     let replaced: String = raw
         .chars()
@@ -282,7 +257,6 @@ fn sanitize_machine_name(raw: &str) -> String {
     }
 }
 
-/// The host name, from the environment or /etc/hostname only.
 pub(crate) fn default_machine_name() -> String {
     let raw = if cfg!(windows) {
         std::env::var("COMPUTERNAME").ok().filter(|v| !v.trim().is_empty())
@@ -300,7 +274,6 @@ pub(crate) fn default_machine_name() -> String {
     sanitize_machine_name(raw.as_deref().unwrap_or(UNKNOWN_MACHINE))
 }
 
-/// This computer's name in the shared records folder; never fails.
 pub(crate) fn machine_name(home: &Path) -> String {
     match resolve(home, "machine-name") {
         Some(r) => sanitize_machine_name(&r.value),
@@ -308,7 +281,6 @@ pub(crate) fn machine_name(home: &Path) -> String {
     }
 }
 
-/// The shared records folder, when one is set.
 pub(crate) fn records_dir(home: &Path) -> Option<PathBuf> {
     warn_once(home);
     let r = resolve(home, "records-dir")?;
@@ -326,27 +298,17 @@ fn resolve_in(s: &Setting, map: &Map<String, Value>, secrets: &Map<String, Value
     Resolved { value: default_value(s), source: "default" }
 }
 
-/// The effective value of `key` and where it came from; `None` for an
-/// unknown key.
 pub(crate) fn resolve(home: &Path, key: &str) -> Option<Resolved> {
     let s = find(key)?;
     Some(resolve_in(s, &load(home).map, &secrets_for(s, Some(home))))
 }
 
-/// Set by the commands that report config.json themselves (`config ...` and
-/// `doctor`): `effective` then leaves the warning to them.
 static FILE_REPORTED_BY_COMMAND: AtomicBool = AtomicBool::new(false);
 
-/// The running command reports an unusable config.json in its own output, so
-/// `effective` does not also warn about it on stderr.
 pub(crate) fn command_reports_the_file() {
     FILE_REPORTED_BY_COMMAND.store(true, Ordering::Relaxed);
 }
 
-/// For callers without a `Paths`: never fails. Falls back to the environment
-/// variable and the default when the state directory cannot be worked out.
-/// When config.json cannot be used it says so once per process on stderr
-/// (`warn_once`), except in the commands that report the file themselves.
 pub(crate) fn effective(key: &str) -> String {
     let Some(s) = find(key) else { return String::new() };
     let home = match std::env::var_os("THOTH_HOME") {
@@ -362,7 +324,6 @@ pub(crate) fn effective(key: &str) -> String {
     resolve_in(s, &map, &secrets_for(s, home.as_deref())).value
 }
 
-/// Says once per process that config.json cannot be used.
 pub(crate) fn warn_once(home: &Path) {
     static WARNED: Once = Once::new();
     WARNED.call_once(|| {
@@ -379,31 +340,21 @@ fn switch_on(home: &Path, key: &str) -> bool {
     resolve(home, key).is_some_and(|r| r.value == "on")
 }
 
-/// Whether dispatch, review start and spec review start refuse a launch that
-/// has no `--reason`. Forgiving like `read_flags`: anything unreadable means
-/// off.
 pub(crate) fn require_reason(home: &Path) -> bool {
     warn_once(home);
     switch_on(home, "require-reason")
 }
 
-/// Whether the external score caches may refresh themselves. Forgiving like
-/// `read_flags`: anything unreadable means off.
 pub(crate) fn scores_auto_refresh(home: &Path) -> bool {
     warn_once(home);
     switch_on(home, "scores-auto-refresh")
 }
 
-/// Read the live-quota switch used by read-only commands. Deliberately
-/// forgiving: a missing, malformed, or incomplete file means off.
 pub(crate) fn read_flags(home: &Path) -> bool {
     warn_once(home);
     switch_on(home, "live-quota")
 }
 
-/// The quota reserve in percent, 0 when off. Forgiving like `read_flags`: a
-/// value outside 0 to 99 or an unreadable config.json means off, so a bad
-/// file never refuses every launch.
 pub(crate) fn quota_reserve_percent(home: &Path) -> u64 {
     warn_once(home);
     resolve(home, "quota-reserve-percent")
@@ -411,13 +362,18 @@ pub(crate) fn quota_reserve_percent(home: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-/// AUTO-1a: how many pipeline verify runs may hold a slot at once, 1 when
-/// unset or unreadable (forgiving like `read_flags`).
 pub(crate) fn verify_slots(home: &Path) -> u64 {
     resolve(home, "verify-slots")
         .and_then(|r| r.value.parse().ok())
         .filter(|n| (1..=8).contains(n))
         .unwrap_or(1)
+}
+
+pub(crate) fn first_turn_warn_tokens(home: &Path) -> u64 {
+    resolve(home, "first-turn-warn-tokens")
+        .and_then(|r| r.value.parse().ok())
+        .filter(|n| *n >= 1)
+        .unwrap_or(60000)
 }
 
 fn legal_keys() -> String {
@@ -461,7 +417,6 @@ fn count_profiles(paths: &Paths) -> Option<usize> {
         .map(|l| l.len())
 }
 
-/// (total, approved, protected patterns) of the repository `cwd` is in.
 fn count_checks(paths: &Paths, cwd: &Path) -> Option<(usize, usize, usize)> {
     let root = crate::worktree::repo_root_from(cwd).ok()?;
     let repo_id = crate::ids::repo_id_for(&root).ok()?;
@@ -508,7 +463,12 @@ pub fn list(paths: &Paths, cwd: &Path, json_mode: bool) -> Result<i32> {
     }
     let profiles = count_profiles(paths);
     let checks = count_checks(paths, cwd);
-    let doc = json!({
+    let standard_setting = find(crate::review_standard::SETTING).map(|s| resolve_in(s, &loaded.map, &secrets_map));
+    let standard = standard_setting
+        .filter(|r| r.source != "default")
+        .map(|r| crate::review_standard::status(&r.value));
+    let mut doc = json!({
+        "review_standard_file": standard,
         "settings": settings,
         "config_file": {
             "path": config_path.display().to_string(),
@@ -528,6 +488,23 @@ pub fn list(paths: &Paths, cwd: &Path, json_mode: bool) -> Result<i32> {
             })),
         },
     });
+    let file_state = match (&loaded.problem, loaded.exists) {
+        (Some(_), _) => "config.json cannot be used",
+        (None, true) => "config.json is read",
+        (None, false) => "there is no config.json",
+    };
+    let (headline, next) = if checks.is_some() {
+        (format!("{} settings listed; {file_state}; nothing is to be done.", settings.len()), Vec::new())
+    } else {
+        (
+            format!(
+                "{} settings listed; {file_state}; this directory is not an initialized repository, so thoth init comes first.",
+                settings.len()
+            ),
+            vec!["thoth init".to_string()],
+        )
+    };
+    crate::commands::hints::attach(&mut doc, &headline, next);
     lines.push(String::new());
     lines.push("elsewhere:".to_string());
     lines.push(format!("profiles: {} registered (thoth profile list)", profiles.unwrap_or(0)));
@@ -551,6 +528,15 @@ pub fn list(paths: &Paths, cwd: &Path, json_mode: bool) -> Result<i32> {
             unknown_keys.join(", ")
         ));
     }
+    if let Some(s) = standard.as_ref().filter(|s| s["usable"] == false) {
+        lines.push(format!(
+            "warning: {} {} cannot be used ({}): no code review or fix confirm starts until the file is repaired or you run thoth config unset {}",
+            crate::review_standard::SETTING,
+            crate::review_standard::one_line(s["path"].as_str().unwrap_or_default()),
+            s["reason"].as_str().unwrap_or_default(),
+            crate::review_standard::SETTING
+        ));
+    }
     output::emit(json_mode, &doc, &lines.join("\n"));
     Ok(0)
 }
@@ -559,7 +545,18 @@ pub fn get(paths: &Paths, key: &str, json_mode: bool) -> Result<i32> {
     refuse_retired(key)?;
     let s = validate_key(key)?;
     let value = resolve_in(s, &load(&paths.home).map, &secrets_for(s, Some(&paths.home))).value;
-    output::emit(json_mode, &json!({"key": key, "value": value}), &format!("{key}: {value}"));
+    let shown = if s.kind == Kind::Secret {
+        if value == "set" { "set" } else { "unset" }
+    } else {
+        value.as_str()
+    };
+    let mut doc = json!({"key": key, "value": value});
+    crate::commands::hints::attach(
+        &mut doc,
+        &crate::commands::hints::fit(&format!("Setting {key} is "), shown, "; nothing is to be done."),
+        Vec::new(),
+    );
+    output::emit(json_mode, &doc, &format!("{key}: {value}"));
     Ok(0)
 }
 
@@ -572,7 +569,6 @@ fn notice(key: &str) -> Option<&'static str> {
     })
 }
 
-/// A setting that can be stored; refuses `home` and the API keys.
 fn storable(key: &str) -> Result<(&'static Setting, &'static str)> {
     let s = validate_key(key)?;
     match s.stored {
@@ -593,10 +589,6 @@ fn storable(key: &str) -> Result<(&'static Setting, &'static str)> {
     }
 }
 
-/// The secret `key` names, for `set-secret` and `unset-secret`. An unknown
-/// key is not repeated: a key pasted where KEY belongs must not be echoed.
-/// `set-secret home` keeps `storable`'s message; `unset-secret home` is
-/// pointed at `config unset` like any other setting that is not a secret.
 fn secret_setting(key: &str, verb: &str) -> Result<&'static Setting> {
     let Some(s) = find(key) else {
         bail!(
@@ -612,8 +604,6 @@ fn secret_setting(key: &str, verb: &str) -> Result<&'static Setting> {
     }
 }
 
-/// `thoth config set-secret KEY`: the value comes from a hidden prompt or
-/// stdin, never from `argv`, and goes only to secrets.json.
 pub fn set_secret(paths: &Paths, key: &str, argv_values: &[String], json_mode: bool) -> Result<i32> {
     refuse_in_run("set-secret")?;
     let s = secret_setting(key, "set")?;
@@ -649,8 +639,6 @@ pub fn set_secret(paths: &Paths, key: &str, argv_values: &[String], json_mode: b
     Ok(0)
 }
 
-/// `thoth config unset-secret KEY`: removes the stored key; the file stays
-/// (as `{}` after the last one) and is not created when absent.
 pub fn unset_secret(paths: &Paths, key: &str, json_mode: bool) -> Result<i32> {
     refuse_in_run("unset-secret")?;
     let s = secret_setting(key, "unset")?;
@@ -674,7 +662,6 @@ pub fn unset_secret(paths: &Paths, key: &str, json_mode: bool) -> Result<i32> {
     Ok(0)
 }
 
-/// The JSON value to store for `raw`, plus the string it reads back as.
 fn parse_value(s: &Setting, raw: &str) -> Result<(Value, String)> {
     match s.kind {
         Kind::Switch => match raw {
@@ -683,8 +670,8 @@ fn parse_value(s: &Setting, raw: &str) -> Result<(Value, String)> {
             _ => bail!("invalid setting value '{raw}'; legal keys: live-quota, scores-auto-refresh, require-reason; values: on, off"),
         },
         Kind::Text => {
-            let t = raw.trim();
-            if t.is_empty() {
+            let t = if s.key == crate::review_standard::SETTING { raw } else { raw.trim() };
+            if t.is_empty() && s.key != crate::review_standard::SETTING {
                 bail!("invalid setting value for {}: must not be empty", s.key)
             }
             if s.key == "machine-name" && !valid_machine_name(t) {
@@ -692,6 +679,11 @@ fn parse_value(s: &Setting, raw: &str) -> Result<(Value, String)> {
             }
             if s.key == "records-dir" && !Path::new(t).is_absolute() {
                 bail!("invalid setting value '{raw}' for records-dir: must be an absolute path to the shared folder")
+            }
+            if s.key == crate::review_standard::SETTING {
+                if let Some(why) = crate::review_standard::set_error(t) {
+                    bail!("{why}")
+                }
             }
             Ok((Value::String(t.to_string()), t.to_string()))
         }
@@ -708,6 +700,14 @@ fn parse_value(s: &Setting, raw: &str) -> Result<(Value, String)> {
                 ),
                 None if s.key == "verify-slots" => bail!(
                     "invalid setting value '{raw}' for {}: a whole number from 1 to 8",
+                    s.key
+                ),
+                None if s.key == "spec-warn-bytes" => bail!(
+                    "invalid setting value '{raw}' for {}: a whole number of bytes, at least 1",
+                    s.key
+                ),
+                None if s.key == "first-turn-warn-tokens" => bail!(
+                    "invalid setting value '{raw}' for {}: a whole number of tokens, at least 1",
                     s.key
                 ),
                 None => bail!(
@@ -782,16 +782,11 @@ pub fn unset(paths: &Paths, key: &str, json_mode: bool) -> Result<i32> {
     Ok(0)
 }
 
-/// Writes one switch (`key` is the stored name, e.g. `live_quota`) into
-/// config.json atomically, printing nothing; returns its previous value.
-/// `thoth setup` calls it too.
 pub(crate) fn set_flag(paths: &Paths, key: &str, enabled: bool) -> Result<bool> {
     let previous = write_value(paths, key, Some(Value::Bool(enabled)))?;
     Ok(previous.and_then(|v| v.as_bool()).unwrap_or(false))
 }
 
-/// Stores (`Some`) or removes (`None`) one key of config.json atomically,
-/// keeping every other key; returns what was stored before.
 fn write_value(paths: &Paths, storage: &str, value: Option<Value>) -> Result<Option<Value>> {
     let path = paths.home.join("config.json");
     let mut object = if !path.exists() {

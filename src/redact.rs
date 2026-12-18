@@ -1,24 +1,3 @@
-//! RD-1: secrets are masked at the moment content leaves this machine (H12),
-//! never where it is stored: blobs, the database and the logs stay as they
-//! were. Two kinds of secret are recognised (H13): seven common key formats,
-//! found by hand-written scanners (no regex crate), and exact values - the
-//! values of this process's environment variables whose names contain KEY,
-//! TOKEN, SECRET or PASSWORD, and the keys Thoth keeps in
-//! `$THOTH_HOME/secrets.json`. Each one is replaced by `[redacted:KIND]`,
-//! where KIND names the kind of secret and nothing about its value.
-//!
-//! GITENV-1: git's configuration group - GIT_CONFIG_COUNT whose value is a
-//! decimal number N, with GIT_CONFIG_KEY_n and GIT_CONFIG_VALUE_n for every
-//! n below N - is one unit. A worker gets all of it, or none of it when any
-//! of its values is a known secret value (an exact value found without the
-//! group's own names, or one holding a key format); the values of the
-//! group's GIT_CONFIG_KEY_n are git setting names and not exact values. A
-//! GIT_CONFIG_KEY_ variable outside a group is a secret-named one as before.
-//!
-//! A `Masker` holds the exact values in memory only. It has no Debug,
-//! Display or Serialize, and no message, log line or event built here ever
-//! carries one of them.
-
 use crate::commands::secrets;
 use crate::commands::settings::{Kind, REGISTRY};
 use crate::db::state::{self, NewEvent};
@@ -31,36 +10,26 @@ use std::ffi::OsString;
 use std::ops::Range;
 use std::path::Path;
 
-/// Exact values shorter than this many characters (after trimming) are not
-/// matched (Q3): a short value would mask ordinary words.
 const MIN_VALUE_CHARS: usize = 8;
 
-/// The words a variable name must contain, in ASCII upper case, for its
-/// value to be matched.
 const SECRET_NAME_WORDS: [&str; 4] = ["KEY", "TOKEN", "SECRET", "PASSWORD"];
 
 const MARKER_OPEN: &str = "[redacted:";
 
-/// The longest kind a marker may carry, in bytes.
 const MARKER_MAX_KIND_BYTES: usize = 200;
 
-/// One exact value and its kind.
 #[derive(Clone)]
 struct Entry {
     value: String,
     kind: String,
 }
 
-/// What to match exactly: every value, its JSON-escaped form and any
-/// variants, each pointing at its entry's kind.
 #[derive(Clone)]
 pub(crate) struct Masker {
     entries: Vec<Entry>,
     needles: Vec<(String, usize)>,
 }
 
-/// How many secrets of each kind were masked. Kinds and counts only, never a
-/// value, so it may be printed and stored.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Counts(BTreeMap<String, u64>);
 
@@ -69,14 +38,12 @@ impl Counts {
         self.0.is_empty()
     }
 
-    /// Adds `other`'s counts to these.
     pub(crate) fn merge(&mut self, other: &Counts) {
         for (kind, n) in &other.0 {
             *self.0.entry(kind.clone()).or_insert(0) += n;
         }
     }
 
-    /// A JSON object of kind to count, keys in name order.
     pub(crate) fn to_json(&self) -> Value {
         Value::Object(self.0.iter().map(|(k, n)| (k.clone(), Value::from(*n))).collect())
     }
@@ -86,7 +53,6 @@ impl Counts {
     }
 }
 
-/// One range of text to mask, in bytes, and the kind its marker names.
 pub(crate) struct Span {
     pub(crate) start: usize,
     pub(crate) end: usize,
@@ -115,9 +81,6 @@ impl Masker {
         }
     }
 
-    /// The rule itself: never fails, prints nothing and creates nothing.
-    /// `home`'s secrets.json is read even inside a run (Q1), only to mask its
-    /// values; a missing or broken file counts as no values.
     pub(crate) fn load_with(home: Option<&Path>, vars: Vec<(OsString, OsString)>) -> Masker {
         let mut entries: Vec<Entry> = Vec::new();
         let mut push = |raw: &str, kind: String| {
@@ -149,8 +112,6 @@ impl Masker {
             .into_iter()
             .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
             .collect();
-        // GITENV-1: a git group's GIT_CONFIG_KEY_n holds a setting name,
-        // not a secret, so it is not taken by its name.
         let group = git_config_group(&utf8);
         let mut named: Vec<(String, String)> = utf8
             .into_iter()
@@ -163,19 +124,15 @@ impl Masker {
         Masker::from_entries(entries)
     }
 
-    /// `load_with` this process's environment.
     pub(crate) fn load(home: Option<&Path>) -> Masker {
         Masker::load_with(home, std::env::vars_os().collect())
     }
 
-    /// `load` with the state directory `probe_state_dir` names, for callers
-    /// that have no `Paths` at hand.
     #[cfg(not(test))]
     pub(crate) fn current() -> Masker {
         Masker::load(crate::config::probe_state_dir().ok().map(|p| p.home).as_deref())
     }
 
-    /// Unit tests never read a file of the real state directory.
     #[cfg(test)]
     pub(crate) fn current() -> Masker {
         Masker::load(None)
@@ -191,7 +148,6 @@ impl Masker {
         )
     }
 
-    /// Also matches `f(value)` for every value, under the same kind.
     pub(crate) fn with_variant(mut self, f: fn(&str) -> String) -> Masker {
         for i in 0..self.entries.len() {
             let variant = f(&self.entries[i].value);
@@ -202,41 +158,31 @@ impl Masker {
         self
     }
 
-    /// The names of this process's environment variables a worker must not
-    /// get (RD-2, H15): those whose value `load` would match exactly, those
-    /// whose value holds a key format, and (RD-4) those whose whole value,
-    /// trimmed as `load` trims, is one of this masker's exact values, whatever
-    /// the name. The format check uses no exact values, and a value is only
-    /// compared whole, so a variable such as PATH is not listed only because
-    /// it holds another variable's value. GITENV-1: git's group (see
-    /// `git_config_group`) is one unit, listed whole when any of its values
-    /// is such a known value or holds a key format, and not at all otherwise.
-    /// Names only, sorted, without repeats; a name or value that is not UTF-8
-    /// is skipped.
     pub(crate) fn secret_env_names(&self) -> Vec<String> {
         self.secret_names_among(
             std::env::vars_os()
-                .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+                .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok())))
                 .collect(),
         )
     }
 
-    /// `secret_env_names` over `vars` instead of this process's environment.
-    fn secret_names_among(&self, vars: Vec<(String, String)>) -> Vec<String> {
+    pub(crate) fn secret_names_among<V: Into<Option<String>>>(&self, vars: Vec<(String, V)>) -> Vec<String> {
+        let vars: Vec<(String, Option<String>)> = vars.into_iter().map(|(k, v)| (k, v.into())).collect();
         let formats = Masker::load_with(None, Vec::new());
         let known = |value: &str| {
             self.entries.iter().any(|e| e.value == value.trim()) || !formats.find(value).is_empty()
         };
-        let group = git_config_group(&vars);
+        let group = git_config_group(
+            &vars.iter().map(|(k, v)| (k.clone(), v.clone().unwrap_or_default())).collect::<Vec<_>>(),
+        );
         let mut names: Vec<String> = Vec::new();
         let mut group_known = false;
         for (name, value) in &vars {
             if group.contains(name) {
-                group_known |= known(value);
+                group_known |= value.as_deref().is_some_and(known);
                 continue;
             }
-            let named = !Masker::load_with(None, vec![(name.into(), value.into())]).entries.is_empty();
-            if named || known(value) {
+            if secret_named(name) || value.as_deref().is_some_and(known) {
                 names.push(name.clone());
             }
         }
@@ -248,16 +194,12 @@ impl Masker {
         names
     }
 
-    /// Every range of `text` to mask, sorted by start and not overlapping.
-    /// Nothing inside an existing marker is matched again, so masking twice
-    /// gives what masking once did.
     pub(crate) fn find(&self, text: &str) -> Vec<Span> {
         let bytes = text.as_bytes();
         let mut in_marker = vec![false; bytes.len()];
         for r in marker_spans(text) {
             in_marker[r].iter_mut().for_each(|b| *b = true);
         }
-        // (start, end, kind, exact) before merging
         let mut found: Vec<(usize, usize, String, bool)> = Vec::new();
         let mut exact = vec![false; bytes.len()];
         for (needle, entry) in &self.needles {
@@ -275,8 +217,6 @@ impl Masker {
                 found.push((i, end, kind.to_string(), false));
             }
         }
-        // Earliest start first; at the same start the longer, then the exact
-        // value: the first of a group of overlapping ranges names the kind.
         found.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(b.3.cmp(&a.3)));
         let mut spans: Vec<Span> = Vec::new();
         for (start, end, kind, _) in found {
@@ -288,8 +228,6 @@ impl Masker {
         spans
     }
 
-    /// `text` with every range `find` returns replaced by its marker; the
-    /// rest is unchanged.
     pub(crate) fn mask_text(&self, text: &str) -> (String, Counts) {
         let spans = self.find(text);
         let mut counts = Counts::default();
@@ -310,12 +248,6 @@ impl Masker {
         (out, counts)
     }
 
-    /// Masks every string inside `v`, object keys included (RD-4); numbers,
-    /// booleans and nulls are left alone. A masked key keeps its value. When
-    /// two keys of one object mask to the same name, the second and later
-    /// ones, in the order of their original names, get `#2`, `#3`, ...: the
-    /// first number that names no other key of the object. An object with no
-    /// key to mask is left exactly as it was.
     pub(crate) fn mask_value(&self, v: &mut Value) -> Counts {
         let mut counts = Counts::default();
         match v {
@@ -344,7 +276,6 @@ impl Masker {
         counts
     }
 
-    /// `mask_value`'s renaming of `map`'s keys.
     fn mask_keys(&self, map: &mut serde_json::Map<String, Value>) -> Counts {
         let mut counts = Counts::default();
         let mut renamed: Vec<(String, Value)> = Vec::with_capacity(map.len());
@@ -355,7 +286,6 @@ impl Masker {
         }
         let names: std::collections::BTreeSet<String> = renamed.iter().map(|(n, _)| n.clone()).collect();
         for (name, value) in renamed {
-            // a suffixed name may not be another key's own name either
             let mut unique = name.clone();
             let mut n = 1;
             while map.contains_key(&unique) || (n > 1 && names.contains(&unique)) {
@@ -368,34 +298,29 @@ impl Masker {
     }
 }
 
-/// Whether a variable's name contains one of `SECRET_NAME_WORDS`, in any case.
 fn secret_named(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     SECRET_NAME_WORDS.iter().any(|w| upper.contains(w))
 }
 
-/// GITENV-1: the names in `vars` that make up git's configuration group:
-/// `GIT_CONFIG_COUNT` when its value is a decimal number N (digits only),
-/// with every `GIT_CONFIG_KEY_n` and `GIT_CONFIG_VALUE_n` there for n from 0
-/// to N-1, n written as git writes it (no sign, no leading zero). Empty when
-/// there is no such count. Names are compared exactly, as git reads them.
 fn git_config_group(vars: &[(String, String)]) -> Vec<String> {
-    let decimal = |s: &str| -> Option<u64> {
-        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+    let index = |s: &str| -> Option<u64> {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0')) {
             return None;
         }
         s.parse().ok()
     };
-    // git writes n as %lu, so GIT_CONFIG_KEY_01 is never read
-    let index = |s: &str| decimal(s).filter(|_| s == "0" || !s.starts_with('0'));
-    let count = vars.iter().find(|(k, _)| k == "GIT_CONFIG_COUNT").and_then(|(_, v)| decimal(v));
+    let count = vars
+        .iter()
+        .find(|(k, _)| git_config_name_rest(k, "GIT_CONFIG_COUNT") == Some(""))
+        .and_then(|(_, v)| git_config_count(v));
     let Some(count) = count else { return Vec::new() };
     vars.iter()
         .map(|(k, _)| k)
         .filter(|k| {
-            *k == "GIT_CONFIG_COUNT"
-                || k.strip_prefix("GIT_CONFIG_KEY_")
-                    .or_else(|| k.strip_prefix("GIT_CONFIG_VALUE_"))
+            git_config_name_rest(k, "GIT_CONFIG_COUNT") == Some("")
+                || git_config_name_rest(k, "GIT_CONFIG_KEY_")
+                    .or_else(|| git_config_name_rest(k, "GIT_CONFIG_VALUE_"))
                     .and_then(index)
                     .is_some_and(|n| n < count)
         })
@@ -403,8 +328,25 @@ fn git_config_group(vars: &[(String, String)]) -> Vec<String> {
         .collect()
 }
 
-/// The byte range of every marker in `text`, in order: `[redacted:`, then 1
-/// to 200 bytes without whitespace, `[` or `]`, then `]`.
+fn git_config_name_rest<'a>(name: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = name.get(..prefix.len())?;
+    let same = if cfg!(windows) { head.eq_ignore_ascii_case(prefix) } else { head == prefix };
+    same.then(|| &name[prefix.len()..])
+}
+
+fn git_config_count(value: &str) -> Option<u64> {
+    let rest = value.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
+    let (negative, digits) = match rest.as_bytes().first() {
+        Some(b'+') => (false, &rest[1..]),
+        Some(b'-') => (true, &rest[1..]),
+        _ => (false, rest),
+    };
+    if negative || digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u64>().ok().filter(|n| (1..=i32::MAX as u64).contains(n))
+}
+
 pub(crate) fn marker_spans(text: &str) -> Vec<Range<usize>> {
     let mut out = Vec::new();
     let mut from = 0;
@@ -434,21 +376,14 @@ pub(crate) fn marker_spans(text: &str) -> Vec<Range<usize>> {
     out
 }
 
-/// ASCII letters, digits, `_` and `-`: the characters a key is made of.
 fn is_t(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }
 
-/// Whether `at` is the start of a line: the start of the text, or right
-/// after a line feed or a JSON-escaped one (`\n`).
 fn line_start(bytes: &[u8], at: usize) -> bool {
     at == 0 || bytes[at - 1] == b'\n' || (at >= 2 && &bytes[at - 2..at] == b"\\n")
 }
 
-/// Whether a format may start at `i`: the byte before it is not a `word`
-/// byte, or is inside an exact match, or is the letter of a JSON escape
-/// (`\n`, `\t`, ...), or is a unified diff's `-` or `+` at the start of a
-/// line.
 fn starts_word(bytes: &[u8], i: usize, exact: &[bool], word: fn(u8) -> bool) -> bool {
     if i == 0 {
         return true;
@@ -463,14 +398,10 @@ fn starts_word(bytes: &[u8], i: usize, exact: &[bool], word: fn(u8) -> bool) -> 
     matches!(bytes[p], b'n' | b'r' | b't' | b'b' | b'f') && p >= 1 && bytes[p - 1] == b'\\'
 }
 
-/// How many bytes from `from` on satisfy `pred`.
 fn run_len(bytes: &[u8], from: usize, pred: fn(u8) -> bool) -> usize {
     bytes.get(from..).unwrap_or(&[]).iter().take_while(|b| pred(**b)).count()
 }
 
-/// `run_len` for a token that starts at `start`, stopping where an exact
-/// match that begins after `start` begins: a key format never runs on into
-/// an exact value written right after it.
 fn token_len(bytes: &[u8], start: usize, from: usize, pred: fn(u8) -> bool, exact: &[bool]) -> usize {
     (from..bytes.len())
         .take_while(|&k| pred(bytes[k]) && !(k > start && exact[k] && !exact[k - 1]))
@@ -481,16 +412,12 @@ fn has_digit_and_letter(run: &[u8]) -> bool {
     run.iter().any(u8::is_ascii_digit) && run.iter().any(u8::is_ascii_alphabetic)
 }
 
-/// Whether the byte at `i` ends a fixed-length token: there is none, it is
-/// inside an exact match, or it is not a `word` byte.
 fn ends_word(bytes: &[u8], i: usize, exact: &[bool], word: fn(u8) -> bool) -> bool {
     i >= bytes.len() || exact[i] || !word(bytes[i])
 }
 
-/// The github token prefixes followed by at least 36 letters and digits.
 const GITHUB_PREFIXES: [&[u8]; 5] = [b"ghp_", b"gho_", b"ghu_", b"ghs_", b"ghr_"];
 
-/// The first format that matches at `i`: where it ends and its kind.
 fn format_at(bytes: &[u8], i: usize, exact: &[bool]) -> Option<(usize, &'static str)> {
     let rest = &bytes[i..];
     let first = *rest.first()?;
@@ -498,8 +425,6 @@ fn format_at(bytes: &[u8], i: usize, exact: &[bool]) -> Option<(usize, &'static 
         return None;
     }
     if rest.starts_with(b"-----BEGIN ") {
-        // Any number of extra dashes may come first: a diff that deletes a
-        // key file puts one before every line.
         let dashes_from = i - bytes[..i].iter().rev().take_while(|b| **b == b'-').count();
         return starts_word(bytes, dashes_from, exact, is_t)
             .then(|| private_key_end(bytes, i))
@@ -557,9 +482,6 @@ fn find_from(bytes: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
         .map(|p| from + p)
 }
 
-/// Where a private key block that begins at `i` ends: after the `-----` that
-/// closes its `-----END ` line, or at the end of the text when there is no
-/// such line. `None` when the BEGIN label does not name a private key.
 fn private_key_end(bytes: &[u8], i: usize) -> Option<usize> {
     let label_start = i + "-----BEGIN ".len();
     let line_end = find_from(bytes, label_start, b"\n").unwrap_or(bytes.len());
@@ -576,9 +498,6 @@ fn private_key_end(bytes: &[u8], i: usize) -> Option<usize> {
     Some(end)
 }
 
-/// The `secret_redacted` event for one hand-off, `None` when nothing was
-/// masked. Its detail is the exit, the kinds with their counts and the
-/// evidence codes involved: never the masked content, its length or place.
 pub(crate) fn event(
     task_id: &str,
     run_id: Option<&str>,
@@ -601,7 +520,6 @@ pub(crate) fn event(
     })
 }
 
-/// Appends `event`'s row; writes nothing when nothing was masked.
 pub(crate) fn record(
     conn: &Connection,
     task_id: &str,
@@ -621,7 +539,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// A github-format test token, built so no full token is in the source.
     fn gh() -> String {
         format!("{}{}", ["gh", "p_"].concat(), "dummyDUMMY0123456789dummyDUMMY012345")
     }
@@ -642,8 +559,6 @@ mod tests {
     fn formats_respect_prefixes_boundaries_and_lengths() {
         let t20 = "dummy0123456789dummy";
         let alnum36 = "dummyDUMMY0123456789dummyDUMMY012345";
-        // (prefix, body at the threshold, kind); the body less its last
-        // character must not match
         let cases: Vec<(String, String, &str)> = vec![
             (["sk", "-ant-"].concat(), t20.to_string(), "anthropic-key"),
             (["s", "k-"].concat(), t20.to_string(), "openai-key"),
@@ -743,7 +658,6 @@ mod tests {
     #[test]
     fn overlapping_spans_merge_and_masking_twice_changes_nothing() {
         let token = gh();
-        // the exact value covers the token's first part
         let value = format!("dummy-v-{}", &token[..10]);
         let m = Masker::from_pairs(&[(value.as_str(), "test")]);
         let text = format!("a dummy-v-{token} b");
@@ -751,7 +665,6 @@ mod tests {
         assert_eq!(out, "a [redacted:test] b");
         assert_eq!(c, counts(&[("test", 1)]));
 
-        // the exact value right before a token: both masked the first time
         let m = Masker::from_pairs(&[("dummy-adjacent-1", "test")]);
         let text = format!("x dummy-adjacent-1{token} y");
         let once = m.mask_text(&text).0;
@@ -760,14 +673,12 @@ mod tests {
         assert_eq!(m.mask_text(&once).0, once);
         assert!(m.mask_text(&once).1.is_empty());
 
-        // a value equal to the marker's word leaves the markers whole
         let m = Masker::from_pairs(&[("redacted", "test")]);
         let text = format!("{token} and redacted");
         let once = m.mask_text(&text).0;
         assert_eq!(once, "[redacted:github-token] and [redacted:test]");
         assert_eq!(m.mask_text(&once).0, once);
 
-        // something that only starts like a marker does not shield a token
         let loose = format!("[redacted: see {token} ]");
         assert_eq!(masked(&loose), "[redacted: see [redacted:github-token] ]");
         let cut = format!("[redacted:github-t x {token} ]");
@@ -825,7 +736,6 @@ mod tests {
         assert!(!text.contains(&token[4..]), "{text}");
         assert!(!text.contains("dummy-key-value"), "{text}");
 
-        // nothing to mask: the same document
         let clean = json!({"b": {"c": [1, {"d": "e"}]}, "a": "plain"});
         let mut same = clean.clone();
         assert!(m.mask_value(&mut same).is_empty());
@@ -836,7 +746,6 @@ mod tests {
     fn keys_that_mask_alike_get_numbered_suffixes_in_key_order() {
         let other = format!("{}{}", ["gh", "o_"].concat(), "dummyDUMMY0123456789dummyDUMMY012345");
         let m = none();
-        // the gho_ key sorts before the ghp_ key; a literal `#2` key is kept
         let mut v = json!({
             (gh()): "second",
             (other.clone()): "first",
@@ -852,7 +761,6 @@ mod tests {
             })
         );
         assert_eq!(c, counts(&[("github-token", 2)]));
-        // masking again changes nothing
         let again = v.clone();
         assert!(m.mask_value(&mut v).is_empty());
         assert_eq!(v, again);
@@ -888,8 +796,6 @@ mod tests {
         assert!(!without.iter().any(|x| x.starts_with("RD4_UNIT_")), "listed without a known value");
     }
 
-    /// The five variables Claude Code's Linux shells set, with `extra` added
-    /// or replacing the one of the same name.
     fn git_vars(extra: &[(&str, &str)]) -> Vec<(String, String)> {
         let mut vars: BTreeMap<String, String> = [
             ("GIT_CONFIG_COUNT", "2"),
@@ -927,7 +833,6 @@ mod tests {
     fn a_git_config_key_outside_a_group_is_still_a_secret() {
         let key = |n: &str| (format!("GIT_CONFIG_KEY_{n}"), "dummy.unit.setting".to_string());
         let count = |c: &str| ("GIT_CONFIG_COUNT".to_string(), c.to_string());
-        // (variables, the KEY that belongs to no group)
         let cases: Vec<(Vec<(String, String)>, String)> = vec![
             (vec![key("0")], "GIT_CONFIG_KEY_0".into()),
             (vec![count("two"), key("0")], "GIT_CONFIG_KEY_0".into()),
@@ -941,7 +846,6 @@ mod tests {
             assert_eq!(m.mask_text("dummy.unit.setting").0, format!("[redacted:env:{stray}]"), "{stray}");
             assert_eq!(m.secret_names_among(vars), vec![stray.clone()], "{stray}");
         }
-        // a stray KEY beside a whole group goes alone
         let vars = git_vars(&[("GIT_CONFIG_KEY_2", "dummy.unit.setting")]);
         let m = Masker::load_with(None, os(&vars));
         assert_eq!(m.secret_names_among(vars), ["GIT_CONFIG_KEY_2"]);
@@ -950,7 +854,6 @@ mod tests {
 
     #[test]
     fn a_git_config_group_with_a_known_secret_value_goes_whole() {
-        // a value another secret-named variable holds
         let shared = "dummy-unit-shared-1";
         let vars = git_vars(&[("GIT_CONFIG_VALUE_0", shared), ("RD_UNIT_GIT_SECRET", shared)]);
         let m = Masker::load_with(None, os(&vars));
@@ -960,7 +863,6 @@ mod tests {
         assert_eq!(m.secret_names_among(vars), want);
         assert_eq!(m.mask_text(shared).0, "[redacted:env:RD_UNIT_GIT_SECRET]");
 
-        // a key format in a KEY's value, masked under its own kind
         let token = gh();
         let vars = git_vars(&[("GIT_CONFIG_COUNT", "3"), ("GIT_CONFIG_KEY_2", &token), ("GIT_CONFIG_VALUE_2", "x")]);
         let m = Masker::load_with(None, os(&vars));
@@ -970,7 +872,6 @@ mod tests {
         assert_eq!(m.secret_names_among(vars), want);
         assert_eq!(m.mask_text(&token).0, "[redacted:github-token]");
 
-        // a stored value, padded as the masking trims it
         let stored = "dummyUnitStoredGit1";
         let value = format!(" {stored}\n");
         let padded = git_vars(&[("GIT_CONFIG_VALUE_1", &value)]);
@@ -1056,7 +957,6 @@ mod tests {
         assert_eq!(masked(&format!("x\\n-{token}")), "x\\n-[redacted:github-token]");
         let openai = format!("{}{}", ["s", "k-"].concat(), "dummy0123456789dummy99");
         assert_eq!(masked(&format!("\n-{openai}")), "\n-[redacted:openai-key]");
-        // a `-` in the middle of a line keeps RD-1a's rule
         assert_eq!(masked(&format!("a -{token}")), format!("a -{token}"));
         assert_eq!(masked(&format!("a-{token}")), format!("a-{token}"));
         let unchanged = |text: String| assert_eq!(masked(&text), text);
@@ -1105,7 +1005,6 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let usage = std::fs::read_to_string(root.join("docs").join("phase2").join("usage.md"))
             .expect("docs/phase2/usage.md");
-        // The contract is in the public tree, so it must be read.
         let adapter = std::fs::read_to_string(root.join("docs").join("adapter-usage.md"))
             .expect("docs/adapter-usage.md");
         let texts = vec![usage, adapter];

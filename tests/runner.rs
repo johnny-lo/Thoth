@@ -1,7 +1,7 @@
 mod common;
 
 #[test]
-#[allow(clippy::type_complexity)] // a one-shot 6-column query_row tuple; a named type would be pure noise here
+#[allow(clippy::type_complexity)]
 fn run_worker_on_the_ok_scenario_reaches_completed_and_in_review() {
     let f = common::fixture();
     f.cmd().arg("init").assert().success();
@@ -51,12 +51,8 @@ fn run_worker_on_the_ok_scenario_reaches_completed_and_in_review() {
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
     assert_eq!(claims.len(), 1);
-    // Task 5: the `ok` fake fires no hooks, so it has no evidence to cite and
-    // v6 §2.5 rule 2 would reject an uncited `test_result`; it claims
-    // `completion`, which is exempt.
     assert_eq!(claims[0].0, "completion");
 
-    // the event sequence the Supervisor will poll
     let kinds: Vec<String> = conn
         .prepare("SELECT type FROM events WHERE task_id = ?1 ORDER BY seq")
         .unwrap()
@@ -76,7 +72,6 @@ fn run_worker_on_the_ok_scenario_reaches_completed_and_in_review() {
     assert_eq!(kinds[0], "task_created");
     assert_eq!(kinds.last().unwrap(), "status_change");
 
-    // the run dir got the three artefacts
     let run_dir = f
         .home_path()
         .join("repos")
@@ -89,7 +84,6 @@ fn run_worker_on_the_ok_scenario_reaches_completed_and_in_review() {
     assert!(prompt.contains("AC1: prints hello"));
     assert!(prompt.contains(&task_id));
 
-    // stream.jsonl is a faithful tee: every line is JSON and includes the result
     let stream = std::fs::read_to_string(run_dir.join("stream.jsonl")).unwrap();
     let mut saw_result = false;
     for line in stream.lines().filter(|l| !l.trim().is_empty()) {
@@ -100,14 +94,9 @@ fn run_worker_on_the_ok_scenario_reaches_completed_and_in_review() {
     }
     assert!(saw_result, "stream.jsonl must contain the result line");
 
-    // the worker's result.json is where we expect it, and we did not delete it
     assert!(wt.join(".agent").join("result.json").is_file());
 }
 
-/// I2/I3 (fix round 1): a spawn failure (harness binary does not exist) must
-/// not leave the row stuck at `queued` - the outer `run_worker` catches the
-/// error, settles the run/task `failed`, and logs to `runner-error.log`
-/// because a detached runner has no stderr a human will see.
 #[test]
 fn a_spawn_failure_settles_the_row_failed_and_writes_a_runner_error_log() {
     let f = common::fixture();
@@ -157,8 +146,6 @@ fn a_spawn_failure_settles_the_row_failed_and_writes_a_runner_error_log() {
     );
 }
 
-/// M8 (fix round 1): `run-worker` refuses to start against a row that is not
-/// `queued`, and makes no writes at all when it refuses.
 #[test]
 fn run_worker_refuses_a_non_queued_row_without_writing_anything() {
     let f = common::fixture();
@@ -225,8 +212,6 @@ fn events_of(f: &common::Fixture, run_id: &str, kind: &str) -> Vec<serde_json::V
         .collect()
 }
 
-/// Every run records which models it used and how many subagents it spawned,
-/// in one `run_usage` event; nothing is flagged when no subagent was spawned.
 #[test]
 fn a_run_records_one_run_usage_event_and_no_warning_without_subagents() {
     let f = common::fixture();
@@ -246,8 +231,6 @@ fn a_run_records_one_run_usage_event_and_no_warning_without_subagents() {
     assert_eq!(status, "in_review");
 }
 
-/// `subagent_stats.spawned > 0` adds a warning event and changes nothing else:
-/// the run and the task settle exactly as they do without it.
 #[test]
 fn spawned_subagents_add_a_warning_event_and_leave_the_settlement_unchanged() {
     let f = common::fixture();
@@ -274,8 +257,6 @@ fn spawned_subagents_add_a_warning_event_and_leave_the_settlement_unchanged() {
     assert_eq!(tstatus, "in_review");
 }
 
-/// AC4: `status TASK --json` adds `models_used` and `subagents_spawned` to each
-/// `runs[]` entry, and they are null for a run that has no usage recorded.
 #[test]
 fn status_json_reports_models_and_subagents_per_run() {
     let f = common::fixture();
@@ -295,7 +276,6 @@ fn status_json_reports_models_and_subagents_per_run() {
     assert_eq!(run["models_used"]["fake-haiku"], 12);
     assert_eq!(run["subagents_spawned"], 1);
 
-    // a run that never reached a result event has neither
     let f2 = common::fixture();
     f2.cmd().arg("init").assert().success();
     f2.add_profile("claude-b");

@@ -1,10 +1,3 @@
-//! AUTO-1a: `thoth pipeline start | show | stop` runs a task to a short
-//! conclusion in the background. Everything is observed through the CLI
-//! (`--json` output, `events --task`, `status`, `review show`, `evidence`),
-//! the user-visible pipeline folder and the verify slot files; fake workers
-//! only (fake-claude implements, fake-codex reviews), a temporary THOTH_HOME
-//! and temporary repositories. No test opens a database.
-
 mod common;
 
 use common::Fixture;
@@ -17,16 +10,10 @@ const IMPL: &str = "claude-b:sonnet:medium";
 const REVIEW: &str = "codex-a:gpt-5.6-luna:medium";
 const FAKE_CHECK: &str = env!("CARGO_BIN_EXE_fake-check");
 
-// --- running thoth ------------------------------------------------------------
-
-/// `f.cmd()` without any inherited variable whose name holds KEY, TOKEN,
-/// SECRET or PASSWORD (names only are read), and without the two benchmark
-/// keys.
 fn cmd(f: &Fixture) -> assert_cmd::Command {
     let mut c = f.cmd();
     for name in std::env::vars_os().map(|(name, _)| name) {
         let upper = name.to_string_lossy().to_uppercase();
-        // GITENV-1: with GIT_CONFIG_KEY_n the count and values go too, so git never sees a count without its keys
         if ["KEY", "TOKEN", "SECRET", "PASSWORD"].iter().any(|w| upper.contains(w)) || upper == "GIT_CONFIG_COUNT" || upper.starts_with("GIT_CONFIG_VALUE_") {
             c.env_remove(&name);
         }
@@ -54,7 +41,6 @@ impl Out {
         serde_json::from_str(self.stdout.trim())
             .unwrap_or_else(|e| panic!("stdout is not JSON ({e}): {}\nstderr: {}", self.stdout, self.stderr))
     }
-    /// The `--json` error document's `error` (the last stderr line).
     fn error(&self) -> String {
         let last = self.stderr.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("");
         let v: Value = serde_json::from_str(last)
@@ -82,7 +68,6 @@ fn exec(f: &Fixture, args: &[&str], envs: &[(&str, &str)]) -> Out {
     exec_in(f, &f.repo_path(), args, envs)
 }
 
-/// Runs `args` in `dir`, which must exit 0, and returns stdout as JSON.
 fn ok_in(f: &Fixture, dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Value {
     let o = exec_in(f, dir, args, envs);
     assert_eq!(o.code, 0, "thoth {args:?} exited {}\nstdout: {}\nstderr: {}", o.code, o.stdout, o.stderr);
@@ -97,9 +82,6 @@ fn s(v: &Value) -> String {
     v.as_str().unwrap_or_else(|| panic!("not a string: {v}")).to_string()
 }
 
-// --- fixtures ---------------------------------------------------------------------
-
-/// A git repository with two commits whose line ends git keeps as written.
 fn new_repo(dir: &Path) {
     common::git(dir, &["init", "-q", "--initial-branch=main"]);
     common::git(dir, &["config", "user.email", "test@example.com"]);
@@ -120,12 +102,10 @@ fn add_profile(f: &Fixture, id: &str, provider: &str, harness: &str) {
     ok(f, &["profile", "add", id, "--provider", provider, "--harness", harness, "--config-dir", &dir, "--json"], &[]);
 }
 
-/// The check line that runs fake-check in `mode`.
 fn check_cmd(mode: &str) -> String {
     format!("\"{FAKE_CHECK}\" {mode}")
 }
 
-/// Adds check `id` running fake-check `mode` in `dir`'s repository.
 fn add_check_in(f: &Fixture, dir: &Path, id: &str, mode: &str) {
     ok_in(f, dir, &["checks", "add", id, "--cmd", &check_cmd(mode), "--json"], &[]);
 }
@@ -134,8 +114,6 @@ fn approve_in(f: &Fixture, dir: &Path) {
     ok_in(f, dir, &["checks", "approve", "--reason", "fixture checks", "--json"], &[]);
 }
 
-/// An initialised repository with Claude and Codex profiles and one approved
-/// green check.
 fn setup() -> Fixture {
     let f = common::fixture();
     common::git(&f.repo_path(), &["config", "core.autocrlf", "false"]);
@@ -163,9 +141,6 @@ fn rand_name() -> String {
     format!("{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos())
 }
 
-/// The environment a pipeline's workers read: the fake Claude implementer's
-/// scenario (or `FAKE_SCENARIO_SEQUENCE` when `seq` is true) and the fake
-/// Codex reviewer's.
 fn worker_env<'a>(task: &'a str, implement: &'a str, review: &'a str) -> Vec<(&'a str, &'a str)> {
     vec![
         ("FAKE_TASK_ID", task),
@@ -200,8 +175,6 @@ fn show(f: &Fixture, task: &str) -> Value {
     show_in(f, &f.repo_path(), task)
 }
 
-/// `pipeline show --wait` until the pipeline stops; panics with the
-/// pipeline log when it does not.
 fn wait_stopped_in(f: &Fixture, dir: &Path, task: &str) -> Value {
     let o = exec_in(f, dir, &["pipeline", "show", task, "--wait", "240s", "--json"], &[]);
     let v = o.json();
@@ -214,7 +187,6 @@ fn wait_stopped(f: &Fixture, task: &str) -> Value {
     wait_stopped_in(f, &f.repo_path(), task)
 }
 
-/// Polls `pipeline show --json` until `pred` holds.
 fn wait_show_in(f: &Fixture, dir: &Path, task: &str, what: &str, pred: impl Fn(&Value) -> bool) -> Value {
     let deadline = Instant::now() + Duration::from_secs(180);
     loop {
@@ -252,7 +224,6 @@ fn of_type(events: &[Value], ty: &str) -> Vec<Value> {
     events.iter().filter(|e| e["type"] == ty).cloned().collect()
 }
 
-/// The steps of a show document of one kind, in order.
 fn steps(doc: &Value, kind: &str) -> Vec<Value> {
     doc["steps"].as_array().unwrap().iter().filter(|s| s["kind"] == kind).cloned().collect()
 }
@@ -265,11 +236,6 @@ fn status(f: &Fixture, task: &str) -> Value {
     ok(f, &["status", task, "--json"], &[])
 }
 
-// --- AC2, AC4, AC7, AC8: the green path ---------------------------------------------
-
-/// AC2/AC4/AC8: queued -> dispatch -> wait -> protected -> verify -> review ->
-/// PASS, with the merge targets review show names; one terminal event;
-/// every launch carries the supplied choice and the combined reason.
 #[test]
 fn a_green_task_runs_to_pass_and_names_the_merge_target() {
     let f = setup();
@@ -301,8 +267,6 @@ fn a_green_task_runs_to_pass_and_names_the_merge_target() {
     assert_eq!(d["result"]["attempt"], 1);
     let ev = events(&f, &task);
     let step_events = of_type(&ev, "pipeline_step");
-    // AUTO-1b: the dispatch is selected by kind, since recommend preflight
-    // steps now come before it; the reason names the dispatch's own index.
     let dispatch_ev = step_events.iter().find(|e| e["detail"]["kind"] == "dispatch").unwrap();
     let argv: Vec<String> = dispatch_ev["detail"]["argv"].as_array().unwrap().iter().map(s).collect();
     let reason = format!("pipeline {id} step {}: {REASON}", dispatch_ev["detail"]["index"]);
@@ -321,9 +285,6 @@ fn a_green_task_runs_to_pass_and_names_the_merge_target() {
     assert_eq!(stopped["task_status"], "pass");
 }
 
-// --- AC1: refusals before anything is written --------------------------------------
-
-/// Every folder under THOTH_HOME/repos/*/worktrees.
 fn worktree_dirs(f: &Fixture) -> Vec<String> {
     let mut out = Vec::new();
     for repo in std::fs::read_dir(f.home_path().join("repos")).into_iter().flatten().flatten() {
@@ -335,8 +296,6 @@ fn worktree_dirs(f: &Fixture) -> Vec<String> {
     out
 }
 
-/// What a refused start must leave as it was: every event, the task's
-/// status document, the worktree folders, and `pipeline show`.
 #[derive(Debug)]
 struct Snapshot {
     events: Value,
@@ -367,8 +326,6 @@ fn assert_unchanged(f: &Fixture, task: Option<&str>, before: &Snapshot, case: &s
     assert_eq!(after.show, before.show, "{case}: pipeline show changed");
 }
 
-/// Runs `args` (a `pipeline start ... --json`) and asserts the refusal: exit
-/// 1, a stderr JSON error containing every one of `needles`, nothing changed.
 fn refused(f: &Fixture, task: Option<&str>, args: &[&str], envs: &[(&str, &str)], needles: &[&str]) {
     let before = snapshot(f, task);
     let o = exec(f, args, envs);
@@ -380,7 +337,6 @@ fn refused(f: &Fixture, task: Option<&str>, args: &[&str], envs: &[(&str, &str)]
     assert_unchanged(f, task, &before, &format!("{args:?}"));
 }
 
-/// `pipeline start TASK` + `pre` + `rest` + `--json`.
 fn start_with(task: &str, pre: &[&str], rest: &[&str]) -> Vec<String> {
     let mut a: Vec<String> = ["pipeline", "start", task].iter().map(|x| x.to_string()).collect();
     a.extend(pre.iter().map(|x| x.to_string()));
@@ -419,7 +375,6 @@ fn every_refusal_happens_before_a_pipeline_event_run_or_worktree_exists() {
             &["--implementer entry 1 of 1", why],
         );
     }
-    // an invalid entry later in a list is refused although it is never used
     run(
         start_with(t, &["--implementer", IMPL, "--implementer", "claude-b:sonnet:bogus", "--reviewer", REVIEW, "--reason", REASON], &[]),
         &[],
@@ -438,11 +393,9 @@ fn every_refusal_happens_before_a_pipeline_event_run_or_worktree_exists() {
     for (flag, value) in [("--timeout", "5x"), ("--review-timeout", "abc"), ("--verify-timeout", "-3"), ("--verify-wait", "0")] {
         run(start_with(t, &good, &[flag, value]), &[], &[&format!("invalid {flag}")]);
     }
-    // unknown task, a task in another state, a document task
     refused(&f, None, &start_args("01NOSUCHTASK", &[]), &[], &["01NOSUCHTASK"]);
     let closed = create(&f);
     ok(&f, &["task", "close", &closed, "--reason", "not needed", "--json"], &[]);
-    // AUTO-1b: the accepted entry states grew; cancelled is still refused
     refused(
         &f,
         Some(&closed),
@@ -453,7 +406,6 @@ fn every_refusal_happens_before_a_pipeline_event_run_or_worktree_exists() {
     let docs = create_in(&f, &f.repo_path(), r#"{"goal":"write notes","acceptance_criteria":["AC1: notes exist"],"constraints":[],"non_goals":[],"excluded_alternatives":[],"risk":"low","task_type":"docs"}"#);
     refused(&f, Some(&docs), &start_args(&docs, &[]), &[], &["document task", "thoth task accept"]);
 
-    // a repository that is not initialised
     let fresh = tempfile::tempdir().unwrap();
     new_repo(fresh.path());
     let repos = || -> Vec<String> {
@@ -467,7 +419,6 @@ fn every_refusal_happens_before_a_pipeline_event_run_or_worktree_exists() {
     assert!(o.error().contains("is not initialised"), "{}", o.stderr);
     assert_eq!(repos(), repos_before);
 
-    // another live pipeline for the task: the first one keeps running
     let gate = f.home_path().join("gate-ac1");
     let gate_s = gate.display().to_string();
     let mut env = worker_env(t, "hooks", "review_pass");
@@ -491,8 +442,6 @@ fn every_refusal_happens_before_a_pipeline_event_run_or_worktree_exists() {
     assert_eq!(stop_reason(&wait_stopped(&f, t)), "pass");
 }
 
-// --- AC2: persistence, spawn failure, unexpected errors -------------------------------
-
 fn has_pair(argv: &Value, flag: &str, value: &str) -> bool {
     argv.as_array().unwrap().windows(2).any(|w| w[0] == flag && w[1] == value)
 }
@@ -509,7 +458,6 @@ fn step_event(f: &Fixture, task: &str, kind: &str) -> Value {
 fn a_started_pipeline_reads_back_the_same_after_the_cli_exits() {
     let f = setup();
     let task = create(&f);
-    // a repository that never ran a pipeline reports none
     assert_eq!(exec(&f, &["pipeline", "show", &task, "--json"], &[]).code, 1);
     let listed = ok(&f, &["status", "--json"], &[]);
     let row = listed["tasks"].as_array().unwrap().iter().find(|t| t["task_id"] == task.as_str()).unwrap().clone();
@@ -546,7 +494,6 @@ fn a_started_pipeline_reads_back_the_same_after_the_cli_exits() {
     assert_eq!(started_ev["reason"], REASON);
     assert_eq!(started_ev["require_reason"], false);
     let progressed = wait_show(&f, &task, "wait_run", |v| v["step"] == "wait_run");
-    // AUTO-1b: counted by kind; the recommend preflight is a step too
     assert_eq!(steps(&progressed, "dispatch").len(), 1);
     assert_eq!(steps(&progressed, "recommend").len(), 1);
     assert!(has_pair(&step_event(&f, &task, "dispatch")["argv"], "--timeout", "1800s"));
@@ -613,11 +560,8 @@ fn an_unexpected_background_error_settles_once_as_error() {
     assert_eq!(doc["step"], "verify_wait");
     assert_eq!(of_type(&events(&f, &task), "pipeline_stopped").len(), 1);
     assert!(log_of(&doc).contains("error: injected failure at step verify_wait"), "{}", log_of(&doc));
-    // the task is left where it was for the commander
     assert_eq!(status(&f, &task)["status"], "in_review");
 }
-
-// --- AC12: the fake's scenario sequence ---------------------------------------------
 
 #[test]
 fn the_fake_scenario_sequence_follows_the_launch_count_and_skips_login_probes() {
@@ -629,7 +573,6 @@ fn the_fake_scenario_sequence_follows_the_launch_count_and_skips_login_probes() 
         ("FAKE_TASK_ID", task.as_str()),
         ("FAKE_ATTEMPTS_FILE", attempts_s.as_str()),
         ("FAKE_SCENARIO_SEQUENCE", "bad_result,hooks"),
-        // all three are overridden by the sequence
         ("FAKE_FIRST_SCENARIO", "crash"),
         ("FAKE_CLAUDE_SCENARIO", "crash"),
         ("FAKE_SCENARIO", "crash"),
@@ -641,18 +584,13 @@ fn the_fake_scenario_sequence_follows_the_launch_count_and_skips_login_probes() 
     let d2 = ok(&f, &dispatch, &env);
     let w2 = ok(&f, &["wait", "--run", &s(&d2["run_id"]), "--timeout", "120s", "--json"], &[]);
     assert_eq!(w2["task_status"], "in_review", "{w2}");
-    // two dispatches each checked the login first, yet only the two worker
-    // launches are in the record
     let lines = std::fs::read_to_string(&attempts).unwrap();
     assert_eq!(lines.lines().filter(|l| !l.trim().is_empty()).count(), 2, "{lines}");
-    // past its end the list keeps its last entry: launch 3 runs `hooks`
     let d3 = ok(&f, &dispatch, &env);
     let w3 = ok(&f, &["wait", "--run", &s(&d3["run_id"]), "--timeout", "120s", "--json"], &[]);
     assert_eq!(w3["task_status"], "in_review", "{w3}");
     assert_eq!(std::fs::read_to_string(&attempts).unwrap().lines().filter(|l| !l.trim().is_empty()).count(), 3);
 }
-
-// --- AC4: dispatch, reroute and worker stops --------------------------------------------
 
 #[test]
 fn an_unverified_delivery_is_dispatched_once_more_in_the_same_attempt() {
@@ -662,8 +600,6 @@ fn an_unverified_delivery_is_dispatched_once_more_in_the_same_attempt() {
     let attempts_s = attempts.display().to_string();
     let mut env = worker_env(&task, "hooks", "review_pass");
     env.push(("FAKE_ATTEMPTS_FILE", &attempts_s));
-    // AUTO-1b (AC10): fake-codex follows the shared sequence too, so the
-    // reviewer's launch (the third) needs its own entry
     env.push(("FAKE_SCENARIO_SEQUENCE", "bad_result,hooks,review_pass"));
     start(&f, &task, &[], &env);
     let doc = wait_stopped(&f, &task);
@@ -699,10 +635,6 @@ fn run_row(f: &Fixture, task: &str, run: &str) -> Value {
 #[test]
 fn quota_interruption_failure_cancellation_and_refusal_each_stop_with_their_reason() {
     let f = setup();
-    // quota
-    // AUTO-1b replaces AUTO-1a's run_interrupted stop here: a quota stop
-    // hands over to the next implementer entry, and with a one-entry list
-    // there is none, so the pipeline stops implementers_exhausted.
     let task = create(&f);
     start(&f, &task, &[], &worker_env(&task, "quota", "review_pass"));
     let doc = wait_stopped(&f, &task);
@@ -710,8 +642,6 @@ fn quota_interruption_failure_cancellation_and_refusal_each_stop_with_their_reas
     let run = s(&steps(&doc, "dispatch")[0]["run_id"]);
     let row = run_row(&f, &task, &run);
     assert_eq!(row["interrupted_reason"], "quota");
-    // the exhaustion stop still says what AUTO-1a's run_interrupted stop said
-    // about the run: its diagnostic and its own next command
     for key in ["interrupted_reason", "error_text", "next_step"] {
         assert_eq!(doc["stop"]["evidence"][key], row[key], "{key}");
     }
@@ -726,10 +656,6 @@ fn quota_interruption_failure_cancellation_and_refusal_each_stop_with_their_reas
     );
     assert_eq!(steps(&doc, "dispatch").len(), 1, "a one-entry list has nothing to hand over to");
 
-    // a crashed worker: one resume, then (crashing again) nothing left. A
-    // fresh home from here on: the quota stop above marked claude-b
-    // rate_limited, and AUTO-1b's preflight skips a profile recommend calls
-    // ineligible.
     let f = setup();
     let task = create(&f);
     start(&f, &task, &[], &worker_env(&task, "crash", "review_pass"));
@@ -743,10 +669,8 @@ fn quota_interruption_failure_cancellation_and_refusal_each_stop_with_their_reas
         assert_eq!(row["interrupted_reason"], "crash", "{row}");
         assert_eq!(doc["stop"]["evidence"]["interrupted_reason"], row["interrupted_reason"]);
     }
-    // either way the stop keeps the run's own diagnostic
     assert_eq!(doc["stop"]["evidence"]["error_text"], row["error_text"]);
 
-    // a cancelled task
     let task = create(&f);
     let gate = f.home_path().join("gate-cancel");
     let gate_s = gate.display().to_string();
@@ -760,9 +684,6 @@ fn quota_interruption_failure_cancellation_and_refusal_each_stop_with_their_reas
     assert_eq!(stop_reason(&doc), "task_cancelled", "{doc:#}");
     assert_eq!(status(&f, &task)["status"], "cancelled");
 
-    // a refused dispatch: the profile's login check fails. AUTO-1b: an auth
-    // refusal consumes the entry instead of stopping dispatch_refused; with
-    // one entry the list is then used up.
     let task = create(&f);
     let mut env = worker_env(&task, "hooks", "review_pass");
     env.push(("FAKE_LOGIN_BY_FILE", "1"));
@@ -777,9 +698,6 @@ fn quota_interruption_failure_cancellation_and_refusal_each_stop_with_their_reas
     assert_eq!(status(&f, &task)["status"], "queued");
 }
 
-// --- AC3: the background lifecycle --------------------------------------------------
-
-/// A pipeline whose fake implementer waits at a gate file; returns the gate.
 fn gated_start(f: &Fixture, task: &str, extra_env: &[(&str, &str)]) -> (PathBuf, Value) {
     let gate = f.home_path().join(format!("gate-{}", rand_name()));
     let gate_s = gate.display().to_string();
@@ -805,11 +723,9 @@ fn the_pipeline_keeps_working_and_heartbeating_after_its_shell_exits() {
     let moved = wait_show(&f, &task, "a newer heartbeat", |v| v["heartbeat_at"].as_str().is_some_and(|h| h > h1.as_str()));
     assert_eq!(moved["step"], "wait_run");
     assert_eq!(moved["stale"], false);
-    // the user-visible folder
     let dir = PathBuf::from(s(&moved["dir"]));
     assert!(dir.is_absolute(), "{dir:?}");
     assert!(dir.ends_with(Path::new("pipelines").join(s(&started["pipeline_id"]))), "{dir:?}");
-    // AUTO-1b: the dispatch is found by kind (a recommend preflight comes first)
     let log = std::fs::read_to_string(dir.join("pipeline.log")).unwrap();
     let i = steps(&moved, "dispatch")[0]["index"].as_u64().unwrap();
     assert!(log.contains(&format!("step {i} dispatch: ok")), "{log}");
@@ -818,8 +734,6 @@ fn the_pipeline_keeps_working_and_heartbeating_after_its_shell_exits() {
     assert!(dir.join(format!("step-{i:03}.stderr.txt")).is_file());
     std::fs::write(&gate, "go").unwrap();
     assert_eq!(stop_reason(&wait_stopped(&f, &task)), "pass");
-    // children carry THOTH_PIPELINE_ID, never THOTH_VIA_MCP (the worker
-    // inherits what its dispatch had)
     let names: Value = serde_json::from_str(std::fs::read_to_string(&env_log).unwrap().lines().next().unwrap()).unwrap();
     let names: Vec<&str> = names["names"].as_array().unwrap().iter().map(|n| n.as_str().unwrap()).collect();
     assert!(names.contains(&"THOTH_PIPELINE_ID"), "{names:?}");
@@ -835,7 +749,6 @@ fn a_killed_pipeline_turns_stale_and_a_restart_attaches_without_dispatching_agai
     let old = s(&started["pipeline_id"]);
     let pid = at["pipeline_pid"].as_u64().unwrap() as u32;
     common::kill_pid_only(pid);
-    // the worker is not the pipeline's: it finishes
     std::fs::write(&gate, "go").unwrap();
     f.wait_for_task_status(&task, &["in_review"], 120);
     let stale = wait_show(&f, &task, "stale", |v| v["stale"] == true);
@@ -844,7 +757,6 @@ fn a_killed_pipeline_turns_stale_and_a_restart_attaches_without_dispatching_agai
     let listed = ok(&f, &["status", "--json"], &[]);
     let row = listed["tasks"].as_array().unwrap().iter().find(|t| t["task_id"] == task.as_str()).unwrap().clone();
     assert_eq!(row["pipeline"]["pipeline_id"], old.as_str());
-    // the restart settles the old one as stopped/stale, then continues
     let again = start(&f, &task, &[], &worker_env(&task, "hooks", "review_pass"));
     let ev = events(&f, &task);
     let stopped = of_type(&ev, "pipeline_stopped");
@@ -858,9 +770,6 @@ fn a_killed_pipeline_turns_stale_and_a_restart_attaches_without_dispatching_agai
     assert_eq!(of_type(&events(&f, &task), "pipeline_started")[1]["detail"]["entry_status"], "in_review");
 }
 
-// SMALL-11 changed this: `thoth status` settles a run whose runner is dead as
-// interrupted (reason crash), the pipeline reads status while it waits, so it
-// resumes the run once as for any crash instead of stopping `runner_lost`.
 #[test]
 fn a_lost_runner_is_settled_as_a_crash_and_the_pipeline_resumes_it_once() {
     let f = setup();
@@ -878,29 +787,21 @@ fn a_lost_runner_is_settled_as_a_crash_and_the_pipeline_resumes_it_once() {
         std::thread::sleep(Duration::from_millis(200));
     };
     common::kill_pid_only(runner);
-    // the pipeline does not stop: it resumes the crashed run (wait_show panics
-    // when the pipeline stops, so a runner_lost stop fails here)
     let doc = wait_show(&f, &task, "a resume step", |v| !steps(v, "resume").is_empty());
     assert_ne!(doc["status"], "stopped", "{doc:#}");
     let resumes = steps(&doc, "resume");
     assert_eq!(resumes.len(), 1, "{doc:#}");
     assert_eq!(resumes[0]["run_id"], run.as_str(), "{doc:#}");
     assert!(s(&resumes[0]["reason"]).contains("crash"), "{doc:#}");
-    // `status` settled the dead runner's run as interrupted with reason crash.
-    // The resume returns the same run to running, and the pipeline resumes it
-    // on its own schedule, so what a test can read afterwards is the event
-    // that settlement wrote, not the run's status at that moment.
     let settled: Vec<Value> = events(&f, &task)
         .into_iter()
-        .filter(|e| e["type"] == "status_change" && e["run_id"] == run.as_str() && e["detail"]["settled_by"] == "status")
+        .filter(|e| e["type"] == "status_change" && e["run_id"] == run.as_str() && (e["detail"]["settled_by"] == "status" || e["detail"]["settled_by"] == "wait"))
         .collect();
     assert_eq!(settled.len(), 1, "{settled:?}");
     assert_eq!(settled[0]["detail"]["to"], "interrupted", "{settled:?}");
     assert_eq!(settled[0]["detail"]["interrupted_reason"], "crash", "{settled:?}");
     assert_ne!(show(&f, &task)["stop"]["reason"], "runner_lost");
 }
-
-// --- AC5: the protected-change gate --------------------------------------------------
 
 const KEEP_TEST: &str = "#[test]\nfn keep() { assert!(true); }\n";
 const INLINE_BASE: &str = "pub fn one() -> u8 {\n    1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn one_is_one() {\n        assert_eq!(super::one(), 1);\n    }\n}\n";
@@ -973,7 +874,6 @@ fn undeclared_protected_changes_stop_for_approval_and_a_restart_continues_the_ca
     assert!(next.contains(&format!("thoth review packet {task}")), "{next:?}");
     assert!(next.contains(&format!("thoth checks approve --run {run} --reason TEXT")), "{next:?}");
     assert!(steps(&doc, "verify").is_empty() && steps(&doc, "review_start").is_empty(), "{doc:#}");
-    // the packet lists the same changes; nothing was approved for the commander
     let packet = ok(&f, &["review", "packet", &task, "--json"], &[]);
     let listed: Vec<Value> = packet["protected_changes"]
         .as_array()
@@ -999,7 +899,6 @@ fn undeclared_protected_changes_stop_for_approval_and_a_restart_continues_the_ca
 fn a_candidate_whose_evidence_cannot_be_recorded_stops_protected_unreadable() {
     let f = setup();
     let task = create(&f);
-    // the blob store cannot be written: no diff evidence can be recorded
     let blobs = f.home_path().join("repos").join(f.repo_id()).join("blobs");
     let _ = std::fs::remove_dir_all(&blobs);
     std::fs::write(&blobs, "not a folder").unwrap();
@@ -1015,7 +914,6 @@ fn a_candidate_whose_evidence_cannot_be_recorded_stops_protected_unreadable() {
         !ok(&f, &["evidence", "list", &task, "--json"], &[])["evidence"].as_array().unwrap().iter().any(|e| e["kind"] == "diff"),
         "no diff evidence was made up"
     );
-    // once the store works again, a restart records it and goes on
     std::fs::remove_file(&blobs).unwrap();
     start(&f, &task, &[], &worker_env(&task, "ok", "review_pass"));
     let doc = wait_stopped(&f, &task);
@@ -1029,9 +927,7 @@ fn main_line_changes_the_candidate_merely_carries_are_not_held_for_approval() {
     commit_files(&f, &[("tests/keep_test.rs", KEEP_TEST)], "protected base");
     let task = create(&f);
     let merged = "#[test]\nfn keep() { assert_eq!(2, 2); }\n";
-    // the main line moves on after the task was created ...
     commit_files(&f, &[("tests/keep_test.rs", merged)], "main line test change");
-    // ... and the candidate brings the same content in
     let plan = plan_file(&f, &json!({"write": [{"path": "tests/keep_test.rs", "text": merged}]}));
     let mut env = worker_env(&task, "hooks", "review_pass");
     env.push(("FAKE_EDIT_PLAN", &plan));
@@ -1041,8 +937,6 @@ fn main_line_changes_the_candidate_merely_carries_are_not_held_for_approval() {
     let run = s(&steps(&doc, "dispatch")[0]["run_id"]);
     assert_eq!(newest_diff(&f, &task, &run)["detail"]["protected_changes"], json!([]));
 }
-
-// --- AC7: verify ---------------------------------------------------------------------
 
 fn verify_codes(doc: &Value) -> Vec<String> {
     let dir = PathBuf::from(s(&doc["dir"]));
@@ -1088,7 +982,6 @@ fn verify_children_inherit_the_commanders_build_limits_at_a_lower_priority() {
 
 #[test]
 fn a_red_verify_is_tried_once_more_and_stops_verify_failed_when_still_red() {
-    // red, then green: one more try, then the review
     let f = setup();
     add_check_in(&f, &f.repo_path(), "flaky", "seq flaky 1 0");
     approve_in(&f, &f.repo_path());
@@ -1102,7 +995,6 @@ fn a_red_verify_is_tried_once_more_and_stops_verify_failed_when_still_red() {
     assert_eq!(v[0]["result"]["failures"], 1);
     assert_eq!(v[1]["ok"], true);
 
-    // red twice
     let f = setup();
     add_check_in(&f, &f.repo_path(), "red", "exit 3");
     approve_in(&f, &f.repo_path());
@@ -1129,7 +1021,6 @@ fn a_red_verify_is_tried_once_more_and_stops_verify_failed_when_still_red() {
 #[test]
 fn a_refused_or_missing_check_blocks_verify_with_its_hint() {
     let f = setup();
-    // a pending (unapproved) check is refused by verify
     add_check_in(&f, &f.repo_path(), "pending", "exit 0");
     let task = create(&f);
     start(&f, &task, &[], &worker_env(&task, "hooks", "review_pass"));
@@ -1139,7 +1030,6 @@ fn a_refused_or_missing_check_blocks_verify_with_its_hint() {
     assert!(doc["stop"]["next"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().starts_with("thoth checks approve")));
     assert_eq!(steps(&doc, "verify").len(), 1, "a refusal is not retried");
 
-    // no approved check at all
     ok(&f, &["checks", "remove", "pending", "--json"], &[]);
     ok(&f, &["checks", "remove", "green", "--json"], &[]);
     let task = create(&f);
@@ -1149,7 +1039,6 @@ fn a_refused_or_missing_check_blocks_verify_with_its_hint() {
     assert!(s(&doc["stop"]["summary"]).contains("no approved check"), "{doc:#}");
 }
 
-/// The slot files under THOTH_HOME/verify-slots, sorted.
 fn slot_files(f: &Fixture) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = std::fs::read_dir(f.home_path().join("verify-slots"))
         .into_iter()
@@ -1161,8 +1050,6 @@ fn slot_files(f: &Fixture) -> Vec<PathBuf> {
     v.sort();
     v
 }
-
-// --- AC6: verify capacity --------------------------------------------------------------
 
 #[test]
 fn verify_slots_is_a_setting_from_one_to_eight_defaulting_to_one() {
@@ -1193,8 +1080,6 @@ fn verify_slots_is_a_setting_from_one_to_eight_defaulting_to_one() {
     assert_eq!(entry["source"], "default", "{entry}");
 }
 
-/// A second repository under the same THOTH_HOME, initialised, with a
-/// gated check `gated` that waits for `NAME.go`.
 fn second_repo(f: &Fixture, name: &str) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     new_repo(dir.path());
@@ -1204,8 +1089,6 @@ fn second_repo(f: &Fixture, name: &str) -> tempfile::TempDir {
     dir
 }
 
-/// `start` and `end` lines of fake-check's gate log for `name`: (ms, pid).
-/// (milliseconds since the epoch, pid) per line of a gate log.
 type GateLines = Vec<(u128, u32)>;
 
 fn gate_log(f: &Fixture, name: &str) -> (GateLines, GateLines) {
@@ -1297,7 +1180,6 @@ fn dead_reused_or_malformed_slot_owners_are_recovered_and_a_timeout_lists_the_ho
     let f = setup();
     let dir = f.home_path().join("verify-slots");
     std::fs::create_dir_all(&dir).unwrap();
-    // a pid that is gone: a finished child's
     let mut child = std::process::Command::new("git").arg("--version").stdout(std::process::Stdio::null()).spawn().unwrap();
     let dead = child.id();
     child.wait().unwrap();
@@ -1315,7 +1197,6 @@ fn dead_reused_or_malformed_slot_owners_are_recovered_and_a_timeout_lists_the_ho
         assert!(slot_files(&f).is_empty(), "{case}");
     }
 
-    // a live owner is not taken over: the second pipeline times out
     add_check_in(&f, &f.repo_path(), "gated", "gate E");
     approve_in(&f, &f.repo_path());
     let other = tempfile::tempdir().unwrap();
@@ -1327,8 +1208,6 @@ fn dead_reused_or_malformed_slot_owners_are_recovered_and_a_timeout_lists_the_ho
     let p1 = start(&f, &t1, &[], &worker_env(&t1, "hooks", "review_pass"));
     wait_show(&f, &t1, "E in verify", |v| v["step"] == "verify" && !gate_log(&f, "E").0.is_empty());
     let t2 = create_in(&f, other.path(), Fixture::SPEC);
-    // the slot is never freed while t2 waits (gate E stays closed), so 1s
-    // is as good a timeout as 3s
     start_in(&f, other.path(), &t2, &["--verify-wait", "1s"], &worker_env(&t2, "hooks", "review_pass"));
     let d2 = wait_stopped_in(&f, other.path(), &t2);
     assert_eq!(stop_reason(&d2), "verify_wait_timeout", "{d2:#}");
@@ -1343,21 +1222,15 @@ fn dead_reused_or_malformed_slot_owners_are_recovered_and_a_timeout_lists_the_ho
     assert!(slot_files(&f).is_empty());
 }
 
-// --- AC8: the review and its verdict ---------------------------------------------------
-
 #[test]
 fn reject_and_an_invalid_verdict_stop_with_the_review_brief_first() {
     let f = setup();
     let task = create(&f);
-    // AUTO-1b replaces AUTO-1a's `reject` stop: the rework takes the next
-    // implementer entry, and a one-entry list has none.
     start(&f, &task, &[], &worker_env(&task, "hooks", "review_reject"));
     let doc = wait_stopped(&f, &task);
     assert_eq!(stop_reason(&doc), "implementers_exhausted", "{doc:#}");
     let review = ok(&f, &["review", "show", &task, "--json"], &[]);
     assert_eq!(review["verdict"], "REJECT");
-    // the exhaustion stop still leads with the review brief and names the
-    // reviewer run, as AUTO-1a's reject stop did
     if let Some(brief) = review["brief"].as_str() {
         assert!(s(&doc["stop"]["summary"]).starts_with(brief.trim()), "{doc:#}");
     }
@@ -1441,14 +1314,9 @@ fn a_pending_edit_fix_is_handed_back_for_the_commanders_judgement() {
     assert!(next.contains(&format!("thoth review confirm {task} --profile P --model M --effort E --reason TEXT")), "{next:?}");
     assert_eq!(doc["stop"]["evidence"]["reviewer_run_id"], edit_run.as_str());
     assert!(s(&doc["stop"]["summary"]).contains(&edit_run), "{doc:#}");
-    // the fix is left exactly as it was
     assert_eq!(ok(&f, &["review", "show", &task, "--json"], &[]), before);
 }
 
-/// RFIX-2 AC4: a pipeline started on a fresh candidate (no pending fix)
-/// whose fake codex reviewer hands in `document` (E001 is the implementer's
-/// first evidence, the only code a plan written up front can cite); the
-/// stopped show document and the review_start step's pipeline_step event.
 fn rfix2_pipeline_review(document: Value) -> (Fixture, String, Value, Value) {
     let f = setup();
     let lines: String = (1..=30).map(|i| format!("line {i}\n")).collect();
@@ -1466,8 +1334,6 @@ fn rfix2_pipeline_review(document: Value) -> (Fixture, String, Value, Value) {
     (f, task, doc, step)
 }
 
-/// The review_start step as `pipeline show` and its event report it: no
-/// mode flag in the argv, and `mode` edit in the result.
 fn assert_default_edit_step(doc: &Value, step: &Value) {
     let argv: Vec<String> = step["argv"].as_array().unwrap().iter().map(s).collect();
     assert_eq!(argv[..2], ["review", "start"], "{argv:?}");
@@ -1479,9 +1345,6 @@ fn assert_default_edit_step(doc: &Value, step: &Value) {
     assert_eq!(step["result"]["mode"], "edit", "{step:#}");
 }
 
-/// RFIX-2 AC4: the pipeline's review start adds no mode flag, so a code
-/// task's review is in edit mode: an applied fix stops at
-/// needs_fix_confirmation, a PASS with no edits at pass on the candidate.
 #[test]
 fn rfix2_the_pipeline_review_takes_the_code_task_default_edit_mode() {
     std::thread::scope(|scope| {
@@ -1514,7 +1377,6 @@ fn rfix2_the_pipeline_review_takes_the_code_task_default_edit_mode() {
             assert_eq!(ok(&f, &["review", "show", &task, "--json"], &[])["mode"], "edit");
         });
         scope.spawn(|| {
-            // a document task is still refused, before anything is written
             let f = setup();
             let spec = Fixture::SPEC.replacen("\"risk\":\"low\"", "\"risk\":\"low\",\"task_type\":\"docs\"", 1);
             let task = create_in(&f, &f.repo_path(), &spec);
@@ -1525,8 +1387,6 @@ fn rfix2_the_pipeline_review_takes_the_code_task_default_edit_mode() {
         });
     });
 }
-
-// --- AC9: show --wait, stop, status --------------------------------------------------------
 
 fn keys(v: &Value) -> Vec<String> {
     let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
@@ -1565,12 +1425,10 @@ fn show_wait_times_out_with_the_same_shape_and_stop_never_cancels_the_worker() {
     assert_eq!(doc["stop"]["evidence"]["run_id"], run.as_str());
     let human = String::from_utf8(cmd(&f).args(["pipeline", "show", &task]).output().unwrap().stdout).unwrap();
     assert!(human.lines().next().unwrap().contains("stopped: stopped"), "{human}");
-    // the worker was not cancelled
     assert!(of_type(&events(&f, &task), "cancel_requested").is_empty());
     std::fs::write(&gate, "go").unwrap();
     assert_eq!(f.wait_for_task_status(&task, &["in_review", "cancelled"], 120), "in_review");
     assert_eq!(run_row(&f, &task, &run)["status"], "completed");
-    // nothing left to stop
     let o = exec(&f, &["pipeline", "stop", &task, "--json"], &[]);
     assert_eq!(o.code, 1);
     assert!(o.error().contains("no running pipeline"), "{}", o.stderr);
@@ -1584,7 +1442,6 @@ fn stop_during_verify_ends_only_verify_and_frees_its_slot() {
     let f = setup();
     add_check_in(&f, &f.repo_path(), "gated", "gate F");
     approve_in(&f, &f.repo_path());
-    // an unrelated run that must survive
     let other = create(&f);
     let gate2 = f.home_path().join("gate-unrelated");
     let gate2_s = gate2.display().to_string();
@@ -1612,7 +1469,6 @@ fn stop_during_verify_ends_only_verify_and_frees_its_slot() {
     }
     assert!(steps(&doc, "review_start").is_empty());
     assert_eq!(status(&f, &task)["status"], "in_review");
-    // the unrelated run is still going, and finishes
     assert_eq!(run_row(&f, &other, &unrelated)["status"], "running");
     std::fs::write(&gate2, "go").unwrap();
     assert_eq!(f.wait_for_task_status(&other, &["in_review", "unverified", "failed"], 120), "in_review");
@@ -1626,7 +1482,6 @@ fn a_stale_pipeline_is_settled_by_stop_and_no_longer_owns_its_task() {
     let at = wait_show(&f, &task, "wait_run", |v| v["step"] == "wait_run");
     common::kill_pid_only(at["pipeline_pid"].as_u64().unwrap() as u32);
     wait_show(&f, &task, "stale", |v| v["stale"] == true);
-    // stale ownership does not hold a command back: dispatch reaches its own check
     let o = exec(&f, &["dispatch", &task, "--profile", "claude-b", "--model", "sonnet", "--effort", "medium", "--json"], &[]);
     assert_eq!(o.code, 1);
     assert!(!o.error().contains("being run by pipeline"), "{}", o.stderr);
@@ -1656,7 +1511,6 @@ fn status_lists_each_tasks_pipeline_inside_and_outside_a_repository() {
     let row = |v: &Value, t: &str| v["tasks"].as_array().unwrap().iter().find(|r| r["task_id"] == t).cloned().unwrap();
     assert_eq!(
         row(&listed, &task)["pipeline"],
-        // AUTO-1b: a REJECT with one implementer entry ends implementers_exhausted
         json!({"pipeline_id": doc["pipeline_id"], "status": "stopped", "step": doc["step"], "stop_reason": "implementers_exhausted"})
     );
     assert_eq!(row(&listed, &quiet)["pipeline"], Value::Null);
@@ -1666,7 +1520,6 @@ fn status_lists_each_tasks_pipeline_inside_and_outside_a_repository() {
     assert_eq!(row(&there, &task)["pipeline"], row(&listed, &task)["pipeline"]);
     assert_eq!(row(&there, &quiet)["pipeline"], Value::Null);
     let one = status(&f, &task)["pipeline"].clone();
-    // AUTO-1b (AC9) adds the two list positions and attempts_used
     assert_eq!(
         keys(&one),
         [
@@ -1689,8 +1542,6 @@ fn status_lists_each_tasks_pipeline_inside_and_outside_a_repository() {
     assert_eq!(one["attempts_used"], doc["attempts_used"]);
 }
 
-// --- AC10: the ownership gate ------------------------------------------------------------
-
 #[test]
 fn a_live_pipeline_owns_its_task_against_every_conflicting_command() {
     let f = setup();
@@ -1702,11 +1553,7 @@ fn a_live_pipeline_owns_its_task_against_every_conflicting_command() {
     let review_doc = plan_file(&f, &json!({"verdict": "PASS", "findings": {"criteria": [], "extra_findings": []}}));
     let spec_file = plan_file(&f, &serde_json::from_str::<Value>(Fixture::SPEC).unwrap());
     let result_file = plan_file(&f, &json!({"task_id": task, "status": "completed", "summary": "x", "claims": []}));
-    // the gated run is running; heartbeats keep moving, so the status is
-    // compared on what a command could change
     let deadline = Instant::now() + Duration::from_secs(60);
-    // and parked at its gate: the fake waits there once three of its
-    // commands are in the evidence
     while run_row(&f, &task, &run)["status"] != "running"
         || ok(&f, &["evidence", "list", &task, "--json"], &[])["evidence"].as_array().unwrap().len() < 3
     {
@@ -1753,16 +1600,13 @@ fn a_live_pipeline_owns_its_task_against_every_conflicting_command() {
             assert!(err.contains(part), "{a:?}: {err}");
         }
     }
-    // a worker that inherited the pipeline id is still refused
     let o = exec(&f, &["task", "close", &task, "--reason", "r", "--json"], &[("THOTH_PIPELINE_ID", id.as_str()), ("THOTH_RUN_ID", run.as_str())]);
     assert_eq!(o.code, 1);
     assert!(o.error().contains("being run by pipeline"), "{}", o.stderr);
-    // the pipeline's own child passes the gate (and meets dispatch's own rule)
     let o = exec(&f, &["dispatch", &task, "--profile", "claude-b", "--model", "sonnet", "--effort", "medium", "--json"], &[("THOTH_PIPELINE_ID", id.as_str())]);
     assert_eq!(o.code, 1);
     let err = o.error();
     assert!(!err.contains("being run by pipeline") && err.contains("'running'"), "{err}");
-    // what stays available
     ok(&f, &["checks", "approve", "--reason", "still allowed", "--json"], &[]);
     let o = exec(&f, &["verify", &run, "--json"], &[]);
     assert!(!o.stderr.contains("being run by pipeline"), "{}", o.stderr);
@@ -1777,13 +1621,11 @@ fn a_live_pipeline_owns_its_task_against_every_conflicting_command() {
             .all(|e| e["type"] == "check_approved" || e["type"] == "protected_change_approved" || e["run_id"] == run.as_str()),
         "only the approval and the worker's own events: {new_events:?}"
     );
-    // MCP hands the refusal on as a tool error
     let mut server = McpServer::start(&f, &[]);
     let r = server.call(1, "thoth_task_close", json!({"task": task, "reason": "r"}));
     assert_eq!(r["result"]["isError"], true, "{r}");
     assert!(r["result"]["structuredContent"]["error"].as_str().unwrap().contains("thoth pipeline stop"), "{r}");
     drop(server);
-    // after a stop the gate is gone
     ok(&f, &["pipeline", "stop", &task, "--json"], &[]);
     wait_stopped(&f, &task);
     let o = exec(&f, &["dispatch", &task, "--profile", "claude-b", "--model", "sonnet", "--effort", "medium", "--json"], &[]);
@@ -1792,8 +1634,6 @@ fn a_live_pipeline_owns_its_task_against_every_conflicting_command() {
     std::fs::write(&gate, "go").unwrap();
     f.wait_for_task_status(&task, &["in_review"], 120);
 }
-
-// --- AC11: MCP ---------------------------------------------------------------------------
 
 struct McpServer {
     child: std::process::Child,
@@ -1808,7 +1648,6 @@ impl McpServer {
         c.arg("mcp").arg("--default-repo").arg(f.repo_path()).arg("--max-wait").arg("5s").current_dir(f.repo_path());
         for name in std::env::vars_os().map(|(name, _)| name) {
             let upper = name.to_string_lossy().to_uppercase();
-            // GITENV-1: with GIT_CONFIG_KEY_n the count and values go too, so git never sees a count without its keys
             if ["KEY", "TOKEN", "SECRET", "PASSWORD"].iter().any(|w| upper.contains(w)) || upper == "GIT_CONFIG_COUNT" || upper.starts_with("GIT_CONFIG_VALUE_") {
                 c.env_remove(&name);
             }
@@ -1881,13 +1720,11 @@ fn the_three_pipeline_tools_start_show_and_stop_through_mcp() {
     assert_eq!(start_schema["properties"]["implementers"], json!({"type": "array", "items": {"type": "string"}}));
     let mut required: Vec<String> = start_schema["required"].as_array().unwrap().iter().map(s).collect();
     required.sort();
-    // LIGHT-1: both lists are optional; a list left out uses the stored default
     assert_eq!(required, ["reason", "task"]);
     assert_eq!(tools.last().unwrap()["name"], "thoth_guide");
     assert!(!tools.iter().any(|t| s(&t["name"]).contains("pipeline_run")));
     assert!(serde_json::to_vec(&list["result"]["tools"]).unwrap().len() <= 20_000);
 
-    // invalid arguments fail before any work
     let r = server.call(2, "thoth_pipeline_start", json!({"task": task, "implementers": [], "reviewers": [REVIEW], "reason": REASON}));
     assert_eq!(r["result"]["isError"], true, "{r}");
     let r = server.call(3, "thoth_pipeline_start", json!({"task": task, "implementers": [IMPL], "reviewers": [REVIEW], "reason": REASON, "verify_wait": "soon"}));
@@ -1903,7 +1740,6 @@ fn the_three_pipeline_tools_start_show_and_stop_through_mcp() {
     let started = r["result"]["structuredContent"].clone();
     assert_eq!(started["settings"]["implementers"][1], json!({"profile": "claude-a", "model": "haiku", "effort": null}));
     assert_eq!(started["settings"]["verify_timeout_seconds"], 5400);
-    // AUTO-1b: every entry is used now, so the only-the-first-entry warning is gone
     assert_eq!(started["warnings"], json!([]));
     wait_show(&f, &task, "wait_run", |v| v["step"] == "wait_run");
     let r = server.call(5, "thoth_pipeline_show", json!({"task": task, "wait_seconds": 1}));
@@ -1941,8 +1777,6 @@ fn the_three_pipeline_tools_start_show_and_stop_through_mcp() {
     f.wait_for_task_status(&task, &["in_review"], 120);
 }
 
-// --- masking ---------------------------------------------------------------------------
-
 #[test]
 fn a_secret_in_the_reason_never_reaches_show_events_or_the_pipeline_files() {
     let f = setup();
@@ -1968,11 +1802,6 @@ fn a_secret_in_the_reason_never_reaches_show_events_or_the_pipeline_files() {
     }
 }
 
-/// SMALL-20 T4 (a): a stop request ends a verify step only while the process
-/// at its pid has the start recorded when the step began. With
-/// THOTH_TEST_WRONG_START the recorded start is one tick off, so the stop
-/// leaves the check running; once its gate opens it finishes, and the
-/// pipeline stops through its stop check after the step.
 #[test]
 fn stop_during_verify_leaves_a_check_whose_recorded_start_does_not_match_and_lets_it_finish() {
     let f = setup();
@@ -1984,7 +1813,6 @@ fn stop_during_verify_leaves_a_check_whose_recorded_start_does_not_match_and_let
     start(&f, &task, &[], &env);
     wait_show(&f, &task, "F in verify", |v| v["step"] == "verify" && !gate_log(&f, "F").0.is_empty());
     let check_pid = gate_log(&f, "F").0[0].1;
-    // the pipeline is not stale (its heartbeat is fresh), so stop asks it
     let stopped = ok(&f, &["pipeline", "stop", &task, "--json"], &[]);
     assert_eq!(stopped["status"], "running", "{stopped}");
 

@@ -1,19 +1,4 @@
 #!/bin/sh
-# Compile-checks the Windows half of thoth from a Linux machine:
-#   cargo clippy --target x86_64-pc-windows-gnu --all-targets -- -D warnings
-#
-# This proves only that the `#[cfg(windows)]` code still compiles and is
-# lint-clean. It runs nothing and links nothing, so it says nothing about
-# Windows *behaviour*: run the full `cargo test` on a Windows machine for that
-# (docs/post-phase2/linux-support-scope-2026-09-26.md §1).
-#
-# One-time setup: rustup target add x86_64-pc-windows-gnu
-#
-# Why the stand-in C compiler: rusqlite's bundled SQLite is C, and its build
-# script insists on compiling it for the target even for `check`/`clippy`,
-# which never link it. Installing mingw-w64 would need root, so a stand-in
-# that claims to be gcc (for cc-rs's compiler-family probe) and writes empty
-# objects is enough to get past the build script.
 set -eu
 
 here=$(cd "$(dirname "$0")/.." && pwd)

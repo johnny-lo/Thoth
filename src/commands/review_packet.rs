@@ -1,23 +1,3 @@
-//! `thoth review packet TASK [--out FILE] [--json]`.
-//!
-//! One read-only document with everything a reviewer needs to judge a task, so
-//! the commander no longer stitches it together from `evidence list`,
-//! `evidence show` and `events` by hand. It reuses those commands' readers and
-//! writes nothing except one `secret_redacted` event when it masked a secret
-//! (RD-1): no other row or event, no file other than `--out`. In particular
-//! it does not append the `evidence_opened` event `evidence show` does, because
-//! a packet is not a reviewer opening a code.
-//!
-//! Everything in it leaves masked (see `redact`): a command's tail is taken
-//! after its whole output was masked, and diffs are masked whole.
-//!
-//! The worker's own `summary` is left out on purpose: the reviewer judges from
-//! evidence, not from the worker's prose. (RVI-1: a file-reading reviewer
-//! gets the whole delivery beside the packet, in `result.json`, for criteria
-//! about what the delivery contains; see `write_review_input`.) Diffs are shown whole, never cut at
-//! `evidence show`'s 4000-byte default (a cut diff hid part of a change from a
-//! reviewer during the trials).
-
 use crate::commands::evidence::{detail_exit_code, read_blob, read_blob_masked};
 use crate::config::Paths;
 use crate::db::state;
@@ -29,10 +9,8 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::path::Path;
 
-/// How many trailing lines of a command's stored output the index shows.
 const TAIL_LINES: usize = 15;
 
-/// The spec keys shown to the reviewer, in reading order.
 const SPEC_LIST_KEYS: [(&str, &str); 4] = [
     ("acceptance_criteria", "Acceptance criteria"),
     ("constraints", "Constraints"),
@@ -48,9 +26,11 @@ pub fn run(paths: &Paths, cwd: &Path, needle: &str, out: Option<&Path>, json: bo
         anyhow::bail!("task '{needle}': no such task {task_id}");
     }
     let masker = Masker::load(Some(&paths.home));
-    let (doc, _rows, mut redactions) = packet_doc(&conn, &root, &task_id, &masker)?;
+    let (mut doc, _rows, mut redactions) = packet_doc(&conn, &root, &task_id, &masker)?;
 
     let mut text = if json {
+        let (headline, next) = packet_hints(&conn, &task_id)?;
+        crate::commands::hints::attach(&mut doc, &headline, next);
         serde_json::to_string(&doc)?
     } else {
         let (reasons, counts) = handoff_reasons(&conn, &task_id, &masker)?;
@@ -72,7 +52,6 @@ pub fn run(paths: &Paths, cwd: &Path, needle: &str, out: Option<&Path>, json: bo
             stdout.flush()?;
         }
     }
-    // Reported, not fatal: what was handed over is already masked.
     if let Err(e) = redact::record(
         &conn,
         &task_id,
@@ -86,9 +65,37 @@ pub fn run(paths: &Paths, cwd: &Path, needle: &str, out: Option<&Path>, json: bo
     Ok(0)
 }
 
-/// What a packet masked (RD-1): the kinds with their counts, and the codes
-/// of the evidence rows whose label, output or diff had a secret in them,
-/// in code order.
+fn packet_hints(conn: &Connection, task_id: &str) -> Result<(String, Vec<String>)> {
+    let mut next = Vec::new();
+    if crate::commands::hints::live_run(conn, task_id).is_none() {
+        let runs = state::list_runs_for_task(conn, task_id)?;
+        let mut eligible: Vec<&state::Run> = runs
+            .iter()
+            .filter(|r| r.role == crate::model::role::IMPLEMENTER)
+            .max_by(|a, b| a.run_id.cmp(&b.run_id))
+            .into_iter()
+            .collect();
+        if let Some(task) = state::get_task(conn, task_id)? {
+            let fix = crate::commands::review_fix::state(conn, &task)?;
+            let edit = fix.applied.as_ref().filter(|_| fix.pending_fix).and_then(|(r, _)| r.reviewer_run_id.clone());
+            eligible.extend(runs.iter().filter(|r| Some(&r.run_id) == edit.as_ref()));
+        }
+        for run in eligible {
+            if crate::commands::hints::uncovered(conn, run) {
+                next.push(crate::commands::hints::approve_run(&run.run_id));
+            }
+        }
+    }
+    let headline = match next.len() {
+        0 => format!("The review packet of task {task_id} has no protected change waiting for approval; the reviewer or commander reads it."),
+        n => format!(
+            "The review packet of task {task_id} shows protected changes of {n} {} that no approval covers; the commander reads them and approves or rejects them.",
+            if n == 1 { "run" } else { "runs" }
+        ),
+    };
+    Ok((headline, next))
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Redactions {
     pub(crate) counts: Counts,
@@ -96,7 +103,6 @@ pub(crate) struct Redactions {
 }
 
 impl Redactions {
-    /// Adds `counts`, and `code` when they are not empty.
     fn note(&mut self, code: &str, counts: &Counts) {
         if counts.is_empty() {
             return;
@@ -109,15 +115,11 @@ impl Redactions {
     }
 }
 
-/// Evidence codes sort by their number (`E2` before `E10`), then as text.
 fn code_order(code: &str) -> (u64, String) {
     let digits: String = code.chars().filter(char::is_ascii_digit).collect();
     (digits.parse().unwrap_or(u64::MAX), code.to_string())
 }
 
-/// The Markdown `review packet TASK` prints, byte for byte, plus the
-/// evidence rows it lists and what was masked in it. `git_dir` is a work
-/// tree of the repository, where the spec-named tests are looked up.
 pub(crate) fn packet_markdown(
     conn: &Connection,
     git_dir: &Path,
@@ -132,17 +134,9 @@ pub(crate) fn packet_markdown(
     Ok((text, rows, redactions))
 }
 
-/// RVI-1 (AC3): how a review-input evidence file of a check with a recorded
-/// execution error begins; the error and `]` follow on the same line.
 const EXECUTION_ERROR_FILE_PREFIX: &str =
     "[thoth: this check recorded an execution error, so it did not complete cleanly whatever its exit code or output; its whole stored output follows this line. Error: ";
 
-/// RVI-1 (AC3): the execution error `verify` recorded for one of its rows
-/// (`verify:` and `verify@base:`, `detail.event` `control_plane_rerun`): a
-/// refusal, a spawn failure, a timeout, output left incomplete by a
-/// descendant holding the pipe, or no exit code. None for every other row,
-/// and for a check that completed. A hook row's `detail.error` is the failed
-/// command's own output and is shown as such, not here.
 fn execution_error(row: &state::Evidence) -> Option<String> {
     if row.kind != "command" {
         return None;
@@ -157,10 +151,6 @@ fn execution_error(row: &state::Evidence) -> Option<String> {
         .map(str::to_string)
 }
 
-/// SMALL-11 (2): the stderr a command row stored, when it stored one. Its
-/// blob (`detail.stderr_sha`) sits in the same content-addressed directory as
-/// the row's stdout blob, lossily decoded. None for any other row, for a
-/// command with no stderr blob, and for one whose blob is gone.
 fn stored_stderr(row: &state::Evidence) -> Option<String> {
     if row.kind != "command" {
         return None;
@@ -172,14 +162,8 @@ fn stored_stderr(row: &state::Evidence) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// SMALL-11 (2): how a review-input evidence file begins for a command whose
-/// stdout was empty and whose stderr follows.
 const STDERR_FILE_HEADER: &str = "[thoth: this command printed nothing on stdout; its stderr follows]";
 
-/// SMALL-9c (AC3): the line under a diff's heading: its start and end
-/// commits, which rule chose the start (a row recorded before SMALL-9c has
-/// none and started at the run's base), and the files the main line brought
-/// in that are left out of it. Ends with a blank line.
 fn diff_origin_line(d: &Value) -> String {
     let short = |v: &Value| v.as_str().map(crate::evidence::short_sha).unwrap_or_else(|| "-".into());
     let rule = match d["diff_from_rule"].as_str() {
@@ -208,26 +192,10 @@ fn diff_origin_line(d: &Value) -> String {
     )
 }
 
-/// `text` on one line: line breaks become spaces.
 fn one_line(text: &str) -> String {
     text.replace("\r\n", " ").replace(['\r', '\n'], " ")
 }
 
-/// Scope §2.4: a codex reviewer cannot run thoth (E3a), so its input goes
-/// into the review worktree as files. `<worktree>/.agent/review-input/` is
-/// emptied and refilled with `packet.md` (the packet's Markdown, masked) and
-/// `evidence/<CODE>.txt` for every row the packet lists, holding that row's
-/// whole stored blob, lossily decoded and with its secrets masked (RD-1).
-/// RVI-1 (AC3): a check with a recorded execution error gets one line
-/// before its blob that says so and gives the error, masked.
-/// RVI-1: with a `target_run_id`, also `result.json`, the whole delivery
-/// recorded for that run (its newest `result_ingested` event's
-/// `result_json`, never the worktree's mutable file or another run's
-/// delivery), every key and string masked; no file when that run has no
-/// recorded delivery. Nothing else is written. Returns what was masked in all
-/// of them, for the caller's `secret_redacted` event: a secret in both
-/// packet.md and an evidence file is counted once in each, and one in
-/// result.json adds to the kinds without naming an evidence code.
 pub(crate) fn write_review_input(
     conn: &Connection,
     task_id: &str,
@@ -236,8 +204,6 @@ pub(crate) fn write_review_input(
     masker: &Masker,
 ) -> Result<Redactions> {
     let dir = worktree.join(crate::adapter::codex::REVIEW_INPUT_DIR);
-    // A reused review worktree may hold the previous review's input, and a
-    // stale file there would be read as evidence of this one.
     match std::fs::remove_dir_all(&dir) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -246,17 +212,12 @@ pub(crate) fn write_review_input(
     let evidence_dir = dir.join("evidence");
     std::fs::create_dir_all(&evidence_dir)
         .with_context(|| format!("creating {}", evidence_dir.display()))?;
-    // The review worktree is a linked worktree of the repository: it shares
-    // the object store, so the spec-named tests are looked up there.
     let (markdown, rows, mut redactions) = packet_markdown(conn, worktree, task_id, masker)?;
     std::fs::write(dir.join("packet.md"), markdown.as_bytes())
         .with_context(|| format!("writing {}", dir.join("packet.md").display()))?;
     for row in &rows {
         let blob = read_blob_masked(row, u64::MAX, masker);
         redactions.note(&row.code, &blob.counts);
-        // RVI-1 (AC3): a check that did not complete cleanly says so at the
-        // top of its file, whatever its exit code or output; the whole
-        // stored blob follows unchanged.
         let mut text = String::new();
         if let Some(error) = execution_error(row) {
             let (error, counts) = masker.mask_text(&error);
@@ -280,7 +241,6 @@ pub(crate) fn write_review_input(
     if let Some(target) = target_run_id {
         let mut result = crate::commands::review::target_result(conn, target)?;
         if !result.is_null() {
-            // Masked whole, keys included, before anything is written.
             let counts = masker.mask_value(&mut result);
             redactions.counts.merge(&counts);
             let path = dir.join(crate::review_json::RESULT_FILE);
@@ -293,8 +253,6 @@ pub(crate) fn write_review_input(
     Ok(redactions)
 }
 
-/// The packet as JSON (what `--json` prints), the evidence rows it lists, and
-/// what was masked in it (the handoff reasons only the Markdown shows aside).
 fn packet_doc(
     conn: &Connection,
     git_dir: &Path,
@@ -315,10 +273,6 @@ fn packet_doc(
         let (label, mut row_counts) = masker.mask_text(&row.label);
         let (output_tail, output_stream) = if row.kind == "command" {
             let (body, _total, _verified) = read_blob(row, u64::MAX);
-            // SMALL-11 (2): stdout first; a check that printed nothing on
-            // stdout shows its stderr; a failed command with nothing stored
-            // (PostToolUseFailure carries no tool_response) has its output in
-            // `detail.error`.
             let (text, stream) = if !body.is_empty() {
                 (body, Value::from("stdout"))
             } else if let Some(err) = stored_stderr(row).filter(|e| !e.is_empty()) {
@@ -338,14 +292,9 @@ fn packet_doc(
         } else {
             (Value::Null, Value::Null)
         };
-        // RVI-1 (AC3): shown beside the tail even when the check exited 0 or
-        // printed output, so a reviewer never reads it as a clean pass.
         let execution_error = match execution_error(row) {
             Some(error) => {
                 let (error, counts) = masker.mask_text(&error);
-                // TESTGAP-2: a tail that came from `detail.error` is this
-                // same text and packet.md shows it once, so its masking was
-                // counted with the tail already.
                 if output_stream.as_str() != Some("error") || output_tail.as_str() != Some(error.as_str()) {
                     row_counts.merge(&counts);
                 }
@@ -354,8 +303,6 @@ fn packet_doc(
             None => Value::Null,
         };
         if row.kind == "diff" {
-            // P7-2: what the control plane found changed among the protected
-            // files, per diff evidence.
             let detail: Value = serde_json::from_str(&row.detail).unwrap_or(Value::Null);
             for c in crate::protected::changes_in_detail(&detail) {
                 protected_changes.push(json!({
@@ -369,10 +316,6 @@ fn packet_doc(
             let (body, _total, verified) = read_blob(row, u64::MAX);
             let (body, counts) = masker.mask_text(&body);
             row_counts.merge(&counts);
-            // SMALL-9c: where the diff starts and what the main line brought
-            // in that is left out. A row recorded before SMALL-9c has no
-            // rule and left nothing out. The paths are worker-controlled
-            // text outside the masked patch, so they are masked too.
             let mut integrated = Vec::new();
             for p in detail["integrated_files"].as_array().into_iter().flatten() {
                 if let Some(p) = p.as_str() {
@@ -405,8 +348,6 @@ fn packet_doc(
         }));
     }
 
-    // The newest `result_ingested` event carries the raw result.json; only its
-    // `claims` are read. `summary` is deliberately never touched.
     let ingested = state::events_since(conn, 0, Some(task_id))?
         .into_iter()
         .rev()
@@ -418,8 +359,6 @@ fn packet_doc(
                 .as_array()
                 .cloned()
                 .unwrap_or_default();
-            // SMALL-16: what the worker asked to have verified, for reference
-            // only, in its order; `cwd` defaults to "." as the result parser does.
             let requests: Vec<Value> = detail["result_json"]["verification_requests"]
                 .as_array()
                 .into_iter()
@@ -433,8 +372,6 @@ fn packet_doc(
         }
         None => (Vec::new(), Value::Null, Vec::new()),
     };
-    // REV-3 (AC4): the required checks that did not run on the run whose
-    // claims are shown; nothing without one.
     let checks_not_run = match claims_run_id.as_str() {
         Some(run_id) => crate::required_checks::to_json(&crate::required_checks::for_run(
             conn,
@@ -444,14 +381,14 @@ fn packet_doc(
         )?),
         None => json!([]),
     };
-    // VSCOPE-1: what the scoped checks of the newest verify of that run (not
-    // a `--at-base` one) actually ran.
     let test_scope = match claims_run_id.as_str() {
         Some(run_id) => test_scope_for_run(conn, task_id, run_id)?,
         None => json!([]),
     };
-    // SMALL-17 (a): the test names the spec writes, looked up at that run's
-    // candidate and base. A report only.
+    let base_comparison = match claims_run_id.as_str() {
+        Some(run_id) => base_comparison_for_run(conn, task_id, run_id)?,
+        None => Value::Null,
+    };
     let (spec_tests_commit, spec_tests) = match claims_run_id.as_str() {
         Some(run_id) => match state::get_run(conn, run_id)? {
             Some(run) => match run.candidate_commit.as_deref() {
@@ -488,7 +425,6 @@ fn packet_doc(
                 "role": r.role,
                 "attempt": r.attempt,
                 "effort": effort,
-                // S3-9: the run this one continued, from its spec's handoff.
                 "continued_from": crate::handoff::parse_handoff(&r.spec).map(|h| h.previous_run),
                 "models_used": u.map(|u| u.models.clone()).unwrap_or(Value::Null),
                 "subagents_spawned": u.map(|u| u.subagents_spawned.clone()).unwrap_or(Value::Null),
@@ -510,33 +446,40 @@ fn packet_doc(
         "claims_run_id": claims_run_id,
         "verification_requests": verification_requests,
         "checks_not_run": checks_not_run,
+        "base_comparison": base_comparison,
         "test_scope": test_scope,
         "spec_tests_commit": spec_tests_commit,
         "spec_tests": spec_tests,
         "approvals": approvals(conn, task_id)?,
         "reviews": reviews,
     });
-    // The rest (spec, claims, approvals, reviews, ...) is masked here; what
-    // the loop above masked is markers already and is not counted again.
     let counts = masker.mask_value(&mut doc);
     redactions.counts.merge(&counts);
     Ok((doc, rows, redactions))
 }
 
-/// VSCOPE-1: `test_scope`: each row with a `scope` in the newest `verify_ran`
-/// of `run_id` that is not a `--at-base` one, as `{"check_id", ...scope}`;
-/// `[]` without such an event or such rows.
-fn test_scope_for_run(conn: &Connection, task_id: &str, run_id: &str) -> Result<Value> {
+pub(crate) fn newest_candidate_verify(conn: &Connection, task_id: &str, run_id: &str) -> Result<Option<Value>> {
     let details = crate::db::state::event_details_of_task_run_newest_first(
         conn,
         task_id,
         run_id,
         event_type::VERIFY_RAN,
     )?;
-    let newest = details
+    Ok(details
         .iter()
         .map(|d| serde_json::from_str::<Value>(d).unwrap_or(Value::Null))
-        .find(|d| d.get("at_commit").is_none());
+        .find(|d| d.get("at_commit").is_none()))
+}
+
+fn base_comparison_for_run(conn: &Connection, task_id: &str, run_id: &str) -> Result<Value> {
+    Ok(match newest_candidate_verify(conn, task_id, run_id)? {
+        Some(d) => crate::base_compare::packet_view(&d["base_comparison"]),
+        None => Value::Null,
+    })
+}
+
+fn test_scope_for_run(conn: &Connection, task_id: &str, run_id: &str) -> Result<Value> {
+    let newest = newest_candidate_verify(conn, task_id, run_id)?;
     let mut out = Vec::new();
     for row in newest.iter().flat_map(|d| d["results"].as_array().cloned().unwrap_or_default()) {
         let Some(scope) = row.get("scope").and_then(Value::as_object) else { continue };
@@ -550,11 +493,8 @@ fn test_scope_for_run(conn: &Connection, task_id: &str, run_id: &str) -> Result<
     Ok(Value::Array(out))
 }
 
-/// SMALL-17 (a): the file endings the spec-named tests are looked up in.
 const CODE_ENDINGS: [&str; 6] = ["rs", "ts", "tsx", "js", "mjs", "py"];
 
-/// A whole word of lowercase ASCII snake_case with at least four parts:
-/// `[a-z][a-z0-9]*(_[a-z0-9]+){3,}`.
 fn is_long_snake(word: &str) -> bool {
     let parts: Vec<&str> = word.split('_').collect();
     parts.len() >= 4
@@ -562,9 +502,6 @@ fn is_long_snake(word: &str) -> bool {
         && parts[0].as_bytes()[0].is_ascii_lowercase()
 }
 
-/// SMALL-17 (a): every test-function name in `text` with its byte offset: a
-/// long snake_case word not directly after `/ . - $ % ~` and not directly
-/// before `/`, `-` or a dot and a letter (those are paths, flags and file names).
 fn function_names(text: &str) -> Vec<(usize, String)> {
     let bytes = text.as_bytes();
     let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
@@ -594,7 +531,6 @@ fn function_names(text: &str) -> Vec<(usize, String)> {
     out
 }
 
-/// One spec-named test: `form` is `function` or `filter`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SpecTest {
     name: String,
@@ -602,8 +538,6 @@ struct SpecTest {
     target: Option<String>,
 }
 
-/// SMALL-17 (a): the distinct (form, target, name) the spec's goal,
-/// acceptance criteria and constraints write, in order of first mention.
 fn spec_test_names(spec_json: &str) -> Vec<SpecTest> {
     let raw: Value = serde_json::from_str(spec_json).unwrap_or(Value::Null);
     let mut texts: Vec<String> = Vec::new();
@@ -632,9 +566,6 @@ fn spec_test_names(spec_json: &str) -> Vec<SpecTest> {
     out
 }
 
-/// The pathspecs of the code files a lookup reads: every code file, or a
-/// filter's target (`test:NAME`: tests/NAME.rs and the folder tests/NAME/;
-/// `bin:NAME`: every .rs file under src/; none: src/ and tests/).
 fn lookup_pathspecs(t: &SpecTest) -> Vec<String> {
     let under = |dirs: &[&str]| -> Vec<String> {
         dirs.iter().flat_map(|d| CODE_ENDINGS.iter().map(move |e| format!("{d}*.{e}"))).collect()
@@ -652,12 +583,8 @@ fn lookup_pathspecs(t: &SpecTest) -> Vec<String> {
     }
 }
 
-/// Whether `commit` has `name` in the files of `pathspecs`: as a whole word
-/// for a function, as any part of a word for a filter. `Err` when git could
-/// not tell.
 fn name_at(git_dir: &Path, commit: &str, t: &SpecTest, pathspecs: &[String]) -> Result<bool> {
     if t.form == "filter" && t.name.contains(':') {
-        // a word is letters, digits and `_` only
         return Ok(false);
     }
     let mut cmd = std::process::Command::new("git");
@@ -678,9 +605,6 @@ fn name_at(git_dir: &Path, commit: &str, t: &SpecTest, pathspecs: &[String]) -> 
     }
 }
 
-/// SMALL-17 (a): `spec_tests`: each spec-named test with its status, found
-/// (in the candidate), removed (in the base only), missing (in neither) or
-/// not_checked (a filter with `::`, or git could not tell).
 fn spec_tests_json(git_dir: &Path, spec_json: &str, candidate: &str, base: &str) -> Value {
     let rows: Vec<Value> = spec_test_names(spec_json)
         .into_iter()
@@ -705,10 +629,6 @@ fn spec_tests_json(git_dir: &Path, spec_json: &str, candidate: &str, base: &str)
     Value::Array(rows)
 }
 
-/// LESS-5: the approvals the reviewer should know about, oldest first: every
-/// check approval since the task was created (a check approval names no task,
-/// and any of them changes what verify ran), and every approval of this
-/// task's protected changes.
 fn approvals(conn: &Connection, task_id: &str) -> Result<Vec<Value>> {
     let events = state::events_since(conn, 0, None)?;
     let created = events
@@ -742,9 +662,6 @@ fn approvals(conn: &Connection, task_id: &str) -> Result<Vec<Value>> {
     Ok(out)
 }
 
-/// S3-9: why each run that continued a stopped run did so, by run id, masked,
-/// with what was masked. Only the Markdown shows it; `--json` carries
-/// `continued_from` alone.
 fn handoff_reasons(
     conn: &Connection,
     task_id: &str,
@@ -763,9 +680,6 @@ fn handoff_reasons(
     Ok((reasons, counts))
 }
 
-/// The five spec fields the reviewer is judging against, verbatim. A spec that
-/// is not the expected shape yields empty fields rather than an error: the
-/// packet is for reading, and `task create` already validated the spec.
 fn spec_view(spec_json: &str) -> Value {
     let raw: Value = serde_json::from_str(spec_json).unwrap_or(Value::Null);
     let mut view = serde_json::Map::new();
@@ -782,22 +696,16 @@ fn spec_view(spec_json: &str) -> Value {
     Value::Object(view)
 }
 
-/// The last `TAIL_LINES` lines of a command's output, masked. The whole body
-/// is masked first: a tail cut through a private key block would leave its
-/// last lines unrecognisable.
 fn command_tail(body: &str, masker: &Masker) -> (String, Counts) {
     let (masked, counts) = masker.mask_text(body);
     (tail_lines(&masked, TAIL_LINES), counts)
 }
 
-/// The last `n` lines of `text`, joined with `\n`.
 fn tail_lines(text: &str, n: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
     lines[lines.len().saturating_sub(n)..].join("\n")
 }
 
-/// A code fence that cannot be closed early by `content`: one backtick longer
-/// than the longest run inside it, and at least three.
 fn fence_for(content: &str) -> String {
     let mut longest = 0;
     let mut run = 0;
@@ -831,7 +739,6 @@ fn string_list(v: &Value) -> Vec<String> {
 fn render_markdown(doc: &Value, handoff_reasons: &std::collections::HashMap<String, String>) -> String {
     let mut m = String::new();
 
-    // (1) identity
     m.push_str(&format!("# Review packet: {}\n\n", s(&doc["task_id"])));
     m.push_str(&format!(
         "- title: {}\n- status: {}\n- risk: {}\n\n",
@@ -840,7 +747,6 @@ fn render_markdown(doc: &Value, handoff_reasons: &std::collections::HashMap<Stri
         s(&doc["risk"])
     ));
 
-    // runs: which models ran and whether any subagent was spawned
     m.push_str("## Runs\n\n");
     let runs = doc["runs"].as_array().cloned().unwrap_or_default();
     if runs.is_empty() {
@@ -868,7 +774,6 @@ fn render_markdown(doc: &Value, handoff_reasons: &std::collections::HashMap<Stri
             subagents,
             r["effort"].as_str().unwrap_or("-")
         ));
-        // S3-9: a run that continued a stopped one says which, and why.
         if let Some(previous) = r["continued_from"].as_str() {
             let reason = handoff_reasons.get(s(&r["run_id"])).map(String::as_str).unwrap_or("-");
             m.push_str(&format!(
@@ -888,7 +793,6 @@ fn render_markdown(doc: &Value, handoff_reasons: &std::collections::HashMap<Stri
         m.push('\n');
     }
 
-    // (2) spec
     m.push_str("## Spec\n\n");
     m.push_str(&format!("Goal: {}\n\n", s(&doc["spec"]["goal"])));
     for (key, heading) in SPEC_LIST_KEYS {
@@ -903,7 +807,6 @@ fn render_markdown(doc: &Value, handoff_reasons: &std::collections::HashMap<Stri
         m.push('\n');
     }
 
-    // (3) evidence index
     m.push_str("## Evidence index\n\n");
     let evidence = doc["evidence"].as_array().cloned().unwrap_or_default();
     if evidence.is_empty() {
@@ -921,8 +824,6 @@ fn render_markdown(doc: &Value, handoff_reasons: &std::collections::HashMap<Stri
             e["run_id"].as_str().unwrap_or("-"),
             s(&e["label"]),
         ));
-        // RVI-1 (AC3): a check that did not complete cleanly says so on its
-        // own line, before any output it printed.
         let execution_error = e["execution_error"].as_str();
         if let Some(error) = execution_error {
             m.push_str(&format!("  execution error: {}\n", one_line(error)));
@@ -933,8 +834,6 @@ fn render_markdown(doc: &Value, handoff_reasons: &std::collections::HashMap<Stri
                 for line in fenced("", tail).lines() {
                     m.push_str(&format!("  {line}\n"));
                 }
-            // A check with nothing stored has its error as `output_tail`
-            // (see `packet_doc`); the line above already shows it.
             } else if tail.is_empty() || execution_error == Some(tail) {
                 m.push_str("  (no stored output)\n");
             } else {
@@ -948,8 +847,6 @@ fn render_markdown(doc: &Value, handoff_reasons: &std::collections::HashMap<Stri
         m.push('\n');
     }
 
-    // P7-2: protected files the candidate changed, ahead of the diffs so the
-    // reviewer reads them knowing where to look hardest
     m.push_str("## Protected files changed\n\n");
     m.push_str(
         "Existing test files and check input files that a diff modified or deleted, existing Rust source files whose inline test region was changed or deleted (inline_test), and added or modified files named like a word of a check's command. Worked out by the control plane from each diff; the worker does not have to declare them, and the commander approves them with thoth checks approve --run. Whether a change weakened a check is for you to judge, file by file.\n\n",
@@ -985,8 +882,6 @@ fn render_markdown(doc: &Value, handoff_reasons: &std::collections::HashMap<Stri
     }
     m.push('\n');
 
-    // REV-3 (AC4): the checks the spec's checks field lists that did not run
-    // on the run under review, ahead of the diffs.
     m.push_str("## Required checks not run\n\n");
     m.push_str(
         "Checks the spec's checks field lists that no verify of the run under review (claims run; verify@base: rows do not count) completed: no_verify_row when no verify row names the check, did_not_complete when every row for it was refused, failed to run, timed out, ended without an exit code or left incomplete output. A check that ran and exited non-zero is not listed.\n\n",
@@ -1000,7 +895,28 @@ fn render_markdown(doc: &Value, handoff_reasons: &std::collections::HashMap<Stri
     }
     m.push('\n');
 
-    // VSCOPE-1: what the scoped checks ran, ahead of the diffs.
+    m.push_str("## Failures compared with the base\n\n");
+    m.push_str(
+        "Each failing check of the newest verify of the run under review (not a --at-base one), compared by Thoth with the same check at the task's base commit: same_as_base means every test it fails also fails at the base commit; introduced means it fails tests the base commit does not (named); undecided means Thoth could not compare it (the reason is named), and it is judged as any other failure. ",
+    );
+    m.push_str(crate::base_compare::ENTRY_FORMAT);
+    m.push_str("\n\n");
+    let comparison = &doc["base_comparison"];
+    if comparison.is_null() {
+        m.push_str("(none)\n");
+    } else {
+        m.push_str(&format!(
+            "Base commit {}, decision {}.\n",
+            comparison["base_commit"].as_str().unwrap_or("-"),
+            comparison["decision"].as_str().unwrap_or("(none)")
+        ));
+        for entry in comparison["checks"].as_array().into_iter().flatten() {
+            m.push_str(&crate::base_compare::entry_line(entry, &mut |t| t.to_string()));
+            m.push('\n');
+        }
+    }
+    m.push('\n');
+
     m.push_str("## Test scope\n\n");
     m.push_str(
         "Scoped checks of the newest verify of the run under review ran only the test targets below (each with its sources: spec, diff_added, diff_modified), or every test target when a shared test file, src/bin/, Cargo.toml, Cargo.lock or build.rs changed. Existing tests outside the scope run only in the whole suite (thoth suite run) on the main line.\n\n",
@@ -1014,7 +930,6 @@ fn render_markdown(doc: &Value, handoff_reasons: &std::collections::HashMap<Stri
     }
     m.push('\n');
 
-    // SMALL-17 (a): the test names the spec writes, ahead of the diffs.
     m.push_str("## Spec-named tests\n\n");
     m.push_str(
         "Test names the spec writes (snake_case words of four or more parts, and the filter of each cargo test command), looked up in the code files of the candidate commit: missing means in neither the candidate nor the run's base, removed means in the base only. A report for you, not a refusal.\n\n",
@@ -1032,7 +947,6 @@ fn render_markdown(doc: &Value, handoff_reasons: &std::collections::HashMap<Stri
     }
     m.push('\n');
 
-    // (4) diffs
     m.push_str("## Diffs\n\n");
     let diffs = doc["diffs"].as_array().cloned().unwrap_or_default();
     if diffs.is_empty() {
@@ -1050,7 +964,6 @@ fn render_markdown(doc: &Value, handoff_reasons: &std::collections::HashMap<Stri
         m.push('\n');
     }
 
-    // (5) claims
     m.push_str("## Worker claims\n\n");
     m.push_str(
         "The worker's own summary is left out of this packet on purpose: judge from the evidence, not from its prose.\n\n",
@@ -1071,12 +984,10 @@ fn render_markdown(doc: &Value, handoff_reasons: &std::collections::HashMap<Stri
                     s(&c["text"]),
                     if cited.is_empty() { "-".to_string() } else { cited.join(", ") }
                 ));
-                // RES-1a: a research claim's sources, one line each.
                 for src in c["sources"].as_array().into_iter().flatten() {
                     m.push_str(&format!("  - {} — \"{}\"\n", s(&src["url"]), s(&src["quote"])));
                 }
             }
-            // SMALL-16: what the worker asked to have verified.
             m.push_str(
                 "\nVerification requests the worker declared (for reference only; the control plane runs the approved checks):\n",
             );
@@ -1091,10 +1002,9 @@ fn render_markdown(doc: &Value, handoff_reasons: &std::collections::HashMap<Stri
         }
     }
 
-    // LESS-5: who approved checks and protected changes, and why
     m.push_str("## Approvals during this task\n\n");
     m.push_str(
-        "Check approvals since this task was created, and approvals of this task's protected file changes. By: human_terminal is a person at a terminal; commander_cli and commander_mcp are the commander (its shell, or the MCP tool). \"while run X was running\" names runs that had not ended when the approval was made: any of them could have run the command itself.\n\n",
+        "Check approvals since this task was created, and approvals of this task's protected file changes. By: human_terminal is a person at a terminal; commander_cli and commander_mcp are the commander (its shell, or the MCP tool); pipeline_spec_allowance is the pipeline approving what the spec's protected_changes_allowed allowed (modified test files it names). \"while run X was running\" names runs that had not ended when the approval was made: any of them could have run the command itself.\n\n",
     );
     let approvals = doc["approvals"].as_array().cloned().unwrap_or_default();
     if approvals.is_empty() {
@@ -1134,7 +1044,6 @@ fn render_markdown(doc: &Value, handoff_reasons: &std::collections::HashMap<Stri
     }
     m.push('\n');
 
-    // (6) reviews
     m.push_str("## Reviews recorded so far\n\n");
     let reviews = doc["reviews"].as_array().cloned().unwrap_or_default();
     if reviews.is_empty() {
@@ -1189,8 +1098,6 @@ mod tests {
         assert_eq!(spec_view("not json")["goal"], "");
     }
 
-    /// RD-1 (AC3): a private key across lines 10 to 20 of a 30-line output
-    /// becomes one marker line before the last 15 lines are taken.
     #[test]
     fn the_tail_is_taken_after_masking() {
         let mut lines: Vec<String> = (1..=30).map(|i| format!("line-{i:02}")).collect();

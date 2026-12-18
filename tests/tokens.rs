@@ -1,8 +1,3 @@
-//! DT-1: every token kind a harness reports lands in the run's own columns.
-//! Claude's results are per turn and add up across a resume; codex's and
-//! antigravity's are cumulative and replace. Driven end to end through
-//! `fake-claude`, `fake-codex` and `fake-agy`; never a real harness.
-
 mod common;
 
 use serde_json::Value;
@@ -16,7 +11,6 @@ fn json(out: &[u8]) -> Value {
     serde_json::from_str(String::from_utf8_lossy(out).trim()).unwrap()
 }
 
-/// input, cache_read, cache_write, output, reasoning, total of one run.
 fn six(f: &common::Fixture, run_id: &str) -> Six {
     f.state_conn()
         .query_row(
@@ -73,8 +67,6 @@ fn codex_setup() -> (common::Fixture, String) {
     (f, task_id)
 }
 
-// AC3 (a) ------------------------------------------------------------------
-
 #[test]
 fn a_single_claude_result_records_every_token_kind_and_the_total() {
     let f = common::fixture();
@@ -91,8 +83,6 @@ fn a_single_claude_result_records_every_token_kind_and_the_total() {
     );
 }
 
-// AC3 (b) ------------------------------------------------------------------
-
 #[test]
 fn the_two_segments_of_a_resumed_claude_run_add_up() {
     let f = common::fixture();
@@ -103,7 +93,6 @@ fn the_two_segments_of_a_resumed_claude_run_add_up() {
     let run_id = d["run_id"].as_str().unwrap().to_string();
     assert_eq!(f.wait_for(&task_id, "120s").1, "interrupted", "{}", f.explain_run(&run_id));
 
-    // the operator decides the window has reset
     f.cmd().args(["profile", "check", "claude-b"]).assert().success();
 
     let mut c = f.cmd();
@@ -118,15 +107,12 @@ fn the_two_segments_of_a_resumed_claude_run_add_up() {
         .query_row("SELECT COUNT(*) FROM runs WHERE task_id = ?1", [&task_id], |r| r.get(0))
         .unwrap();
     assert_eq!(runs, 1, "resume keeps the run");
-    // each segment's result carries 34 / 202655 / 1840 / 610 / 226
     assert_six(
         &f,
         &run_id,
         [Some(68), Some(405310), Some(3680), Some(1220), Some(452), Some(410278)],
     );
 }
-
-// AC3 (c) ------------------------------------------------------------------
 
 #[test]
 fn a_codex_turn_records_its_kinds_and_a_total_without_cache_write() {
@@ -144,8 +130,6 @@ fn a_codex_turn_records_its_kinds_and_a_total_without_cache_write() {
     );
 }
 
-// AC3 (d) ------------------------------------------------------------------
-
 #[test]
 fn a_resumed_codex_runs_cumulative_usage_replaces_instead_of_adding() {
     let (f, task_id) = codex_setup();
@@ -155,7 +139,6 @@ fn a_resumed_codex_runs_cumulative_usage_replaces_instead_of_adding() {
         .args(["dispatch", &task_id, "--profile", "codex-a", "--model", CODEX_MODEL, "--effort", "medium", "--json"]);
     let run_id = json(&f.run_ok(c, "dispatch"))["run_id"].as_str().unwrap().to_string();
     assert_eq!(f.wait_for(&task_id, "120s").1, "interrupted", "{}", f.explain_run(&run_id));
-    // turn.failed carries no usage
     assert_six(&f, &run_id, [None; 6]);
 
     f.cmd().args(["profile", "check", "codex-a"]).assert().success();
@@ -172,8 +155,6 @@ fn a_resumed_codex_runs_cumulative_usage_replaces_instead_of_adding() {
         [Some(22534), Some(11008), Some(0), Some(213), Some(22), Some(22747)],
     );
 }
-
-// AC3 (e) ------------------------------------------------------------------
 
 #[test]
 fn an_antigravity_result_records_its_kinds_with_no_cache_write() {
@@ -196,8 +177,6 @@ fn an_antigravity_result_records_its_kinds_with_no_cache_write() {
     assert_eq!(f.wait_for(&task_id, "120s").1, "in_review", "{}", f.explain_run(&run_id));
     assert_six(&f, &run_id, [Some(100), Some(0), None, Some(639), Some(0), Some(739)]);
 }
-
-// AC3 (f) ------------------------------------------------------------------
 
 #[test]
 fn models_breakdown_sums_the_new_token_kinds_and_a_null_counts_as_zero() {
@@ -245,10 +224,8 @@ fn models_breakdown_sums_the_new_token_kinds_and_a_null_counts_as_zero() {
     assert_eq!(groups.len(), 1, "{model}");
     let g = &groups[0];
     assert!(g["effort"].is_null() && g["task_type"].is_null() && g["difficulty"].is_null(), "{g}");
-    // the keys that were there before keep their meaning
     assert_eq!(g["input_tokens"], 21, "{g}");
     assert_eq!(g["output_tokens"], 41, "{g}");
-    // and the new ones sit beside them
     assert_eq!(g["cache_read_tokens"], 5, "{g}");
     assert_eq!(g["cache_write_tokens"], 1, "{g}");
     assert_eq!(g["reasoning_tokens"], 2, "{g}");

@@ -1,5 +1,3 @@
-//! Read-only model inventory, with an explicitly refreshed external score cache.
-
 use crate::commands::{arena, usage};
 use crate::config::Paths;
 use crate::db::global::Profile;
@@ -33,12 +31,8 @@ const REFRESH_LOCK_STALE_SECONDS: u64 = 120;
 const AUTO_FETCH_MAX_TIME_SECONDS: u64 = 8;
 pub(crate) const MANUAL_FETCH_MAX_TIME_SECONDS: u64 = 20;
 
-/// Permission, for this process only, to refresh the score caches
-/// automatically when `load_with_refresh` runs. An environment variable would
-/// be inherited by the runner and worker children.
 static AUTO_REFRESH_ALLOWED: AtomicBool = AtomicBool::new(false);
 
-/// Runs `f` with the automatic refresh permitted for the first score load.
 pub(crate) fn with_auto_refresh<T>(f: impl FnOnce() -> T) -> T {
     AUTO_REFRESH_ALLOWED.store(true, Ordering::SeqCst);
     let result = f();
@@ -52,13 +46,9 @@ pub(crate) struct AutoRefresh {
     pub(crate) attempted: Vec<&'static str>,
     pub(crate) refreshed: Vec<&'static str>,
     pub(crate) failed: Vec<(&'static str, String)>,
-    /// SMALL-11 (6): sources left out because their last automatic refresh
-    /// failed less than `retry_seconds()` ago.
     pub(crate) backed_off: Vec<BackedOff>,
 }
 
-/// One source in its back-off: when its automatic refresh failed and the
-/// first time the automatic refresh may try it again (both RFC 3339).
 pub(crate) struct BackedOff {
     pub(crate) source: &'static str,
     pub(crate) failed_at: String,
@@ -88,11 +78,7 @@ pub(crate) struct ModelInfo {
     pub(crate) thoth: Thoth,
     pub(crate) thoth_breakdown: Vec<ThothBreakdown>,
     pub(crate) aa: Option<Vec<AaRow>>,
-    /// MODELS-1: a run proved this account cannot use the model, and
-    /// nothing has cleared that since (claude-code only).
     pub(crate) unavailable: Option<crate::model_list::Unavailable>,
-    /// AGY-1 (second part): agy refused `--effort` for the model on this
-    /// profile, and nothing has cleared that since (antigravity only).
     pub(crate) no_effort: Option<crate::model_list::NoEffort>,
 }
 
@@ -137,24 +123,15 @@ pub(crate) struct ThothBreakdown {
     pub(crate) reject: i64,
     pub(crate) input_tokens: i64,
     pub(crate) output_tokens: i64,
-    /// The other token kinds (DT-1); a NULL column counts as 0, like
-    /// `input_tokens` and `output_tokens`.
     pub(crate) cache_read_tokens: i64,
     pub(crate) cache_write_tokens: i64,
     pub(crate) reasoning_tokens: i64,
     pub(crate) total_tokens: i64,
-    /// Five-hour points of the runs whose newest `run_quota` event is
-    /// reliable, and how many runs that is (DT-1: unreliable ones are left
-    /// out).
     pub(crate) quota_points: Option<f64>,
     pub(crate) quota_runs: i64,
-    /// The same for the weekly window (`seven_day.points`).
     pub(crate) quota_points_weekly: Option<f64>,
     pub(crate) quota_runs_weekly: i64,
-    /// Runs whose newest `run_quota` event says `reliable: false`, numbers or not.
     pub(crate) quota_runs_unreliable: i64,
-    /// The computers whose runs are in this group (DT-3), sorted; this
-    /// computer is `records.machine`.
     pub(crate) machines: Vec<String>,
 }
 
@@ -164,9 +141,6 @@ pub(crate) struct ProfileModels {
     pub(crate) harness: String,
     pub(crate) models_source: &'static str,
     pub(crate) note: Option<String>,
-    /// MODELS-1: when the list was read (agy: the login check that stored
-    /// it; codex: codex's own `fetched_at`, else the cache file's
-    /// modification time; claude-code: never).
     pub(crate) models_seen_at: Option<String>,
     pub(crate) models: Vec<ModelInfo>,
 }
@@ -188,8 +162,6 @@ pub(crate) struct ModelSnapshot {
     pub(crate) decision_table: crate::commands::decision_table::Table,
 }
 
-/// The Agent Arena cache as `thoth models` reports it (RJ-2): its state and
-/// board names, never its rows.
 pub(crate) struct ArenaStatus {
     pub(crate) cache_path: PathBuf,
     pub(crate) cache_present: bool,
@@ -210,8 +182,6 @@ impl ArenaStatus {
     }
 }
 
-/// One score cache file as read from disk: `present` only when its `schema`
-/// is the expected one, and `value` only then.
 pub(crate) struct CacheFile {
     pub(crate) path: PathBuf,
     pub(crate) present: bool,
@@ -246,7 +216,6 @@ pub(crate) fn aa_cache(paths: &Paths) -> CacheFile {
     read_cache_file(paths.home.join("model-scores-aa.json"), AA_SCHEMA)
 }
 
-/// Which caches a call refreshed itself; the automatic refresh adds its own.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Refreshed {
     pub(crate) asl: bool,
@@ -254,7 +223,6 @@ pub(crate) struct Refreshed {
     pub(crate) arena: bool,
 }
 
-/// What the shared records folder contributed (DT-3).
 pub(crate) struct RecordsSummary {
     pub(crate) dir: Option<PathBuf>,
     pub(crate) machine: String,
@@ -294,8 +262,6 @@ impl Score {
     }
 }
 
-// The JSON leaves out the pass and reject counts the human output prints: the
-// commander judges models by the external tables, not by Thoth's own record.
 impl Thoth {
     fn json(&self) -> Value {
         json!({"implementer_runs":self.implementer_runs,"reviewed":self.reviewed})
@@ -388,6 +354,7 @@ pub fn run(paths: &Paths, refresh: bool, json_output: bool) -> Result<i32> {
         with_auto_refresh(|| load_with_refresh(paths, refreshed, false))?
     };
     let mut plain = String::new();
+    let mut refresh_named = false;
     if !snapshot.auto_refresh.refreshed.is_empty() {
         plain.push_str(&format!(
             "auto-refresh: {}\n",
@@ -433,6 +400,7 @@ pub fn run(paths: &Paths, refresh: bool, json_output: bool) -> Result<i32> {
             }
         }
     } else if snapshot.cache_path.is_file() {
+        refresh_named = true;
         plain.push_str(&format!(
             "{} is not an AI Stupid Level v1 cache; run `thoth models --refresh`.\n",
             snapshot.cache_path.display()
@@ -456,11 +424,10 @@ pub fn run(paths: &Paths, refresh: bool, json_output: bool) -> Result<i32> {
         if !stale {
             continue;
         }
-        // DT-6: a file that is not this source's cache already got the one
-        // line that says so above; "nothing cached" would say it twice.
         if name == "AI Stupid Level" && !present && snapshot.cache_path.is_file() {
             continue;
         }
+        refresh_named = true;
         let fix = format!("run `thoth models --refresh` with {key_name} set in the environment or stored by thoth config set-secret, or `thoth config set scores-auto-refresh on`.");
         match age_hours {
             Some(hours) => plain.push_str(&format!(
@@ -470,11 +437,11 @@ pub fn run(paths: &Paths, refresh: bool, json_output: bool) -> Result<i32> {
         }
     }
     {
-        // Agent Arena needs no key, so its fix names none.
         let (age_hours, stale) = staleness(
             snapshot.arena.fetched_at.as_deref().filter(|_| snapshot.arena.cache_present),
         );
         if stale {
+            refresh_named = true;
             let fix = "run `thoth models --refresh`, or `thoth config set scores-auto-refresh on`.";
             match age_hours {
                 Some(hours) => plain.push_str(&format!(
@@ -564,25 +531,47 @@ pub fn run(paths: &Paths, refresh: bool, json_output: bool) -> Result<i32> {
     if let Some(object) = value.as_object_mut() {
         object.insert("model_list_refresh".into(), model_list_refresh.json());
     }
+    let (headline, next) = models_hints(&snapshot.profiles, refresh_named);
+    crate::commands::hints::attach(&mut value, &headline, next);
     output::emit(json_output, &value, plain.trim_end());
     Ok(0)
+}
+
+fn models_hints(profiles: &[ProfileModels], refresh_named: bool) -> (String, Vec<String>) {
+    let mut next = Vec::new();
+    if refresh_named {
+        next.push("thoth models --refresh --json".to_string());
+    }
+    let mut to_check = 0;
+    for p in profiles {
+        let named = format!("`thoth profile check {}`", p.profile_id);
+        if p.note.as_deref().is_some_and(|n| n.contains(&named)) {
+            next.push(crate::commands::hints::profile_check(&p.profile_id));
+            to_check += 1;
+        }
+    }
+    let mut parts = vec![format!("Models of {} profiles listed", profiles.len())];
+    if refresh_named {
+        parts.push("some score caches are stale or unusable and the commander refreshes them".to_string());
+    }
+    if to_check > 0 {
+        parts.push(format!("{to_check} profiles need their model list read again with thoth profile check"));
+    }
+    if next.is_empty() {
+        parts.push("nothing is to be done".to_string());
+    }
+    let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+    (crate::commands::hints::join(&parts), next)
 }
 
 pub(crate) fn load(paths: &Paths, refreshed: bool) -> Result<ModelSnapshot> {
     load_with_refresh(paths, Refreshed { asl: refreshed, ..Refreshed::default() }, false)
 }
 
-/// Uses up this process's one permission to refresh the caches
-/// automatically (see `with_auto_refresh`), runs the refresh when it was
-/// there, and prints its one warning line. Without the permission, nothing
-/// is fetched and the result says `off`. `thoth models`, `report` and
-/// `recommend` share this.
 pub(crate) fn auto_refresh_if_permitted(paths: &Paths) -> AutoRefresh {
     auto_refresh_with_warning(paths, true)
 }
 
-/// IMP-C6: as `auto_refresh_if_permitted`; `warn` false leaves the failure
-/// line out of stderr (`recommend --json`, whose document carries it).
 pub(crate) fn auto_refresh_with_warning(paths: &Paths, warn: bool) -> AutoRefresh {
     let auto = if AUTO_REFRESH_ALLOWED
         .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
@@ -646,8 +635,6 @@ fn load_with_refresh(paths: &Paths, refreshed: Refreshed, manual: bool) -> Resul
     let profiles = crate::db::global::list_profiles(&global)?;
     let repos = usage::registered_repos(&global)?;
     let shared = crate::records::load_shared(paths);
-    // MODELS-1: the stored agy lists and plans, from the same read-only
-    // connection (a v3 global.db reads as none).
     let stored_lists = crate::db::global::profile_models(&global)?;
     let plans = crate::db::global::profile_plans(&global)?;
     let mut result = Vec::new();
@@ -732,20 +719,14 @@ fn load_with_refresh(paths: &Paths, refreshed: Refreshed, manual: bool) -> Resul
     })
 }
 
-/// One model of a profile's list with the name the external tables know it
-/// by and whether a run proved it unavailable; `thoth models` and
-/// `recommend` (CROSS-1) both read it from `listed`.
 pub(crate) struct Listed {
     pub(crate) model: String,
     pub(crate) display_name: String,
     pub(crate) score_name: Option<String>,
     pub(crate) unavailable: Option<crate::model_list::Unavailable>,
-    /// AGY-1 (second part): agy refused `--effort` for it on this profile.
     pub(crate) no_effort: Option<crate::model_list::NoEffort>,
 }
 
-/// `discovered` (from `discover`) with each model's `score_name`,
-/// `unavailable` and `no_effort`, in the list's order.
 pub(crate) fn listed(
     paths: &Paths,
     repos: &[String],
@@ -754,8 +735,6 @@ pub(crate) fn listed(
     discovered: Vec<(String, String)>,
     plan: Option<&str>,
 ) -> Result<Vec<Listed>> {
-    // MODELS-1: a claude-code profile's recorded unavailable models; AGY-1:
-    // an antigravity profile's models agy refused an effort for.
     let unavailable_events = if profile.harness == crate::adapter::HARNESS_CLAUDE_CODE
         || profile.harness == crate::adapter::antigravity::HARNESS_NAME
     {
@@ -775,27 +754,19 @@ pub(crate) fn listed(
         } else {
             None
         };
-        // RJ-2: one name for both sources, from what the harness itself
-        // reported; no hard-coded alias table any more.
         let score_name = comparison_name(paths, repos, profile, &model)?;
         out.push(Listed { model, display_name, score_name, unavailable, no_effort });
     }
     Ok(out)
 }
 
-/// What `discover` found for one profile.
 pub(crate) struct Discovered {
     pub(crate) source: &'static str,
     pub(crate) note: Option<String>,
-    /// When the list was read (see `ProfileModels::models_seen_at`).
     pub(crate) seen_at: Option<String>,
-    /// `(model, display name)`, in the list's order.
     pub(crate) models: Vec<(String, String)>,
 }
 
-/// The models `thoth models` lists for a profile. `stored` is the profile's
-/// stored list (MODELS-1), which only an antigravity profile uses: its list
-/// is what the last login check read from `agy models`.
 pub(crate) fn discover(profile: &Profile, stored: Option<&crate::db::global::StoredModels>) -> Discovered {
     match profile.harness.as_str() {
         "claude-code" => Discovered {
@@ -851,8 +822,6 @@ pub(crate) fn normalized(value: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
-/// A leaderboard name's base and the effort of its parenthesized variant:
-/// `GPT 6.1 Sol (Max)` is `GPT 6.1 Sol` at `max`.
 pub(crate) fn aa_name_parts(name: &str) -> (&str, Option<String>) {
     if name.ends_with(')') {
         if let Some(pos) = name.rfind('(') {
@@ -916,10 +885,6 @@ fn find_aa(cache: Option<&Value>, comparison: &str) -> Option<Vec<AaRow>> {
     (!rows.is_empty()).then_some(rows)
 }
 
-/// The name the external tables know a profile's model by: codex's slug as
-/// it is; for Claude Code, the `model` of this profile and alias's newest
-/// `harness_init` event with a trailing `-YYYYMMDD` removed, and none until
-/// the alias has run once (RJ-2: no hard-coded alias table).
 fn comparison_name(
     paths: &Paths,
     repos: &[String],
@@ -980,8 +945,6 @@ fn find_score(cache: Option<&Value>, name: &str) -> Option<Score> {
     })
 }
 
-/// The other computers' implementer lines of this profile and model that are
-/// not already in this computer's databases, each run once (DT-3).
 fn remote_lines<'a>(
     shared: &'a crate::records::Shared,
     local_ids: &HashSet<String>,
@@ -1026,7 +989,6 @@ fn thoth(
             local_ids.insert(id);
         }
     }
-    // A remote line only knows its run's newest verdict.
     for line in remote_lines(shared, &local_ids, profile, model) {
         total.implementer_runs += 1;
         if let Some(verdict) = line.verdict.as_deref() {
@@ -1158,8 +1120,6 @@ fn thoth_breakdown(
             else {
                 continue;
             };
-            // An event without `reliable` (written before DT-1) counts as
-            // reliable; only an explicit false leaves a run out.
             if detail.get("reliable").and_then(Value::as_bool) == Some(false) {
                 g.quota_runs_unreliable += 1;
                 continue;
@@ -1250,9 +1210,6 @@ fn thoth_breakdown(
     Ok(groups)
 }
 
-/// DT-7: `thoth_breakdown` of every (profile, model) that has implementer
-/// runs, here or in the shared records, whether or not `discover` lists the
-/// model or the profile is still registered; sorted by (profile, model).
 pub(crate) fn all_breakdowns(
     paths: &Paths,
     repos: &[String],
@@ -1282,10 +1239,6 @@ pub(crate) fn all_breakdowns(
     Ok(out)
 }
 
-/// `models --refresh`: the two keyed sources when their key is set (from the
-/// environment or secrets.json, CFG-2), and Agent Arena always (RJ-2). A
-/// keyed source that fails is an error, as before; an Agent Arena failure
-/// only warns and keeps the old cache.
 fn refresh_caches(paths: &Paths) -> Result<Refreshed> {
     let asl_key = crate::commands::settings::secret(&paths.home, "aistupidlevel-api-key");
     let aa_key = crate::commands::settings::secret(&paths.home, "artificialanalysis-api-key");
@@ -1322,7 +1275,6 @@ fn refresh_caches(paths: &Paths) -> Result<Refreshed> {
             false
         }
     };
-    // SMALL-11 (6): a manual success ends that source's back-off.
     if asl_key.is_some() && asl.is_ok() {
         clear_failure(paths, "AI Stupid Level");
     }
@@ -1468,14 +1420,10 @@ fn refresh_aa_cache(paths: &Paths, key: &str, max_time: u64) -> Result<bool> {
     result
 }
 
-/// A keyed request: the header goes in through stdin and redirects are not
-/// followed, so the key never reaches another host.
 fn fetch(url: &str, target: &Path, header: &str, key: &str, max_time: u64) -> Result<()> {
     fetch_with(url, target, Some(header), key, max_time)
 }
 
-/// A public request (Agent Arena): no header, and redirects are followed
-/// because Hugging Face answers `resolve` with a 302 to its CDN.
 pub(crate) fn fetch_public(url: &str, target: &Path, max_time: u64) -> Result<()> {
     fetch_with(url, target, None, "", max_time)
 }
@@ -1508,8 +1456,6 @@ fn fetch_with(url: &str, target: &Path, header: Option<&str>, key: &str, max_tim
     Ok(())
 }
 
-/// `follow` (Agent Arena only) adds `-L`; a keyed request never follows a
-/// redirect, and reads its header from stdin (`-H @-`).
 fn curl_args(url: &str, target: &Path, max_time: u64, follow: bool) -> Vec<std::ffi::OsString> {
     let mut args: Vec<std::ffi::OsString> = vec![
         "-sS".into(),
@@ -1540,6 +1486,10 @@ pub(crate) fn replace_cache(source: &Path, target: &Path) -> Result<()> {
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
     const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
     #[link(name = "kernel32")]
+    // SAFETY: this matches MoveFileExW as kernel32 exports it (WinBase.h):
+    // `BOOL MoveFileExW(LPCWSTR, LPCWSTR, DWORD)` with the WINAPI convention,
+    // that is two pointers to NUL-terminated UTF-16 strings, a u32 of flags
+    // and an i32 result, called as "system".
     unsafe extern "system" {
         fn MoveFileExW(existing: *const u16, replacement: *const u16, flags: u32) -> i32;
     }
@@ -1567,8 +1517,6 @@ fn cache_age_minutes(fetched_at: Option<&str>) -> Option<i64> {
     Some((OffsetDateTime::now_utc() - fetched).whole_minutes().max(0))
 }
 
-/// (age in whole hours, stale). Stale means no usable cache or at least
-/// `STALE_AFTER_HOURS` old.
 pub(crate) fn staleness(fetched_at: Option<&str>) -> (Option<i64>, bool) {
     match cache_age_minutes(fetched_at) {
         Some(minutes) => {
@@ -1583,8 +1531,6 @@ fn due_for_auto_refresh(fetched_at: Option<&str>) -> bool {
     cache_age_minutes(fetched_at).is_none_or(|age| age >= AUTO_REFRESH_AFTER_HOURS * 60)
 }
 
-/// Whether the cache file at `path` is missing, foreign, or old enough to
-/// refresh automatically.
 fn source_due(path: &Path, schema: &str) -> bool {
     let value = fs::read_to_string(path)
         .ok()
@@ -1598,11 +1544,6 @@ fn source_due(path: &Path, schema: &str) -> bool {
     )
 }
 
-/// A lock is stale when its modification time is more than
-/// `REFRESH_LOCK_STALE_SECONDS` behind `now`. The content is not consulted
-/// here: between `create_new` and the write the file is briefly empty, and an
-/// empty lock still belongs to a live process (`holder_is_gone` is the one
-/// content rule, and it only ever frees a lock earlier).
 fn lock_is_stale(modified: SystemTime, now: SystemTime) -> bool {
     now.duration_since(modified)
         .is_ok_and(|age| age > Duration::from_secs(REFRESH_LOCK_STALE_SECONDS))
@@ -1614,9 +1555,6 @@ enum LockOutcome {
     Failed(std::io::Error),
 }
 
-/// Creates the lock file exclusively and writes this process's id, a space
-/// and the time (DT-6: the id lets the next run see at once that the holder
-/// is gone). Only the file this call created is removed if the write fails.
 fn create_lock_file(lock: &Path) -> std::io::Result<()> {
     let mut file = fs::OpenOptions::new().write(true).create_new(true).open(lock)?;
     let now = OffsetDateTime::now_utc()
@@ -1631,29 +1569,16 @@ fn create_lock_file(lock: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// DT-6: the process id a lock file names, when its first token is one.
-/// An empty file (the moment between creating it and writing it), a file
-/// holding only a time (what older versions wrote) and an unreadable one
-/// name none.
 fn lock_holder(lock: &Path) -> Option<u32> {
     let text = fs::read_to_string(lock).ok()?;
     let pid: u32 = text.split_whitespace().next()?.parse().ok()?;
     (pid > 0).then_some(pid)
 }
 
-/// DT-6: whether the lock names a process that no longer exists. A pid whose
-/// image cannot be read is not taken for gone.
 fn holder_is_gone(lock: &Path) -> bool {
     lock_holder(lock).is_some_and(|pid| matches!(crate::process::image_name(pid), Ok(None)))
 }
 
-/// Best-effort lock: whoever creates the file exclusively holds it. A lock
-/// whose first token is the id of a process that is gone is removed and taken
-/// at once, even when it is fresh; any other lock older than
-/// `REFRESH_LOCK_STALE_SECONDS` is removed and taken once (a pid alone is
-/// never trusted for a live process: it may have been reused, and an empty or
-/// unreadable file names none). If two processes reclaim the same lock at
-/// once, both may fetch.
 fn acquire_lock(lock: &Path, create: &dyn Fn(&Path) -> std::io::Result<()>) -> LockOutcome {
     match create(lock) {
         Ok(()) => return LockOutcome::Held,
@@ -1680,8 +1605,6 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// SMALL-11 (6): how long after a failed automatic refresh the source is not
-/// tried again. A debug build lets a test shorten it.
 const SCORE_RETRY_SECONDS: i64 = 3600;
 const SCORE_RETRY_FILE: &str = "model-scores-retry.json";
 
@@ -1698,9 +1621,6 @@ fn retry_seconds() -> i64 {
     SCORE_RETRY_SECONDS
 }
 
-/// The sources whose last automatic refresh failed, with the time (RFC 3339)
-/// it did. Kept apart from the cache files so a cache's `fetched_at` keeps
-/// showing its real age. A missing or unreadable file reads as none.
 fn read_failures(paths: &Paths) -> std::collections::BTreeMap<String, String> {
     fs::read_to_string(paths.home.join(SCORE_RETRY_FILE))
         .ok()
@@ -1724,7 +1644,6 @@ fn record_failure(paths: &Paths, source: &str) {
     write_failures(paths, &failures);
 }
 
-/// A source's success, automatic or manual, ends its back-off.
 fn clear_failure(paths: &Paths, source: &str) {
     let mut failures = read_failures(paths);
     if failures.remove(source).is_some() {
@@ -1732,7 +1651,6 @@ fn clear_failure(paths: &Paths, source: &str) {
     }
 }
 
-/// `(failed_at, retry_after)` while `source` is in its back-off at `now`.
 fn active_backoff(
     failures: &std::collections::BTreeMap<String, String>,
     source: &str,
@@ -1741,13 +1659,9 @@ fn active_backoff(
     let failed_at = failures.get(source)?;
     let at = OffsetDateTime::parse(failed_at, &Rfc3339).ok()?;
     let retry = at + time::Duration::seconds(retry_seconds());
-    // A time ahead of the clock is no failure to wait out.
     (at <= now && now < retry).then(|| (failed_at.clone(), retry.format(&Rfc3339).unwrap_or_default()))
 }
 
-/// Refreshes the external score caches that are missing or a day old, when
-/// the user switched `scores-auto-refresh` on and the source's key is set.
-/// Never fails: problems come back in `failed`.
 fn auto_refresh(paths: &Paths) -> AutoRefresh {
     let mut result = AutoRefresh {
         enabled: false,
@@ -1773,10 +1687,7 @@ fn auto_refresh(paths: &Paths) -> AutoRefresh {
         && source_due(&paths.home.join("model-scores.json"), CACHE_SCHEMA);
     let aa_due = !aa_key.is_empty()
         && source_due(&paths.home.join("model-scores-aa.json"), AA_SCHEMA);
-    // Agent Arena needs no key (RJ-2).
     let arena_due = source_due(&arena::cache_path(paths), arena::SCHEMA);
-    // SMALL-11 (6): a due source whose last automatic refresh failed less
-    // than an hour ago is not tried again, and says so instead of warning.
     let failures = read_failures(paths);
     let now = OffsetDateTime::now_utc();
     let mut hold = |name: &'static str, due: bool| -> bool {
@@ -1832,8 +1743,6 @@ fn auto_refresh(paths: &Paths) -> AutoRefresh {
         ));
     }
     if arena_due {
-        // The index and every board share one budget; `Ok(false)` (same sha,
-        // only `fetched_at` moved) counts as attempted, not refreshed.
         let budget = arena::Budget::seconds(arena::AUTO_BUDGET_SECONDS);
         outcomes.push((arena::NAME, arena::refresh(paths, &budget)));
     }
@@ -1952,11 +1861,6 @@ mod tests {
         }
     }
 
-    // RJ-2: which fetch follows redirects (Agent Arena's public requests
-    // only; a keyed request never, so its header cannot reach another host)
-    // is checked through `thoth models --refresh` with a curl stand-in on
-    // PATH, in tests/arena.rs (review of attempt 2), not on `curl_args`.
-
     #[test]
     fn curl_failure_explains_401_and_429() {
         let unauthorized = curl_failure_message("https://example", "curl: (22) 401");
@@ -1974,12 +1878,6 @@ mod tests {
         assert!(args.iter().all(|arg| !arg.to_string_lossy().contains(key)));
     }
 
-    /// MODELS-1 (AC2): what `discover` reports for an antigravity profile from
-    /// its stored list: no list (or an empty one) is the "none stored" note
-    /// and no time; a list read today is the list, its time and no note; a
-    /// list a day old or more keeps its time and gets the "N hours ago"
-    /// note. (`thoth models` cannot be handed an old list through the CLI,
-    /// so the note is checked here.)
     #[test]
     fn discover_reports_the_stored_agy_list_its_time_and_the_age_note() {
         use crate::adapter::ModelEntry;

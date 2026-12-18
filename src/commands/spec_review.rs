@@ -1,30 +1,3 @@
-//! `thoth spec review start|confirm|record|show` — a review of a task's spec
-//! before its first dispatch (SR-1, SR-2, SR-3; decisions H9, H10, H11).
-//!
-//! A spec review is made outside thoth (a commander's subagent, or a human)
-//! and recorded here, or `start` has Thoth launch its own read-only spec
-//! reviewer run (role `spec_reviewer`) whose report the runner validates the
-//! same way. Either writes one `spec_review` event: `APPROVE` or `REVISE`, every
-//! finding bound to an acceptance criterion. Each event carries the sha256 of
-//! the spec bytes it judged (H10), so `task update-spec` voids an approval by
-//! changing the fingerprint. `dispatch` gates the first dispatch of an
-//! `important`/`high` task on an APPROVE of the current spec (H11), and stops
-//! every dispatch after `REVISE_STREAK_LIMIT` REVISE in a row.
-//!
-//! SR-3, "the reviewer edits, the author confirms": `start --edit` lets the
-//! reviewer propose structured edits (`spec_edits`), which Thoth applies and
-//! keeps as the proposed spec in the REVISE event (`mode` `edit`); the
-//! reviewer stays read-only. `confirm` launches the author (the same role,
-//! the same worktree, `mode` `confirm`) to judge only those edits; its
-//! APPROVE replaces the task's spec with the proposed one (as `task
-//! update-spec` would, in one transaction with a `spec_updated` event and a
-//! `spec_review` APPROVE bound to the new sha256), its REVISE only records.
-//! `show --proposed-out` hands the proposed spec to the commander.
-//!
-//! Everything lives in `events`: the seq is strictly increasing, so "newest"
-//! never depends on a timestamp's resolution, and no table or schema change
-//! is needed.
-
 use crate::commands::review::{strip_bom, utf16_bom_kind};
 use crate::commands::task::UPDATE_SPEC_STATUSES;
 use crate::config::Paths;
@@ -48,36 +21,23 @@ use anyhow::{bail, Context, Result};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 
-/// H11: the risks whose first dispatch needs an APPROVE of the current spec.
 pub const GATED_RISKS: [&str; 2] = ["important", "high"];
 
-/// This many REVISE in a row (no APPROVE between) stops dispatch for the
-/// human, whatever the task's risk and whether or not it is the first.
 pub const REVISE_STREAK_LIMIT: usize = 3;
 
-/// `spec_review.detail.source` of an event `spec review record` wrote.
 pub const SOURCE_EXTERNAL: &str = "external";
-/// ... of one the runner wrote for a spec reviewer run (review or edit mode).
 pub const SOURCE_REVIEWER_RUN: &str = "reviewer_run";
-/// SR-3: ... of one the runner wrote for the author's check.
 pub const SOURCE_AUTHOR_CHECK: &str = "author_check";
-/// SR-3: `spec_review.detail.mode` of a `spec review record` event.
 pub const MODE_EXTERNAL: &str = "external";
 
-/// H10: the fingerprint an approval is bound to - the sha256 of the spec
-/// bytes exactly as `tasks.spec` stores them, not normalised.
 pub fn fingerprint(spec: &str) -> String {
     ids::sha256_hex(spec.as_bytes())
 }
 
-/// Whether `current_spec` still has the fingerprint a check was made against.
-/// `spec review record` and `dispatch` both ask this inside their write
-/// transaction, so an `update-spec` that landed after their read is caught.
 pub fn spec_unchanged(expected_sha256: &str, current_spec: &str) -> bool {
     fingerprint(current_spec) == expected_sha256
 }
 
-/// The first 12 characters of a fingerprint, for human lines and messages.
 pub fn short(sha: &str) -> &str {
     sha.get(..12).unwrap_or(sha)
 }
@@ -86,10 +46,6 @@ pub fn gated_risk(risk: &str) -> bool {
     GATED_RISKS.contains(&risk)
 }
 
-/// Test seam, for tests/spec_review.rs only; debug builds only, so a release
-/// build has no such pause. When `var` names a file: create it, then wait
-/// (every 50 ms, at most 30 s) until the test deletes it, so the test can
-/// change the spec between a command's read and its write transaction.
 #[cfg(debug_assertions)]
 pub fn test_pause(var: &str) {
     let Some(file) = std::env::var_os(var).map(std::path::PathBuf::from) else {
@@ -104,7 +60,6 @@ pub fn test_pause(var: &str) {
     }
 }
 
-/// One `spec_review` event of a task, decoded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Newest {
     pub spec_review_id: String,
@@ -115,45 +70,31 @@ pub struct Newest {
     pub source: String,
     pub reviewer_run_id: Option<String>,
     pub document: serde_json::Value,
-    /// SR-3: `external` | `review` | `edit` | `confirm`; an event written
-    /// before SR-3 is `external` or `review` by its `source`.
     pub mode: String,
     pub edit_count: usize,
     pub proposed_sha256: Option<String>,
-    /// The proposed spec's bytes; `None` when the event proposes nothing.
     pub proposed_spec: Option<String>,
-    /// The completed edit list (`spec_edits::AppliedEdit` objects), `[]`
-    /// when none.
     pub edits: serde_json::Value,
-    /// SR-4: the edits Thoth refused (`spec_edits::RefusedEdit` objects:
-    /// `index`, `field`, `reason`), `[]` when none and for an event written
-    /// before SR-4.
     pub refused_edits: serde_json::Value,
-    /// The per-criterion summary the event carries (`id`, `verdict`,
-    /// `findings` count), `[]` when the event has none. On an author's check
-    /// this is the only per-criterion record: the author's document has no
-    /// criteria.
     pub criteria: serde_json::Value,
 }
 
-/// Where a task's spec review stands right now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct State {
-    /// The fingerprint of the task's current spec.
     pub spec_sha256: String,
     pub review_count: usize,
     pub newest: Option<Newest>,
-    /// The newest spec review is an APPROVE of the current spec.
     pub approved: bool,
-    /// REVISE in a row, counted back from the newest; an APPROVE ends it.
-    /// `update-spec` does not: every REVISE is followed by a spec change.
     pub revise_streak: usize,
-    /// The ids of that streak, oldest first.
     pub streak_ids: Vec<String>,
     pub stalled: bool,
-    /// SR-3: the newest spec review is an edit-mode REVISE with at least one
-    /// edit, of the current spec; `spec review confirm` can run.
     pub pending_edits: bool,
+    pub consistency: Option<Newest>,
+}
+
+fn is_consistency(e: &state::EventRow) -> bool {
+    serde_json::from_str::<serde_json::Value>(&e.detail)
+        .is_ok_and(|d| d["mode"] == ReviewMode::Consistency.as_str())
 }
 
 fn decode(e: &state::EventRow) -> Option<Newest> {
@@ -206,14 +147,12 @@ fn reviews_of(conn: &Connection, task_id: &str) -> Result<Vec<Newest>> {
         .collect())
 }
 
-/// SR-3: one spec review of a task by its id.
 pub fn find_review(conn: &Connection, task_id: &str, spec_review_id: &str) -> Result<Option<Newest>> {
     Ok(reviews_of(conn, task_id)?
         .into_iter()
         .find(|n| n.spec_review_id == spec_review_id))
 }
 
-/// BRIEF-1: the newest spec review spec reviewer run `run_id` wrote.
 pub fn review_for_run(conn: &Connection, task_id: &str, run_id: &str) -> Result<Option<Newest>> {
     Ok(reviews_of(conn, task_id)?
         .into_iter()
@@ -221,16 +160,17 @@ pub fn review_for_run(conn: &Connection, task_id: &str, run_id: &str) -> Result<
         .find(|n| n.reviewer_run_id.as_deref() == Some(run_id)))
 }
 
-/// BRIEF-1: the short conclusion of one spec review.
 pub fn brief_of(n: &Newest) -> Option<crate::brief::Brief> {
     crate::brief::for_spec_review(&Masker::current(), &n.verdict, &n.mode, &n.document, n.edit_count)
 }
 
 pub fn state(conn: &Connection, task: &state::Task) -> Result<State> {
-    let events: Vec<state::EventRow> = state::events_since(conn, 0, Some(&task.task_id))?
-        .into_iter()
-        .filter(|e| e.event_type == event_type::SPEC_REVIEW)
-        .collect();
+    let (consistency_events, events): (Vec<state::EventRow>, Vec<state::EventRow>) =
+        state::events_since(conn, 0, Some(&task.task_id))?
+            .into_iter()
+            .filter(|e| e.event_type == event_type::SPEC_REVIEW)
+            .partition(is_consistency);
+    let consistency = consistency_events.iter().rev().find_map(decode);
     let review_count = events.len();
     let reviews: Vec<Newest> = events.iter().filter_map(decode).collect();
     let spec_sha256 = fingerprint(&task.spec);
@@ -265,13 +205,10 @@ pub fn state(conn: &Connection, task: &state::Task) -> Result<State> {
         streak_ids,
         stalled: revise_streak >= REVISE_STREAK_LIMIT,
         pending_edits,
+        consistency,
     })
 }
 
-/// H11: does the next dispatch of this task need an APPROVE of its current
-/// spec? Only for a gated risk, and only before the first dispatch - a task
-/// with any implementer run at all (failed and cancelled ones included) has
-/// been dispatched already.
 pub fn required(conn: &Connection, task: &state::Task) -> Result<bool> {
     if !gated_risk(&task.risk) {
         return Ok(false);
@@ -281,12 +218,10 @@ pub fn required(conn: &Connection, task: &state::Task) -> Result<bool> {
         .any(|r| r.role == role::IMPLEMENTER))
 }
 
-/// SR-3: the edit-related keys every `spec_review` event carries.
 #[derive(Debug, Clone)]
 pub struct EditsSummary {
     pub edits: serde_json::Value,
     pub edit_count: usize,
-    /// SR-4: the edits refused one by one, `[]` without.
     pub refused_edits: serde_json::Value,
     pub proposed_spec: Option<String>,
     pub proposed_sha256: Option<String>,
@@ -295,7 +230,6 @@ pub struct EditsSummary {
 }
 
 impl EditsSummary {
-    /// No edits: the event judges `spec` and proposes nothing.
     pub fn none(spec: &str) -> Self {
         Self {
             edits: serde_json::json!([]),
@@ -308,8 +242,6 @@ impl EditsSummary {
         }
     }
 
-    /// SR-4: with every edit refused there is no proposed spec, and the
-    /// sizes are the stored spec's, as without edits.
     fn from_applied(spec: &str, applied: &spec_edits::Applied) -> Self {
         Self {
             edits: serde_json::to_value(&applied.edits).unwrap_or_else(|_| serde_json::json!([])),
@@ -322,14 +254,11 @@ impl EditsSummary {
         }
     }
 
-    /// The summary an author's check copies from the edit review it judged.
     fn from_review(n: &Newest, bytes_before: usize) -> Self {
         let bytes_after = n.proposed_spec.as_ref().map(|p| p.len()).unwrap_or(bytes_before);
         Self {
             edits: n.edits.clone(),
             edit_count: n.edit_count,
-            // The author answers the applied edits only; the refused ones
-            // stay on the edit review.
             refused_edits: serde_json::json!([]),
             proposed_spec: n.proposed_spec.clone(),
             proposed_sha256: n.proposed_sha256.clone(),
@@ -339,7 +268,6 @@ impl EditsSummary {
     }
 }
 
-/// What one `spec_review` event says, before it is serialized.
 struct ReviewEvent<'a> {
     spec_review_id: &'a str,
     verdict: SpecVerdict,
@@ -353,7 +281,6 @@ struct ReviewEvent<'a> {
     document: serde_json::Value,
     mode: &'a str,
     edits: &'a EditsSummary,
-    /// Confirm-only keys; `None` for every other writer.
     confirm: Option<ConfirmKeys<'a>>,
 }
 
@@ -402,11 +329,6 @@ fn review_detail(e: &ReviewEvent<'_>) -> serde_json::Value {
     d
 }
 
-/// Test seam, for tests/spec_review_edit.rs only; debug builds only, so a
-/// release build has no such switch. When `THOTH_TEST_SPEC_REVIEW_PRE_SR3`
-/// is set, a `spec_review` event leaves out every key SR-3 added, as a thoth
-/// from before SR-3 wrote it, so a test can make one through the CLI and
-/// check how it is read.
 #[cfg(debug_assertions)]
 fn test_pre_sr3(d: &mut serde_json::Value) {
     if std::env::var_os("THOTH_TEST_SPEC_REVIEW_PRE_SR3").is_none() {
@@ -424,7 +346,6 @@ fn test_pre_sr3(d: &mut serde_json::Value) {
             "confirms_spec_review_id",
             "spec_sha256_before",
             "applied",
-            // SR-4's key too: an event this old has none
             "refused_edits",
         ] {
             o.remove(k);
@@ -449,12 +370,7 @@ pub struct RecordArgs<'a> {
     pub json: bool,
 }
 
-/// `thoth spec review record <task> -f <path>`: the same shape as
-/// `review record`. Only an invalid *document* writes something (one
-/// `spec_review_invalid` event); every precondition refusal writes nothing.
-/// The task's status is never changed.
 pub fn record(paths: &Paths, cwd: &Path, args: RecordArgs<'_>) -> Result<i32> {
-    // Same guard as `review record`: a run must not approve its own spec.
     if std::env::var_os("THOTH_RUN_ID").is_some() {
         bail!(
             "spec review record refuses to run with THOTH_RUN_ID set: a spec review is \
@@ -480,6 +396,7 @@ pub fn record(paths: &Paths, cwd: &Path, args: RecordArgs<'_>) -> Result<i32> {
 
     let task = state::get_task(&conn, &task_id)?
         .ok_or_else(|| anyhow::anyhow!("task {task_id} disappeared"))?;
+    crate::commands::review::refuse_closed(&conn, &task_id)?;
 
     let invalid = |stage: &str, reason: String, expected: Option<Vec<String>>| -> Result<i32> {
         let mut detail = serde_json::json!({
@@ -519,7 +436,6 @@ pub fn record(paths: &Paths, cwd: &Path, args: RecordArgs<'_>) -> Result<i32> {
     if let Err(e) = spec_review_json::check_coverage(&doc, &expected) {
         return invalid("coverage", e.to_string(), Some(expected));
     }
-    // The spec the document was validated against, and so the one it judges.
     let validated_sha256 = fingerprint(&task.spec);
 
     #[cfg(debug_assertions)]
@@ -528,10 +444,8 @@ pub fn record(paths: &Paths, cwd: &Path, args: RecordArgs<'_>) -> Result<i32> {
     let tx = db::write_tx(&conn)?;
     let current = state::get_task(&tx, &task_id)?
         .ok_or_else(|| anyhow::anyhow!("task {task_id} disappeared"))?;
-    // An `update-spec` between the read above and this transaction: the
-    // review judged the old spec, so it must not be recorded against the new.
     if !spec_unchanged(&validated_sha256, &current.spec) {
-        drop(tx); // explicit: rolls back, though nothing has been written yet
+        drop(tx);
         bail!(
             "task {task_id}'s spec changed while the spec review was being recorded (sha256 {} \
              -> {}); review the new spec and record again",
@@ -544,11 +458,14 @@ pub fn record(paths: &Paths, cwd: &Path, args: RecordArgs<'_>) -> Result<i32> {
         TaskStatus::Pass,
         TaskStatus::Cancelled,
         TaskStatus::Accepted,
+        TaskStatus::MergedOutside,
+        TaskStatus::ReviewDeferred,
+        TaskStatus::BatchRejected,
     ];
     if refused.iter().any(|s| s.as_str() == current.status) {
-        drop(tx); // explicit: rolls back, though nothing has been written yet
+        drop(tx);
         bail!(
-            "task {task_id} is '{}'; spec review record needs a task that is not running, pass, cancelled or accepted",
+            "task {task_id} is '{}'; spec review record needs a task that is not running, pass, cancelled or accepted, nor merged_outside, review_deferred or batch_rejected",
             current.status
         );
     }
@@ -591,7 +508,7 @@ pub fn record(paths: &Paths, cwd: &Path, args: RecordArgs<'_>) -> Result<i32> {
     tx.commit()?;
 
     let required_before_dispatch = required(&conn, &current)?;
-    let v = serde_json::json!({
+    let mut v = serde_json::json!({
         "task_id": task_id,
         "spec_review_id": spec_review_id,
         "verdict": verdict.as_str(),
@@ -604,6 +521,15 @@ pub fn record(paths: &Paths, cwd: &Path, args: RecordArgs<'_>) -> Result<i32> {
         "stalled": stalled,
         "source": SOURCE_EXTERNAL,
     });
+    if let Some(now_task) = state::get_task(&conn, &task_id)? {
+        let spec = crate::commands::hints::spec(&conn, &now_task);
+        let headline = crate::commands::hints::join(&[
+            &format!("The {} of task {task_id} is recorded", verdict.as_str()),
+            &format!("the task {}", spec.about),
+            &spec.then,
+        ]);
+        crate::commands::hints::attach(&mut v, &headline, spec.commands);
+    }
     let stuck = if stalled {
         format!(
             "; stuck: {revise_streak} REVISE in a row, dispatch is stopped until an APPROVE is recorded"
@@ -624,7 +550,6 @@ pub fn record(paths: &Paths, cwd: &Path, args: RecordArgs<'_>) -> Result<i32> {
     Ok(0)
 }
 
-/// The first `n` characters of a text, for a human line.
 fn clip(s: &str, n: usize) -> String {
     let one_line: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
     let cut: String = one_line.chars().take(n).collect();
@@ -635,9 +560,6 @@ fn clip(s: &str, n: usize) -> String {
     }
 }
 
-/// `thoth spec review show <task>`: one set of `--json` keys whether or not a
-/// spec review exists (L10). SR-3: `--proposed-out FILE` writes the newest
-/// review's proposed spec, when it has one for the current spec.
 pub fn show(paths: &Paths, cwd: &Path, needle: &str, proposed_out: Option<&Path>, json: bool) -> Result<i32> {
     let (_repo_id, _root, conn) = crate::commands::task::open_repo(paths, cwd)?;
     let task_id = ids::resolve_prefix(&state::list_task_ids(&conn)?, needle)?;
@@ -689,7 +611,26 @@ pub fn show(paths: &Paths, cwd: &Path, needle: &str, proposed_out: Option<&Path>
             "refused_edits": n.refused_edits,
         }),
     };
-    let v = serde_json::json!({
+    let consistency = match &st.consistency {
+        None => serde_json::Value::Null,
+        Some(n) => serde_json::json!({
+            "spec_review_id": n.spec_review_id,
+            "verdict": n.verdict,
+            "spec_sha256": n.spec_sha256,
+            "current": n.spec_sha256 == st.spec_sha256,
+            "created_at": n.ts,
+            "reviewer_run_id": n.reviewer_run_id,
+            "document": n.document,
+        }),
+    };
+    let consistency_line = st.consistency.as_ref().map(|n| {
+        format!(
+            "consistency: {} ({})",
+            n.verdict,
+            if n.spec_sha256 == st.spec_sha256 { "current" } else { "old spec" }
+        )
+    });
+    let mut v = serde_json::json!({
         "task_id": task_id,
         "risk": task.risk,
         "task_status": task.status,
@@ -702,18 +643,22 @@ pub fn show(paths: &Paths, cwd: &Path, needle: &str, proposed_out: Option<&Path>
         "pending_edits": st.pending_edits,
         "newest": newest,
         "brief": brief.as_ref().map(|b| b.text.clone()),
+        "consistency": consistency,
     });
+    let spec = crate::commands::hints::spec(&conn, &task);
+    crate::commands::hints::attach(&mut v, &spec.headline(&task_id), spec.commands);
 
     let Some(n) = &st.newest else {
-        output::emit(
-            json,
-            &v,
-            &format!(
-                "no spec review recorded for {task_id} (spec sha256 {}); record one with \
-                 `thoth spec review record {task_id} -f spec-review.json`",
-                short(&st.spec_sha256)
-            ),
+        let mut text = format!(
+            "no spec review recorded for {task_id} (spec sha256 {}); record one with \
+             `thoth spec review record {task_id} -f spec-review.json`",
+            short(&st.spec_sha256)
         );
+        if let Some(line) = &consistency_line {
+            text.push('\n');
+            text.push_str(line);
+        }
+        output::emit(json, &v, &text);
         return Ok(0);
     };
     let current = if n.spec_sha256 == st.spec_sha256 {
@@ -738,14 +683,9 @@ pub fn show(paths: &Paths, cwd: &Path, needle: &str, proposed_out: Option<&Path>
         st.review_count,
         short(&n.spec_sha256),
     )];
-    // BRIEF-1: the findings and answers below are the full text.
     if let Some(b) = &brief {
         lines.push(crate::brief::human_lines(b, "the findings below"));
     }
-    // One line per criterion. A reviewer's document carries the findings
-    // themselves; an author's check (SR-3) carries no criteria, so its lines
-    // come from the summary Thoth wrote into the event (every criterion ok on
-    // an APPROVE; on a REVISE, revise with one finding per refused edit).
     let is_confirm = n.mode == ReviewMode::Confirm.as_str();
     if is_confirm {
         for c in n.criteria.as_array().into_iter().flatten() {
@@ -769,8 +709,6 @@ pub fn show(paths: &Paths, cwd: &Path, needle: &str, proposed_out: Option<&Path>
             }
         }
     }
-    // SR-3: one line per proposed edit; on an author's check, the author's
-    // answer after it.
     let author: Option<spec_edits::ConfirmDocument> = if is_confirm {
         serde_json::from_value(n.document.clone()).ok()
     } else {
@@ -779,7 +717,6 @@ pub fn show(paths: &Paths, cwd: &Path, needle: &str, proposed_out: Option<&Path>
     let masker = Masker::load(Some(&paths.home));
     for e in n.edits.as_array().into_iter().flatten() {
         let index = e["index"].as_u64().unwrap_or(0) as usize;
-        // RD-4: the whole text is masked before it is cut
         let after = e["after"]
             .as_str()
             .map(|s| clip(&masker.mask_text(s).0, 60))
@@ -804,8 +741,6 @@ pub fn show(paths: &Paths, cwd: &Path, needle: &str, proposed_out: Option<&Path>
         }
         lines.push(line);
     }
-    // SR-4: one line per edit Thoth refused. The reason quotes the anchor,
-    // never a cut of the spec, and the whole text is masked on the way out.
     for r in n.refused_edits.as_array().into_iter().flatten() {
         lines.push(format!(
             "  refused edit {}  {}  {}",
@@ -820,16 +755,13 @@ pub fn show(paths: &Paths, cwd: &Path, needle: &str, proposed_out: Option<&Path>
             n.edit_count
         ));
     }
+    lines.extend(consistency_line);
     output::emit(json, &v, &lines.join("\n"));
     Ok(0)
 }
 
-/// SR-2: `worktrees/<task_id>-spec-review`, one per task, detached at the
-/// HEAD of the worktree `spec review start` runs in when that contains the
-/// task's base, otherwise at the task's base.
 pub const WORKTREE_SUFFIX: &str = "-spec-review";
 
-/// The output schema handed to codex and agy, in the run dir.
 pub const SCHEMA_FILE: &str = "spec-review-schema.json";
 
 pub fn spec_review_worktree_path(paths: &Paths, repo_id: &str, task_id: &str) -> PathBuf {
@@ -838,10 +770,6 @@ pub fn spec_review_worktree_path(paths: &Paths, repo_id: &str, task_id: &str) ->
         .join(format!("{task_id}{WORKTREE_SUFFIX}"))
 }
 
-/// Writes the spec reviewer's input: `INPUT_DIR/INPUT_FILE`. With no secret
-/// in it, that is the stored spec bytes as they are; with one, it is the
-/// masked and re-serialized spec (RD-1), and the fingerprint still covers the
-/// stored spec. A previous review's input is cleared first.
 pub fn write_input(spec: &str, worktree: &Path, masker: &Masker) -> Result<Counts> {
     let dir = worktree.join(spec_review_prompt::INPUT_DIR);
     match std::fs::remove_dir_all(&dir) {
@@ -856,9 +784,6 @@ pub fn write_input(spec: &str, worktree: &Path, masker: &Masker) -> Result<Count
     Ok(counts)
 }
 
-/// `spec` as a spec reviewer may see it: only string values are masked, so
-/// an unterminated key block cannot eat the end of the JSON. Unchanged bytes
-/// when nothing was masked; text that is not JSON is masked as text.
 fn masked_spec(spec: &str, masker: &Masker) -> (String, Counts) {
     match serde_json::from_str::<serde_json::Value>(spec) {
         Ok(mut v) => {
@@ -867,7 +792,6 @@ fn masked_spec(spec: &str, masker: &Masker) -> (String, Counts) {
                 return (spec.to_string(), counts);
             }
             let bytes = match &v {
-                // `to_string_pretty` would put the keys in name order.
                 serde_json::Value::Object(root) => spec_edits::serialize_spec(root),
                 other => serde_json::to_string_pretty(other).unwrap_or_default(),
             };
@@ -877,10 +801,6 @@ fn masked_spec(spec: &str, masker: &Masker) -> (String, Counts) {
     }
 }
 
-/// SR-3: the author's two extra inputs, next to `spec.json` (call after
-/// `write_input`): the proposed spec's bytes as they are when there is no
-/// secret in them (masked like `write_input`'s otherwise), and the completed
-/// edit list, its strings masked.
 pub fn write_confirm_input(
     worktree: &Path,
     proposed: &str,
@@ -900,26 +820,19 @@ pub fn write_confirm_input(
     Ok(counts)
 }
 
-/// The detail of the newest event of `type` written on run `run_id`.
 fn run_event_detail(conn: &Connection, run_id: &str, ty: &str) -> Result<Option<serde_json::Value>> {
     let detail: Option<String> = state::latest_event_detail_of_run(conn, run_id, ty)?;
     Ok(detail.and_then(|d| serde_json::from_str::<serde_json::Value>(&d).ok()))
 }
 
-/// One key of the newest event of `type` written on run `run_id`.
 fn run_event_text(conn: &Connection, run_id: &str, ty: &str, key: &str) -> Result<Option<String>> {
     Ok(run_event_detail(conn, run_id, ty)?.and_then(|v| v[key].as_str().map(|s| s.to_string())))
 }
 
-/// A spec reviewer run's `spec_review_started` detail: the sha256 of the
-/// spec it was started against, its `mode` (SR-3) and, for an author's
-/// check, `confirms_spec_review_id`.
 pub fn started_detail_for(conn: &Connection, run_id: &str) -> Result<Option<serde_json::Value>> {
     run_event_detail(conn, run_id, event_type::SPEC_REVIEW_STARTED)
 }
 
-/// The mode a `spec_review_started` detail records; `review` for one written
-/// before SR-3.
 pub fn mode_of(started: &serde_json::Value) -> ReviewMode {
     started["mode"]
         .as_str()
@@ -927,28 +840,22 @@ pub fn mode_of(started: &serde_json::Value) -> ReviewMode {
         .unwrap_or(ReviewMode::Review)
 }
 
-/// The verdict a spec reviewer run reached, from its own `spec_review` event.
 pub fn verdict_for_run(conn: &Connection, run_id: &str) -> Result<Option<String>> {
     run_event_text(conn, run_id, event_type::SPEC_REVIEW, "verdict")
 }
 
 pub struct StartArgs<'a> {
     pub task: &'a str,
-    /// A profile id (`auto` is refused, RJ-1).
     pub profile: &'a str,
     pub model: Option<&'a str>,
     pub timeout_seconds: Option<u64>,
     pub effort: Option<&'a str>,
     pub reason: Option<&'a str>,
-    /// SR-3: edit mode.
     pub edit: bool,
+    pub consistency: bool,
     pub json: bool,
 }
 
-/// `thoth spec review start <task> --profile P`: launch Thoth's own read-only
-/// spec reviewer (SR-2). The same order as `review start`; every refusal
-/// comes before the run row, so it writes nothing (the worktree may exist).
-/// The task's status is never changed, now or when the run ends.
 pub fn start(paths: &Paths, cwd: &Path, args: StartArgs<'_>) -> Result<i32> {
     launch(
         paths,
@@ -961,7 +868,13 @@ pub fn start(paths: &Paths, cwd: &Path, args: StartArgs<'_>) -> Result<i32> {
             effort: args.effort,
             reason: args.reason,
             json: args.json,
-            mode: if args.edit { ReviewMode::Edit } else { ReviewMode::Review },
+            mode: if args.consistency {
+                ReviewMode::Consistency
+            } else if args.edit {
+                ReviewMode::Edit
+            } else {
+                ReviewMode::Review
+            },
         },
     )
 }
@@ -976,11 +889,6 @@ pub struct ConfirmArgs<'a> {
     pub json: bool,
 }
 
-/// SR-3: `thoth spec review confirm <task> --profile P`: launch the author's
-/// check of the newest edit review's edits. `start`'s refusals in `start`'s
-/// order, plus: the task's status must allow `update-spec` (the APPROVE
-/// replaces the spec) and the newest spec review must be an edit-mode REVISE
-/// with edits of the current spec.
 pub fn confirm(paths: &Paths, cwd: &Path, args: ConfirmArgs<'_>) -> Result<i32> {
     launch(
         paths,
@@ -1002,7 +910,6 @@ struct LaunchArgs<'a> {
     task: &'a str,
     profile: &'a str,
     model: Option<&'a str>,
-    /// `--timeout`; `None` takes the default for the effort sent (SMALL-9b).
     timeout_seconds: Option<u64>,
     effort: Option<&'a str>,
     reason: Option<&'a str>,
@@ -1010,7 +917,6 @@ struct LaunchArgs<'a> {
     mode: ReviewMode,
 }
 
-/// What the status rule of a launch refuses with.
 fn refuse_status(task_id: &str, status: &str, mode: ReviewMode) -> Result<()> {
     if mode == ReviewMode::Confirm {
         if !UPDATE_SPEC_STATUSES.iter().any(|s| s.as_str() == status) {
@@ -1026,16 +932,18 @@ fn refuse_status(task_id: &str, status: &str, mode: ReviewMode) -> Result<()> {
         TaskStatus::Pass,
         TaskStatus::Cancelled,
         TaskStatus::Accepted,
+        TaskStatus::MergedOutside,
+        TaskStatus::ReviewDeferred,
+        TaskStatus::BatchRejected,
     ];
     if refused.iter().any(|s| s.as_str() == status) {
         bail!(
-            "task {task_id} is '{status}'; spec review start needs a task that is not running, pass, cancelled or accepted"
+            "task {task_id} is '{status}'; spec review start needs a task that is not running, pass, cancelled or accepted, nor merged_outside, review_deferred or batch_rejected"
         );
     }
     Ok(())
 }
 
-/// SR-3: why `confirm` cannot run when `pending_edits` is false.
 fn no_pending_edits(task_id: &str, st: &State) -> String {
     match &st.newest {
         None => format!(
@@ -1072,11 +980,9 @@ fn launch(paths: &Paths, cwd: &Path, args: LaunchArgs<'_>) -> Result<i32> {
     } else {
         auto_pick::SOURCE_SPEC_REVIEW_START
     };
-    // Same guard as `record`: a run must not review its own spec.
     if std::env::var_os("THOTH_RUN_ID").is_some() {
         bail!("{command} refuses to run with THOTH_RUN_ID set: a run does not start a review of its own spec");
     }
-    // RJ-1: `auto` is refused before anything else.
     auto_pick::refuse_auto(role::REVIEWER, args.task, args.profile, args.model, args.effort)?;
     let effort_given = args
         .effort
@@ -1088,7 +994,6 @@ fn launch(paths: &Paths, cwd: &Path, args: LaunchArgs<'_>) -> Result<i32> {
     let task_id = ids::resolve_prefix(&state::list_task_ids(&conn)?, args.task)?;
     let task = state::get_task(&conn, &task_id)?
         .ok_or_else(|| anyhow::anyhow!("task {task_id} disappeared"))?;
-    // DEMO-1 (AC3): before the task's status is read.
     crate::adapter::demo::refuse_outside_demo_home(paths, args.profile)?;
     refuse_status(&task_id, &task.status, mode)?;
     let refusal = if is_confirm {
@@ -1096,11 +1001,9 @@ fn launch(paths: &Paths, cwd: &Path, args: LaunchArgs<'_>) -> Result<i32> {
     } else {
         format!("refusing to start a spec review of task {task_id}")
     };
-    // The cheap pre-check; the authoritative one is inside the transaction.
     if let Some(live) = state::list_live_runs_for_task(&conn, &task_id)?.into_iter().next() {
         bail!("{}", crate::commands::live_run_refusal(&refusal, &task_id, &live));
     }
-    // SR-3: the author's check needs edits to check, proposed for this spec.
     let edit_review: Option<Newest> = if is_confirm {
         let st = state(&conn, &task)?;
         if !st.pending_edits {
@@ -1118,11 +1021,8 @@ fn launch(paths: &Paths, cwd: &Path, args: LaunchArgs<'_>) -> Result<i32> {
             edit_review.as_ref().map(|n| n.spec_review_id.as_str()).unwrap_or("?")
         );
     }
-    // The same lint as `task create`, on the spec as stored now (the proposed
-    // spec for an author's check): the catalogue or the main tree may have
-    // moved since the task was created.
     let lint_target = proposed_spec.as_deref().unwrap_or(&task.spec);
-    let lint = crate::commands::spec_lint::for_repo(&conn, &root, lint_target)?;
+    let lint = crate::commands::spec_lint::for_repo(&conn, &root, lint_target, Some(&task.base_commit))?;
     if let Some(blocked) = lint.refusal() {
         bail!("{blocked}");
     }
@@ -1134,10 +1034,7 @@ fn launch(paths: &Paths, cwd: &Path, args: LaunchArgs<'_>) -> Result<i32> {
     };
     crate::adapter::demo::require_launchable(&paths.home, &profile.profile_id, &profile.harness)?;
     let adapter = crate::adapter::for_harness(&profile.harness);
-    // MODELS-1: what a model-rule refusal lists (the stored list).
     let known_models = crate::model_list::known_models_text(&gconn, &profile);
-    // RJ-1: a spec review continues no attempt, so the model and effort are
-    // given every time.
     let choice = auto_pick::choose(
         &gconn,
         &auto_pick::Request {
@@ -1153,9 +1050,6 @@ fn launch(paths: &Paths, cwd: &Path, args: LaunchArgs<'_>) -> Result<i32> {
     )?;
     let require_reason = crate::commands::settings::require_reason(&paths.home);
     auto_pick::require_reason_gate(&task_id, command, reason.as_deref(), require_reason)?;
-    // FC-1 (H4): read to see whether the profile has recovered; an
-    // unreadable ranking does not stop the spec review. SMALL-9a: the quota
-    // reserve refuses here, before the login check starts the CLI.
     let ranked = crate::commands::usage::ranked_candidates(
         paths,
         role::REVIEWER,
@@ -1174,13 +1068,7 @@ fn launch(paths: &Paths, cwd: &Path, args: LaunchArgs<'_>) -> Result<i32> {
         .iter()
         .find(|c| c.profile.profile_id == profile.profile_id)
         .is_some_and(|c| c.recovered && c.profile.status == "rate_limited");
-    let allowed_tools = adapter.reviewer_allowed_tools(
-        crate::commands::review::REVIEWER_ALLOWED_TOOLS,
-        false,
-        &std::env::current_exe()?.display().to_string(),
-    );
     let launch = auto_pick::launch_settings(&gconn, &choice, &profile);
-    // SMALL-9b: the effort sent picks the limit.
     let timeout_seconds = args
         .timeout_seconds
         .unwrap_or_else(|| crate::adapter::effort::default_timeout_secs(launch.effort.as_deref()));
@@ -1197,19 +1085,11 @@ fn launch(paths: &Paths, cwd: &Path, args: LaunchArgs<'_>) -> Result<i32> {
     }
     plan_label::remember_or_warn(&gconn, &profile.profile_id, auth.subscription_type.as_deref());
     crate::login_name::remember_or_warn(&gconn, &profile.profile_id, auth.email.as_deref());
-    // MODELS-1: store the list just read, then check the model against it
-    // (agy) or against the account's recorded unavailable models (Claude),
-    // before the worktree and the run row.
     let fresh_models = crate::model_list::remember_or_warn(&gconn, &profile.profile_id, &auth);
     let model_warning =
         crate::model_list::check_launch(&gconn, &profile, &choice.model, fresh_models.as_ref())?;
     let logged_in_again = profile.status == "logged_out";
 
-    // The spec as it is now, and the code the worker will see: it merges the
-    // branch it started from first, so the review is against the HEAD of the
-    // worktree the command runs in when that HEAD contains the task's base.
-    // Otherwise that HEAD is on another line (main's, for a task on a
-    // long-lived branch) and the base itself is the closest code.
     let spec_sha256 = fingerprint(&task.spec);
     let caller_head = worktree::rev_parse_head(cwd)?;
     let reviewed_commit = if worktree::is_ancestor(cwd, &task.base_commit, &caller_head)? {
@@ -1218,16 +1098,15 @@ fn launch(paths: &Paths, cwd: &Path, args: LaunchArgs<'_>) -> Result<i32> {
         task.base_commit.clone()
     };
     let wt = spec_review_worktree_path(paths, &repo_id, &task_id);
+    let allowed_tools = adapter.reviewer_allowed_tools(
+        crate::commands::review::REVIEWER_ALLOWED_TOOLS,
+        false,
+        &std::env::current_exe()?.display().to_string(),
+        &std::path::absolute(&wt)?,
+    );
     let ensured = worktree::ensure_detached_worktree(&root, &wt, &reviewed_commit)?;
     let worktree_reused = ensured.outcome == worktree::EnsureOutcome::Reused;
-    // A reused worktree stays where the previous review left it.
-    let worktree_moved = worktree_reused && worktree::rev_parse_head(&wt)? != reviewed_commit;
-    if worktree_moved {
-        worktree::checkout_detached(&wt, &reviewed_commit)?;
-    }
 
-    // A previous reviewer's report; deleted in the transaction below, under
-    // the authoritative live-run check.
     let stale_report = wt.join(spec_review_prompt::OUTPUT_FILE);
 
     let run_id = ids::new_run_id();
@@ -1236,8 +1115,6 @@ fn launch(paths: &Paths, cwd: &Path, args: LaunchArgs<'_>) -> Result<i32> {
     let run = Run {
         run_id: run_id.clone(),
         task_id: task_id.clone(),
-        // The attempt the next dispatch will use, so a rework's attempt is
-        // not bumped by a spec review.
         attempt: crate::commands::dispatch::next_attempt(state::max_attempt(&conn, &task_id)?, false),
         role: role::SPEC_REVIEWER.to_string(),
         provider: profile.provider.clone(),
@@ -1275,7 +1152,7 @@ fn launch(paths: &Paths, cwd: &Path, args: LaunchArgs<'_>) -> Result<i32> {
     let current = state::get_task(&tx, &task_id)?
         .ok_or_else(|| anyhow::anyhow!("task {task_id} disappeared"))?;
     if !spec_unchanged(&spec_sha256, &current.spec) {
-        drop(tx); // explicit: rolls back, though nothing has been written yet
+        drop(tx);
         bail!(
             "task {task_id}'s spec changed while the spec review was being started (sha256 {} -> \
              {}); start again",
@@ -1292,8 +1169,6 @@ fn launch(paths: &Paths, cwd: &Path, args: LaunchArgs<'_>) -> Result<i32> {
         bail!("{}", crate::commands::live_run_refusal(&refusal, &task_id, &live));
     }
     if let Some(edit) = &edit_review {
-        // A `spec review record` between the read and here would make the
-        // author check edits that are no longer the newest word.
         let st = state(&tx, &current)?;
         if !st.pending_edits || st.newest.as_ref().map(|n| n.spec_review_id.as_str()) != Some(&edit.spec_review_id) {
             drop(tx);
@@ -1303,8 +1178,26 @@ fn launch(paths: &Paths, cwd: &Path, args: LaunchArgs<'_>) -> Result<i32> {
             );
         }
     }
-    // Fails closed, like `review start`: a stale report the runner could
-    // ingest as this reviewer's is a reason not to start.
+    let mut worktree_moved = false;
+    if worktree_reused {
+        if let Err(e) = worktree::require_linked_checkout(&root, &wt) {
+            drop(tx);
+            bail!(
+                "{refusal}: {} is not this task's spec review checkout, so it was left untouched: {e:#}",
+                wt.display()
+            );
+        }
+        match worktree::reset_detached(&wt, &reviewed_commit) {
+            Ok(moved) => worktree_moved = moved,
+            Err(e) => {
+                drop(tx);
+                bail!(
+                    "{refusal}: resetting the spec review checkout {} to {reviewed_commit} failed: {e:#}",
+                    wt.display()
+                );
+            }
+        }
+    }
     let cleared_stale_report = match std::fs::remove_file(&stale_report) {
         Ok(()) => true,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
@@ -1367,6 +1260,7 @@ fn launch(paths: &Paths, cwd: &Path, args: LaunchArgs<'_>) -> Result<i32> {
                 previous: None,
                 reason: reason.as_deref(),
                 require_reason,
+                read_first_count: 0,
             }
             .detail(),
         },
@@ -1460,7 +1354,16 @@ fn launch(paths: &Paths, cwd: &Path, args: LaunchArgs<'_>) -> Result<i32> {
         ReviewMode::Review => "spec review",
         ReviewMode::Edit => "spec review (edit mode)",
         ReviewMode::Confirm => "author check",
+        ReviewMode::Consistency => "spec consistency check",
     };
+    crate::commands::hints::attach(
+        &mut v,
+        &format!(
+            "Spec reviewer run {run_id} ({what}) of task {task_id} started on {}; the commander waits for its verdict.",
+            profile.profile_id
+        ),
+        vec![crate::commands::hints::wait_run(&run_id)],
+    );
     output::emit(
         args.json,
         &v,
@@ -1482,15 +1385,11 @@ fn launch(paths: &Paths, cwd: &Path, args: LaunchArgs<'_>) -> Result<i32> {
     Ok(0)
 }
 
-/// What the runner's ingest of a spec reviewer's report produced.
 pub struct SpecReviewIngest {
     pub outcome: IngestOutcome,
-    /// `None` unless a valid `spec_review` event was written.
     pub verdict: Option<SpecVerdict>,
 }
 
-/// One `spec_review_invalid` event for a spec reviewer run. Never fails: a
-/// failed write is logged in the run dir.
 fn run_invalid(
     conn: &Connection,
     run: &Run,
@@ -1528,10 +1427,6 @@ fn run_invalid(
     }
 }
 
-/// The runner's ingest of `.agent/spec-review.json` at `path`. `root` is the
-/// repository's main work tree, for the lint of a proposed spec. `missing`
-/// (AGYOUT-1) is the reason to give, in place of the read error, when the
-/// file cannot be read: the harness's answer held no document.
 pub fn ingest_run_path(
     conn: &Connection,
     root: &Path,
@@ -1559,11 +1454,6 @@ pub fn ingest_run_path(
     }
 }
 
-/// Validates a spec reviewer's document exactly as `record` does, plus the
-/// spec it was started against, and writes one `spec_review` event on the
-/// run. Never touches `tasks.status`. SR-3: in edit mode the document's
-/// edits are applied and the proposed spec linted first; an author's check
-/// (`mode` `confirm`) goes to `ingest_confirm`.
 pub fn ingest_run(
     conn: &Connection,
     root: &Path,
@@ -1603,6 +1493,11 @@ pub fn ingest_run(
             Err(e) => return invalid("schema", e.to_string(), None),
         }
     };
+    if mode == ReviewMode::Consistency {
+        if let Err(e) = spec_review_json::check_consistency_only(&doc) {
+            return invalid("schema", e.to_string(), None);
+        }
+    }
     let parsed = match spec::parse_spec(&task.spec) {
         Ok(p) => p,
         Err(e) => {
@@ -1629,19 +1524,15 @@ pub fn ingest_run(
             None,
         );
     }
-    // SR-3: the edits, applied; the proposed spec has to pass the lint
-    // `update-spec` would run on it.
     let summary = if edits.is_empty() {
         EditsSummary::none(&task.spec)
     } else {
-        // SR-4: an edit that breaks a rule is refused alone; only a proposal
-        // that is not a spec refuses the review here.
         let applied = match spec_edits::apply_edits(&task.spec, &edits, &expected) {
             Ok(a) => a,
             Err(e) => return invalid("edits", e.to_string(), None),
         };
         if let Some(proposed) = &applied.proposed {
-            match crate::commands::spec_lint::for_repo(conn, root, proposed) {
+            match crate::commands::spec_lint::for_repo(conn, root, proposed, Some(&task.base_commit)) {
                 Ok(report) => {
                     if let Some(refusal) = report.refusal() {
                         return invalid("lint", format!("the proposed spec is refused: {refusal}"), None);
@@ -1655,10 +1546,12 @@ pub fn ingest_run(
     let verdict = SpecVerdict::parse(&doc.verdict)
         .expect("the document parser accepted only APPROVE or REVISE");
     let written = (|| -> Result<()> {
-        // `state` reads before the writes below; see `write_tx`.
         let tx = db::write_tx(conn)?;
+        crate::commands::review::refuse_closed(&tx, &task.task_id)?;
         let before = state(&tx, task)?;
-        let revise_streak = if verdict == SpecVerdict::Revise {
+        let revise_streak = if mode == ReviewMode::Consistency {
+            before.revise_streak
+        } else if verdict == SpecVerdict::Revise {
             before.revise_streak + 1
         } else {
             0
@@ -1709,7 +1602,6 @@ pub fn ingest_run(
     if refused > 0 {
         edited.push_str(&format!(", {refused} edit(s) refused"));
     }
-    // A review writes no `result_ingested`, so its run note keeps this text.
     let note = format!("{} over {} criteria{edited}", verdict.as_str(), doc.criteria.len());
     SpecReviewIngest {
         outcome: IngestOutcome::Ok {
@@ -1721,11 +1613,6 @@ pub fn ingest_run(
     }
 }
 
-/// SR-3: the runner's ingest of an author's check. The checks that depend on
-/// the task's state are made again inside the write transaction (an
-/// `IMMEDIATE` one, so no `update-spec` or `record` lands between them and
-/// the write). APPROVE replaces the spec and writes `spec_updated` plus the
-/// APPROVE; REVISE writes the REVISE only. `tasks.status` is never written.
 fn ingest_confirm(
     conn: &Connection,
     root: &Path,
@@ -1756,7 +1643,6 @@ fn ingest_confirm(
         }
         Err(e) => return invalid("superseded", format!("reading the edit review {confirms} failed: {e:#}")),
     };
-    // SR-4: the applied edits keep the reviewer's indices, gaps included.
     let indices: Vec<usize> = edit_review
         .edits
         .as_array()
@@ -1775,9 +1661,8 @@ fn ingest_confirm(
     };
     let verdict = SpecVerdict::parse(&doc.verdict).expect("parse_confirm_document accepted only APPROVE or REVISE");
     let proposed_sha256 = fingerprint(&proposed);
-    // APPROVE: what `update-spec` checks before it writes.
     let proposed_parsed = if verdict == SpecVerdict::Approve {
-        match crate::commands::spec_lint::for_repo(conn, root, &proposed) {
+        match crate::commands::spec_lint::for_repo(conn, root, &proposed, Some(&task.base_commit)) {
             Ok(report) => {
                 if let Some(refusal) = report.refusal() {
                     return invalid("lint", format!("the proposed spec is refused: {refusal}"));
@@ -1801,8 +1686,6 @@ fn ingest_confirm(
             )
         }
     };
-    // The criteria summary: on REVISE the criterion a refused edit serves is
-    // `revise`, with one finding per refused edit; on APPROVE all `ok`.
     let refused: Vec<usize> = doc
         .edits
         .iter()
@@ -1838,8 +1721,6 @@ fn ingest_confirm(
         Err(e) => return invalid("write", format!("serializing the document failed: {e}")),
     };
 
-    // Inside the transaction: the task as it is now, the two checks again,
-    // then the writes. `Err(Ok(..))` is a refusal with its stage.
     type Refusal = (&'static str, String);
     let written: Result<Result<(), Refusal>> = (|| {
         let tx = db::write_tx(conn)?;
@@ -1891,26 +1772,33 @@ fn ingest_confirm(
                 }
                 let (task_type, difficulty) = spec::labels(&proposed);
                 let old = spec::parse_spec(&current.spec).ok();
+                let mut detail = serde_json::json!({
+                    "risk_from": current.risk,
+                    "risk_to": parsed.risk,
+                    "goal_changed": old.as_ref().map(|b| b.goal != parsed.goal).unwrap_or(true),
+                    "acceptance_criteria_from": old.as_ref().map(|b| b.acceptance_criteria.len()),
+                    "acceptance_criteria_to": parsed.acceptance_criteria.len(),
+                    "bytes": proposed.len(),
+                    "task_type": task_type,
+                    "difficulty": difficulty,
+                    "spec_sha256": proposed_sha256,
+                    "spec_canonical_from": crate::triage::canonical_fingerprint(&current.spec),
+                    "spec_canonical_to": crate::triage::canonical_fingerprint(&proposed),
+                    "source": SOURCE_AUTHOR_CHECK,
+                    "spec_review_id": spec_review_id,
+                    "confirms_spec_review_id": confirms,
+                });
+                crate::spec_change::add_to(
+                    &mut detail,
+                    crate::spec_change::detail_keys(&tx, &current.task_id, &current.spec, &proposed),
+                );
                 state::append_event(
                     &tx,
                     &NewEvent {
                         task_id: Some(current.task_id.clone()),
                         run_id: Some(run.run_id.clone()),
                         event_type: event_type::SPEC_UPDATED.to_string(),
-                        detail: serde_json::json!({
-                            "risk_from": current.risk,
-                            "risk_to": parsed.risk,
-                            "goal_changed": old.as_ref().map(|b| b.goal != parsed.goal).unwrap_or(true),
-                            "acceptance_criteria_from": old.as_ref().map(|b| b.acceptance_criteria.len()),
-                            "acceptance_criteria_to": parsed.acceptance_criteria.len(),
-                            "bytes": proposed.len(),
-                            "task_type": task_type,
-                            "difficulty": difficulty,
-                            "spec_sha256": proposed_sha256,
-                            "source": SOURCE_AUTHOR_CHECK,
-                            "spec_review_id": spec_review_id,
-                            "confirms_spec_review_id": confirms,
-                        }),
+                        detail,
                     },
                 )?;
                 (proposed_sha256.clone(), 0, true)
@@ -1919,7 +1807,6 @@ fn ingest_confirm(
         };
         let mut after = current.clone();
         if applied {
-            // The event records the spec as it is after the write.
             after.spec = proposed.clone();
         }
         state::append_event(
@@ -1973,14 +1860,6 @@ fn ingest_confirm(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // The `mode`, `edit_count` and `proposed_sha256` that `show --json` reads
-    // out of an event, and the folded, clipped `after` of its human edit
-    // lines, are checked through the CLI in tests/spec_review_edit.rs
-    // (`a_review_mode_run_and_a_recorded_review_show_their_mode_without_edits`,
-    // `show_folds_and_clips_a_long_edit_text_on_its_human_line`; an event
-    // written before SR-3, without `mode`:
-    // `an_event_without_a_mode_reads_its_mode_from_its_source`).
 
     #[test]
     fn spec_unchanged_compares_the_fingerprint_of_the_stored_bytes() {

@@ -1,18 +1,3 @@
-//! `thoth suite run | show` (VSCOPE-1).
-//!
-//! A task's verify runs only its own test targets (a scoped check) and the
-//! cheap checks; the whole suite runs once, on the main line, after one or
-//! more tasks are merged and before the main line is pushed. `suite run`
-//! runs the approved checks in a temporary detached checkout of a commit -
-//! the same kind `verify --at-base` uses, removed afterwards - and records a
-//! `suite_ran` event (no task, no run). `suite show` says whether the main
-//! worktree's HEAD has a green whole-suite run and lists the merges since
-//! the last one.
-//!
-//! The approval rules are verify's: a check runs only once its fingerprint,
-//! computed in the checkout, matches one of its approvals. A `suite_ran` is
-//! not a verify of any run, so it never counts for REV-3.
-
 use crate::checks::{self, Check};
 use crate::commands::verify::{self, Compared, Store};
 use crate::config::Paths;
@@ -26,23 +11,17 @@ use serde_json::{json, Value};
 use std::path::Path;
 
 pub struct RunArgs<'a> {
-    /// The commit to run on; `None` is the main worktree's HEAD.
     pub commit: Option<&'a str>,
-    /// `--check`, in the order given; empty runs every unscoped check.
     pub checks: &'a [String],
-    /// `--test`: only with exactly one `--check` that has a scope.
     pub tests: &'a [String],
     pub timeout_secs: u64,
     pub json: bool,
 }
 
-/// Whether `name` can be a test target name (and so a plain argument word).
 fn valid_test_name(name: &str) -> bool {
     !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
-/// The combined output stored as a row's blob: stdout, then stderr after a
-/// separator line when there is any.
 fn combined_output(stdout: &str, stderr: &str) -> Vec<u8> {
     let mut out = stdout.as_bytes().to_vec();
     if !stderr.is_empty() {
@@ -58,7 +37,6 @@ fn combined_output(stdout: &str, stderr: &str) -> Vec<u8> {
 pub fn run(paths: &Paths, cwd: &Path, args: RunArgs<'_>) -> Result<i32> {
     let (repo_id, root, conn) = crate::commands::task::open_repo(paths, cwd)?;
 
-    // `--test` is refused before anything runs or is recorded.
     if !args.tests.is_empty() {
         let scoped = match args.checks {
             [one] => checks::get_check(&conn, one)?.is_some_and(|c| c.scope.is_some()),
@@ -100,9 +78,6 @@ pub fn run(paths: &Paths, cwd: &Path, args: RunArgs<'_>) -> Result<i32> {
     let full = args.checks.is_empty() && args.tests.is_empty();
     let appended: Vec<String> = args.tests.iter().flat_map(|t| ["--test".to_string(), t.clone()]).collect();
 
-    // The temporary checkout, removed by the guard on every exit path; when
-    // the command is killed its owner record lets a later sweep remove it
-    // (SWEEP-1). The sweep of earlier leftovers runs just before.
     let name = format!("suite-{}", crate::ids::new_run_id());
     let (guard, swept) =
         verify::make_baseline_checkout(paths, &repo_id, &root, &name, &commit, "suite checkout")?;
@@ -240,6 +215,16 @@ pub fn run(paths: &Paths, cwd: &Path, args: RunArgs<'_>) -> Result<i32> {
     } else {
         format!("{failures} of {} check(s) failed or were refused: not green", results.len())
     });
+    let mut detail = detail;
+    let headline = if ok {
+        format!("The suite run of {} checks is green; nobody needs to act.", results.len())
+    } else {
+        format!(
+            "The suite run is not green: {failures} of {} checks failed or were refused; the commander reads the output.",
+            results.len()
+        )
+    };
+    crate::commands::hints::attach(&mut detail, &headline, Vec::new());
     output::emit(args.json, &detail, &human.join("\n"));
     Ok(if ok { 0 } else { 1 })
 }
@@ -273,7 +258,7 @@ pub fn show(paths: &Paths, cwd: &Path, json: bool) -> Result<i32> {
         }
         _ => None,
     };
-    let doc = json!({
+    let mut doc = json!({
         "head_commit": head,
         "last": last,
         "last_green_commit": last_green,
@@ -281,6 +266,19 @@ pub fn show(paths: &Paths, cwd: &Path, json: bool) -> Result<i32> {
         "merges_since_green": merges.as_ref().map(|m| m.iter()
             .map(|(c, s)| json!({"commit": c, "subject": s})).collect::<Vec<_>>()),
     });
+    if head_green {
+        crate::commands::hints::attach(
+            &mut doc,
+            &format!("HEAD {head} is green: the last whole-suite run on it passed; nothing is to be done."),
+            Vec::new(),
+        );
+    } else {
+        crate::commands::hints::attach(
+            &mut doc,
+            &format!("HEAD {head} is not green: no passing whole-suite run on it; the commander runs the whole suite."),
+            vec!["thoth suite run --json".to_string()],
+        );
+    }
     let mut human = vec![if head_green {
         format!("HEAD {head} is green: the last whole-suite run on it passed")
     } else {

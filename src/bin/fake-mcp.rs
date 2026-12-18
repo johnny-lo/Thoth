@@ -1,38 +1,6 @@
-//! Test double for the newer `thoth mcp` a running server hands calls to
-//! (tests/mcp_replaced.rs).
-//!
-//! `FAKE_MCP_LOG`, when set, gets one JSON object per line and event, written
-//! unbuffered: `{"argv":[...]}` at start (without argument 0),
-//! `{"recv_hex":"..."}` for each line read (the bytes before `\n`, `\r`
-//! kept), before it is handled, and `{"sent_hex":"..."}` for each line
-//! written (without the `\n`), before it is written.
-//!
-//! When the first argument is not `mcp` (an old server running its CLI with
-//! this file at its path), it says so on stderr and exits 2 without reading.
-//! Otherwise `FAKE_MCP_MODE_FILE` names a file holding the mode, read once
-//! (unset or missing: `ok`), and stdin is read as line-delimited JSON-RPC
-//! until EOF, then exit 0. Every answer is written as
-//! `{"result": RESULT, "jsonrpc": "2.0", "id": ID}`, a layout re-serializing
-//! always changes. `initialize` echoes the protocol version, `tools/list`
-//! lists `fake_only_tool`, `ping` answers `{}`, `tools/call` answers
-//! `fake-mcp NAME` and a non-ASCII line with what it saw in
-//! `structuredContent` (`fake_only_tool` sends `notifications/message`
-//! first); other methods are -32601.
-//!
-//! Modes: `ok`; `exit` (exit 3 before reading); `silent` (reads and logs,
-//! never answers); `crash-on-call` and `crash-on-ping` (exit 3 on the first
-//! `tools/call` / `ping`, unanswered); `other-version` (initialize answers
-//! `1999-01-01`); `unterminated-on-call` (the first `tools/call` answer has
-//! no `\n`, then exit 0); `unterminated-on-list` (the first `tools/list`
-//! answer has no `\n`, then stdout is closed; stdin is still read and
-//! logged until EOF, and nothing more is answered); `exit-after-call` (exit 0
-//! after answering the first `tools/call`); `noise` (`fake-mcp noise` on
-//! stderr at start, and three stray lines before each `tools/call` answer).
-
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 
-/// Closes stdout for good; the process goes on reading stdin.
 fn close_stdout() {
     #[cfg(unix)]
     {

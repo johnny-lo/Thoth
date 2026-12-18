@@ -1,7 +1,3 @@
-//! SMALL-11 (1): the sweeps of `worktrees prune` and `task create` delete a
-//! merged reviewer fix branch `thoth/TASK/aN-fix` the way they delete
-//! `thoth/TASK/aN`, and no other name under `thoth/TASK/`.
-
 mod common;
 
 use common::Fixture;
@@ -10,7 +6,6 @@ use std::path::{Path, PathBuf};
 
 const REVIEW_PASS: &str = r#"{"verdict":"PASS","findings":{"criteria":[{"id":"AC1","verdict":"met","evidence":["E001"]},{"id":"AC2","verdict":"met","evidence":["E001"]}],"extra_findings":[]}}"#;
 
-/// `thoth ARGS` that must exit 0, parsed as JSON.
 fn json(f: &Fixture, args: &[&str]) -> Value {
     let mut c = f.cmd();
     c.args(args);
@@ -25,8 +20,6 @@ struct Passed {
     tip: String,
 }
 
-/// A passed task (fake-claude `hooks` scenario, review record PASS) whose
-/// branch `thoth/TASK/a1` holds the candidate commit.
 fn passed(f: &Fixture) -> Passed {
     f.cmd().arg("init").assert().success();
     f.add_profile("claude-b");
@@ -59,8 +52,6 @@ fn commit_file(dir: &Path, name: &str, contents: &str, message: &str) {
     common::git(dir, &["commit", "-m", message]);
 }
 
-/// `branch` made with git from the a1 tip plus one commit, as the reviewer
-/// fix flow leaves it; the main tree is back on main afterwards.
 fn make_fix_branch(f: &Fixture, t: &Passed, branch: &str) {
     let repo = f.repo_path();
     common::git(&repo, &["checkout", "-b", branch, &t.tip]);
@@ -136,7 +127,6 @@ fn an_unmerged_fix_branch_is_kept_once_and_deleted_when_merged() {
     let f = common::fixture();
     let t = passed(&f);
     make_fix_branch(&f, &t, &t.fix);
-    // a1 is in main (its commits are applied), a1-fix has a commit main lacks
     merge_no_ff(&f, &t.branch);
 
     let p = prune(&f);
@@ -154,7 +144,6 @@ fn an_unmerged_fix_branch_is_kept_once_and_deleted_when_merged() {
     assert_eq!(kept[0]["branch"], t.fix.as_str());
     assert_eq!(kept[0]["reason"], "branch_unmerged");
 
-    // deduplicated as for aN
     let again = prune(&f);
     assert_eq!(branch_names(&again["kept_branches"]), vec![t.fix.clone()], "{again}");
     assert_eq!(events(&f, &t.task_id, "branch_kept").len(), 1);
@@ -173,7 +162,6 @@ fn other_names_under_the_task_prefix_are_neither_deleted_nor_listed() {
     let t = passed(&f);
     let other_a = format!("thoth/{}/a1-fixed", t.task_id);
     let other_b = format!("thoth/{}/a1-fix2", t.task_id);
-    // both are merged into main, so only their names keep them
     common::git(&f.repo_path(), &["branch", &other_a, &t.tip]);
     common::git(&f.repo_path(), &["branch", &other_b, &t.tip]);
     merge_no_ff(&f, &t.branch);

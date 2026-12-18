@@ -1,11 +1,3 @@
-//! SWEEP-1: the temporary checkout of `thoth verify RUN --at-base` carries
-//! an owner record, so the checkout of a killed one is removed by the next
-//! `verify RUN --at-base` (and by `suite run` and `worktrees prune`), while
-//! one still running keeps its own. A plain `verify` and a `--dry-run` do not
-//! sweep. The run is a settled `hooks` run from `dispatch` with fake-claude;
-//! the slow check is a committed script driven by started, release and done
-//! files, the fast one is fake-check.
-
 mod common;
 
 use common::Fixture;
@@ -93,8 +85,6 @@ fn commit_slow_script(f: &Fixture) -> String {
     if cfg!(windows) { format!(r".\{name}") } else { format!("./{name}") }
 }
 
-/// The slow script committed, init, a task created after it and a settled
-/// `hooks` run, then the slow and fast checks approved. The run's id.
 fn setup(f: &Fixture) -> String {
     let slow = commit_slow_script(f);
     f.cmd().arg("init").assert().success();
@@ -200,7 +190,6 @@ fn at_base_args(run_id: &str) -> Vec<&str> {
     vec!["verify", run_id, "--at-base", "--json", "--timeout", "120s"]
 }
 
-/// The one entry of the folder whose name starts with the run id.
 fn only_run_entry(f: &Fixture, run_id: &str) -> String {
     let prefix = format!("{run_id}-");
     let names: Vec<String> = names_in(&baseline_dir(f)).into_iter().filter(|n| n.starts_with(&prefix)).collect();
@@ -208,7 +197,6 @@ fn only_run_entry(f: &Fixture, run_id: &str) -> String {
     names[0].clone()
 }
 
-/// A `verify RUN --at-base` killed in its slow check: the leftover's name.
 fn leave_leftover(f: &Fixture, run_id: &str) -> String {
     let t = start_slow(f, &at_base_args(run_id));
     let name = only_run_entry(f, run_id);
@@ -226,8 +214,6 @@ fn list<'a>(doc: &'a Value, key: &str) -> &'a Vec<Value> {
     doc["baseline_sweep"][key].as_array().unwrap_or_else(|| panic!("no baseline_sweep.{key} in {doc}"))
 }
 
-/// AC7 (f): the next `verify RUN --at-base` removes the checkout a killed
-/// one left, and its own when it ends.
 #[test]
 fn the_next_at_base_removes_the_checkout_a_killed_at_base_left() {
     let f = common::fixture();
@@ -255,8 +241,6 @@ fn the_next_at_base_removes_the_checkout_a_killed_at_base_left() {
     assert_eq!(names_in(&holds_dir(&f)), Vec::<String>::new());
 }
 
-/// AC7 (g): a running `verify --at-base`'s checkout is kept as `in_use` by
-/// `suite run` and `worktrees prune`, and goes when it ends.
 #[test]
 fn a_running_at_bases_checkout_is_kept_in_use_until_it_ends() {
     let f = common::fixture();
@@ -290,8 +274,6 @@ fn a_running_at_bases_checkout_is_kept_in_use_until_it_ends() {
     assert_eq!(names_in(&holds_dir(&f)), Vec::<String>::new());
 }
 
-/// AC7 (h): a plain `verify` and an `--at-base --dry-run` neither sweep nor
-/// carry the key.
 #[test]
 fn plain_verify_and_a_dry_run_do_not_sweep() {
     let f = common::fixture();

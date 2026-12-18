@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const FAR_FUTURE: i64 = 4_102_444_800; // 2100-01-01T00:00:00Z
+const FAR_FUTURE: i64 = 4_102_444_800;
 
 fn init(f: &Fixture) {
     f.cmd().arg("init").assert().success();
@@ -210,9 +210,6 @@ fn report_translates_every_status_risk_and_verdict() {
 
     let page = report_page(&f);
     for (_, label) in statuses {
-        // A task row's pill is followed by its body `<div>`; the findings
-        // section's REJECT / UNVERIFIED pills are not, so they cannot mask a
-        // wrong task label.
         assert!(page.contains(&format!(">{label}</span><div>")), "missing task status label {label}");
     }
     for label in ["風險：低", "風險：一般", "風險：重要", "風險：高"] {
@@ -239,7 +236,6 @@ fn report_overview_counts_tasks_by_what_they_need() {
     insert_task(&conn, "T-O-6", "unverified one", "unverified", "normal", "2026-09-28T00:00:00Z");
     insert_task(&conn, "T-O-7", "passed recently", "pass", "normal", &recent);
     insert_task(&conn, "T-O-8", "passed long ago", "pass", "normal", "2020-01-01T00:00:00Z");
-    // A document task taken with `task accept`: finished, in none of the four counts.
     insert_task(&conn, "T-O-9", "accepted recently", "accepted", "normal", &recent);
 
     let page = report_page(&f);

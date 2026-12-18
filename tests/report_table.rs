@@ -1,6 +1,3 @@
-//! DT-7: the dispatch decision table on the report page and in
-//! `thoth models --json`.
-
 mod common;
 
 use common::Fixture;
@@ -129,8 +126,6 @@ fn machine(f: &Fixture, name: &str) {
         .success();
 }
 
-/// The detail of a `launch_choice` event as DT-2 wrote it, with keys about a
-/// recommendation that RJ-3 no longer reads.
 fn choice(
     recommended: Option<(&str, &str, &str)>,
     actual: (&str, &str, Option<&str>),
@@ -153,7 +148,6 @@ fn choice(
     })
 }
 
-/// The text of the `n`th (from 1) table cell after `after`.
 fn td(page: &str, after: &str, n: usize) -> String {
     let start = page.find(after).unwrap_or_else(|| panic!("missing {after}")) + after.len();
     let mut rest = &page[start..];
@@ -166,7 +160,6 @@ fn td(page: &str, after: &str, n: usize) -> String {
     rest[..rest.find("</td>").unwrap()].to_string()
 }
 
-/// The paragraph whose `id` is `id`, from `<p` to `</p>` inclusive.
 fn para(page: &str, id: &str) -> String {
     let at = page.find(&format!("id=\"{id}\"")).unwrap_or_else(|| panic!("missing {id}"));
     let start = page[..at].rfind("<p").unwrap();
@@ -174,7 +167,6 @@ fn para(page: &str, id: &str) -> String {
     page[start..end].to_string()
 }
 
-/// The every-launch part of the decision table section.
 fn choice_part(page: &str) -> String {
     let start = page.find("<h3>每次的選擇與結果</h3>").expect("choices heading");
     let rest = &page[start..];
@@ -268,9 +260,6 @@ fn the_table_has_one_row_per_model_account_type_and_effort() {
 
     let v = models_json(&f);
     let table = &v["decision_table"];
-    // RJ-3: the summary counts every launch (none is recent here), and the
-    // rows carry no pass or reject counts (AC10); the page above still shows
-    // the pass rate to the human
     assert_eq!(
         table["summary"],
         json!({"runs":6,"machines":1,"rows":4,"choices":6,"choices_recent":0,"choices_recent_without_reason":0,"recent_days":7})
@@ -391,8 +380,6 @@ fn remote_lines_add_their_computer_and_every_choice() {
     let row = "<td>sonnet</td><td>claude-a</td>";
     assert_eq!(td(&page, row, 8), "alpha、beta");
     assert_eq!(td(&page, row, 3), "3");
-    // RJ-3: the section lists every launch, so both shared lines (not only
-    // the one that used to deviate) and the local run are there
     let part = choice_part(&page);
     let rows: Vec<&str> = part.split("<tr class=\"dev\">").skip(1).collect();
     assert_eq!(rows.len(), 3, "{part}");
@@ -432,7 +419,6 @@ fn every_choice_shows_what_was_chosen_its_labels_reason_and_outcome() {
         set_launch(&conn, run, "sonnet", Some("high"));
     }
     set_labels(&conn, "T-D1", "code", "high");
-    // An older choice of R-D1 with another reason: only the newest one counts.
     insert_event(&conn, "R-D1", "launch_choice", choice(recommended, actual, false, None, Some("older reason")), "2000-01-01T00:00:00Z");
     insert_event(&conn, "R-D1", "launch_choice", choice(recommended, actual, true, None, Some("codex 額度剩 5%")), &recent1);
     insert_review(&conn, "V-D1", "R-D1", "PASS", json!({"criteria": []}), &recent1);
@@ -446,9 +432,6 @@ fn every_choice_shows_what_was_chosen_its_labels_reason_and_outcome() {
     insert_review(&conn, "V-D5", "R-D4", "REJECT", json!({"criteria": []}), &old);
     conn.execute("UPDATE reviews SET reviewer_run_id='R-D5' WHERE review_id='V-D5'", []).unwrap();
 
-    // RJ-3: every launch is listed (R-D4 used to be left out because it
-    // followed the recommendation), newest first, the same start time by run
-    // id; there is no recommended column and no "exempt" reason any more
     let page = report_page(&f);
     assert_eq!(page.matches("<tr class=\"dev\">").count(), 5);
     let part = choice_part(&page);

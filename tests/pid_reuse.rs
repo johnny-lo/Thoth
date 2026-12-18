@@ -1,29 +1,3 @@
-//! CANCEL-1: a recorded process id counts as the process Thoth started only
-//! while the process holding it has the start Thoth recorded beside it.
-//!
-//! Everything goes through the CLI: `status TASK --json` (`runner_pid`,
-//! `worker_pid`, `heartbeat_stale`), `cancel --json`, `profile usage --json`,
-//! `events --json`, `pipeline show --json`, `pipeline stop --json` and the
-//! verify slot files under THOTH_HOME/verify-slots. No database file is
-//! opened.
-//!
-//! The debug-only test switches (never read by a release build) make the
-//! cases that otherwise only happen by chance: `THOTH_TEST_WRONG_START`
-//! records a start one tick off (the recorded process looks gone while it
-//! keeps running under the same pid and image), `THOTH_TEST_NO_START`
-//! records none (as a thoth from before the change), and
-//! `THOTH_TEST_OTHER_PID_START` records one naming another pid (as when such
-//! a thoth wrote a new pid beside this version's start).
-//! `THOTH_TEST_RUNNER_PAUSE_FILE` and `THOTH_TEST_PIPELINE_PAUSE_FILE` stall
-//! a live runner or pipeline (no heartbeat) on Windows as well as on Linux.
-//!
-//! Every thoth command here runs a copy of thoth, and `THOTH_CLAUDE_BIN`
-//! points at a copy of fake-claude, under names unique to each test (this
-//! test process's id and the test's own number, fixed width, at most 15
-//! bytes), so a liveness check by image never matches another test's
-//! process. The thoth copy's name starts with `thoth`, so the dead-runner
-//! rule still counts it as thoth.
-
 mod common;
 
 use common::Fixture;
@@ -31,16 +5,11 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// TEST-7b's beat for the runner and for the commands that judge staleness
-/// of a run: a heartbeat is stale after three of them (1.5 s).
 const HEARTBEAT_MS: &str = "500";
 
-/// Copies of thoth and fake-claude under names only one test of this file
-/// runs (see the module comment).
 struct Bins {
     thoth: PathBuf,
     fake_claude: PathBuf,
-    /// The image name the thoth copy runs as (`tasklist`, `/proc/PID/comm`).
     thoth_image: String,
     worker_image: String,
 }
@@ -61,9 +30,6 @@ fn bins(f: &Fixture, test: u32) -> Bins {
     Bins { thoth, fake_claude, thoth_image, worker_image }
 }
 
-/// The thoth copy with the fixture's environment and cwd, `THOTH_CLAUDE_BIN`
-/// pointing at the fake-claude copy, and without any inherited variable
-/// whose name holds KEY, TOKEN, SECRET or PASSWORD (names only are read).
 fn cmd(f: &Fixture, b: &Bins) -> assert_cmd::Command {
     let mut c = f.cmd_of(&b.thoth);
     c.env("THOTH_CLAUDE_BIN", &b.fake_claude);
@@ -80,9 +46,6 @@ fn cmd(f: &Fixture, b: &Bins) -> assert_cmd::Command {
     c
 }
 
-/// `cmd` with the heartbeat switch, for dispatch and for the commands that
-/// judge a run's staleness (status, profile usage, cancel). Never used for a
-/// pipeline command.
 fn beat_cmd(f: &Fixture, b: &Bins) -> assert_cmd::Command {
     let mut c = cmd(f, b);
     c.env("THOTH_TEST_HEARTBEAT_MS", HEARTBEAT_MS);
@@ -107,7 +70,6 @@ fn exec(mut c: assert_cmd::Command, args: &[&str], envs: &[(&str, &str)]) -> Out
     }
 }
 
-/// Runs `args`, which must exit 0, and returns stdout as JSON.
 fn ok(c: assert_cmd::Command, args: &[&str], envs: &[(&str, &str)]) -> Value {
     let o = exec(c, args, envs);
     assert_eq!(o.code, 0, "thoth {args:?} exited {}\nstdout: {}\nstderr: {}", o.code, o.stdout, o.stderr);
@@ -133,12 +95,10 @@ fn create_task(f: &Fixture, b: &Bins) -> String {
     s(&ok(cmd(f, b), &["task", "create", "--title", "pid reuse", "-f", &path, "--json"], &[])["task_id"])
 }
 
-/// `status TASK --json` with the heartbeat switch: for the stalled-run tests.
 fn status(f: &Fixture, b: &Bins, task: &str) -> Value {
     ok(beat_cmd(f, b), &["status", task, "--json"], &[])
 }
 
-/// `status TASK --json` without it: for the pipeline tests.
 fn plain_status(f: &Fixture, b: &Bins, task: &str) -> Value {
     ok(cmd(f, b), &["status", task, "--json"], &[])
 }
@@ -162,7 +122,6 @@ fn events(f: &Fixture, b: &Bins, task: &str) -> Vec<Value> {
     v["events"].as_array().cloned().unwrap_or_else(|| panic!("no events array: {v}"))
 }
 
-/// The run's `status_change` events written by `thoth status`.
 fn settled_by_status(f: &Fixture, b: &Bins, task: &str, run: &str) -> Vec<Value> {
     events(f, b, task)
         .into_iter()
@@ -188,7 +147,6 @@ fn wait_until(secs: u64, what: &str, mut cond: impl FnMut() -> bool) {
     }
 }
 
-/// Kills `pid` alone, without asserting anything: for the cleanup guard.
 fn kill_quietly(pid: u32) {
     #[cfg(windows)]
     let _ = std::process::Command::new("taskkill").args(["/PID", &pid.to_string(), "/F"]).output();
@@ -196,9 +154,6 @@ fn kill_quietly(pid: u32) {
     let _ = std::process::Command::new("kill").args(["-9", &pid.to_string()]).output();
 }
 
-/// Leaves nothing behind when a test fails part way: opens the gates,
-/// removes the pause files and kills every process still running the image
-/// it was registered with.
 #[derive(Default)]
 struct Cleanup {
     gates: Vec<PathBuf>,
@@ -222,8 +177,6 @@ impl Drop for Cleanup {
     }
 }
 
-// --- a stalled run ------------------------------------------------------------------
-
 struct Slow {
     task: String,
     run: String,
@@ -232,10 +185,6 @@ struct Slow {
     pause: PathBuf,
 }
 
-/// An initialised repository, a Claude profile and a task whose run fake-
-/// claude's `slow` scenario keeps busy for a minute; the runner carries the
-/// pause switch (its file not made yet) and `envs`. Returns once the run is
-/// `running` with both pids recorded.
 fn slow_run(f: &Fixture, b: &Bins, envs: &[(&str, &str)], cleanup: &mut Cleanup) -> Slow {
     ok(cmd(f, b), &["init", "--json"], &[]);
     add_profile(f, b, "claude-b", "anthropic", "claude-code");
@@ -273,7 +222,6 @@ fn slow_run(f: &Fixture, b: &Bins, envs: &[(&str, &str)], cleanup: &mut Cleanup)
     Slow { task, run, runner, worker, pause }
 }
 
-/// Makes the pause file and waits until `status` calls the heartbeat stale.
 fn stall(f: &Fixture, b: &Bins, r: &Slow) {
     std::fs::write(&r.pause, "paused").unwrap();
     wait_until(20, "a stale heartbeat", || run_row(f, b, &r.task, &r.run)["heartbeat_stale"] == true);
@@ -301,7 +249,6 @@ fn wait_gone(b: &Bins, r: &Slow, secs: u64) {
     });
 }
 
-/// For three seconds the stalled run stays `running` and nothing settles it.
 fn stays_running_for_3s(f: &Fixture, b: &Bins, r: &Slow) {
     let until = Instant::now() + Duration::from_secs(3);
     while Instant::now() < until {
@@ -313,7 +260,6 @@ fn stays_running_for_3s(f: &Fixture, b: &Bins, r: &Slow) {
     assert!(settled_by_status(f, b, &r.task, &r.run).is_empty());
 }
 
-/// `cancel` escalated and killed both processes, today's outcome.
 fn assert_killed_both(f: &Fixture, b: &Bins, r: &Slow) {
     let v = cancel(f, b, &r.run);
     assert_eq!(v["escalated"], true, "{v}");
@@ -343,7 +289,6 @@ fn cancel_leaves_alone_a_live_process_that_only_shares_the_recorded_pid() {
     for (note, pid) in notes.iter().zip([r.worker, r.runner]) {
         assert!(note.contains(&pid.to_string()) && note.contains("pid gone") && note.contains("another process"), "{note}");
     }
-    // neither was killed, not even partly
     assert!(common::pid_alive(r.worker, &b.worker_image), "the worker was killed: {v}");
     assert!(common::pid_alive(r.runner, &b.thoth_image), "the runner was killed: {v}");
 
@@ -359,7 +304,6 @@ fn cancel_leaves_alone_a_live_process_that_only_shares_the_recorded_pid() {
     assert_eq!(escalated.len(), 1, "{escalated:?}");
     assert_eq!(escalated[0]["detail"]["reused_pids"], v["reused_pids"], "{escalated:?}");
 
-    // the runner, no longer paused, reads the cancel request and ends its worker
     std::fs::remove_file(&r.pause).unwrap();
     wait_gone(&b, &r, 30);
 }
@@ -372,7 +316,6 @@ fn status_settles_a_run_whose_runner_pid_now_belongs_to_another_process() {
     let r = slow_run(&f, &b, &[("THOTH_TEST_WRONG_START", "runner")], &mut cleanup);
     std::fs::write(&r.pause, "paused").unwrap();
 
-    // counted out before anything settles it
     wait_until(30, "live_runs 0", || live_runs(&f, &b, "claude-b") == 0);
     let st = status(&f, &b, &r.task);
     assert_eq!(st["status"], "interrupted", "{st}");
@@ -384,10 +327,8 @@ fn status_settles_a_run_whose_runner_pid_now_belongs_to_another_process() {
     let settled = settled_by_status(&f, &b, &r.task, &r.run);
     assert_eq!(settled.len(), 1, "{settled:?}");
     assert_eq!(settled[0]["detail"]["runner_pid_reused"], true, "{settled:?}");
-    // status kills nothing
     assert!(common::pid_alive(r.runner, &b.thoth_image), "status killed the runner");
 
-    // only the runner: its unit (Linux) or its job (Windows) takes the worker
     common::kill_pid_only(r.runner);
     wait_gone(&b, &r, 10);
 }
@@ -448,14 +389,10 @@ fn a_recorded_start_that_names_another_pid_is_read_as_no_start() {
     assert_killed_both(&f, &b, &r);
 }
 
-// --- pipelines -----------------------------------------------------------------------
-
 const REASON: &str = "pid reuse fixture: fake workers in a temporary repo";
 const IMPL: &str = "claude-b:sonnet:medium";
 const REVIEW: &str = "codex-a:gpt-5.6-luna:medium";
 
-/// An initialised repository with a Claude profile, a codex reviewer profile
-/// and one approved green check made with fake-check.
 fn pipeline_setup(f: &Fixture, b: &Bins) {
     common::git(&f.repo_path(), &["config", "core.autocrlf", "false"]);
     ok(cmd(f, b), &["init", "--json"], &[]);
@@ -530,7 +467,6 @@ fn a_pipeline_whose_pid_now_belongs_to_another_process_is_stale_and_stop_settles
     let at = wait_show(&f, &b, &task, 180, "wait_run", |v| v["step"] == "wait_run");
     assert_eq!(at["stale"], false, "{at:#}");
     assert_eq!(at["pipeline_pid"].as_u64(), Some(u64::from(pid)), "{at:#}");
-    // the run's runner, so the cleanup can wait for it
     let run = at["steps"]
         .as_array()
         .and_then(|st| st.iter().find(|x| x["kind"] == "dispatch"))
@@ -541,7 +477,6 @@ fn a_pipeline_whose_pid_now_belongs_to_another_process_is_stale_and_stop_settles
     wait_show(&f, &b, &task, 30, "stale", |v| v["stale"] == true);
     let st = plain_status(&f, &b, &task);
     assert_eq!(st["pipeline"]["stale"], true, "{st:#}");
-    // the background process still runs: only its recorded start differs
     assert!(common::pid_alive(pid, &b.thoth_image), "the pipeline process {pid} is gone");
 
     let stopped = ok(cmd(&f, &b), &["pipeline", "stop", &task, "--json"], &[]);
@@ -554,7 +489,6 @@ fn a_pipeline_whose_pid_now_belongs_to_another_process_is_stale_and_stop_settles
     assert!(summary.contains(&pid.to_string()) && summary.contains("now belongs to another process"), "{summary}");
     assert!(!ev.iter().any(|e| e["type"] == "pipeline_stop_requested"), "{ev:?}");
 
-    // the background process alone; then the worker finishes on its own
     common::kill_pid_only(pid);
     std::fs::remove_file(&pause).unwrap();
     std::fs::write(&gate, "go").unwrap();
@@ -573,7 +507,6 @@ fn a_verify_slot_whose_owner_pid_now_belongs_to_another_process_is_taken_over() 
     let mut cleanup = Cleanup::default();
     pipeline_setup(&f, &b);
 
-    // a live thoth process of this test's own, running the thoth copy
     let mut mcp = {
         let mut c = f.std_cmd_of(&b.thoth);
         c.env("THOTH_CLAUDE_BIN", &b.fake_claude)
@@ -587,7 +520,6 @@ fn a_verify_slot_whose_owner_pid_now_belongs_to_another_process_is_taken_over() 
     cleanup.procs.push((owner, b.thoth_image.clone()));
     wait_until(10, "thoth mcp running", || common::pid_alive(owner, &b.thoth_image));
 
-    // a start that names the owner's pid but is not its start
     #[cfg(windows)]
     let started = format!("{owner}@windows:1");
     #[cfg(not(windows))]
@@ -622,10 +554,8 @@ fn a_verify_slot_whose_owner_pid_now_belongs_to_another_process_is_taken_over() 
         .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("slot-")))
         .collect();
     assert!(left.is_empty(), "{left:?}");
-    // the owner was taken over, not killed
     assert!(common::pid_alive(owner, &b.thoth_image), "thoth mcp {owner} is gone");
 
-    // stop the thoth process: closing its stdin ends it
     drop(mcp.stdin.take());
     let deadline = Instant::now() + Duration::from_secs(10);
     while mcp.try_wait().unwrap().is_none() && Instant::now() < deadline {

@@ -1,25 +1,12 @@
-//! `spec-review.json` — a review of a task's spec before its first dispatch
-//! (SR-1, decision H9).
-//!
-//! The reviewer judges every acceptance criterion `ok` or `revise` against
-//! four checks, and binds each finding to a criterion and a `file:line` (or
-//! `spec`) location. The verdict is `APPROVE` (the spec can be dispatched) or
-//! `REVISE` (it has to change first). Validation is as strict as
-//! `review_json`'s: a document the control plane cannot check is not a
-//! verdict.
-
 use serde::{Deserialize, Serialize};
 
-/// The only two answers a spec reviewer may give.
 pub const SPEC_REVIEW_VERDICTS: [&str; 2] = ["APPROVE", "REVISE"];
 
-/// The two per-criterion answers.
 pub const CRITERION_VERDICTS: [&str; 2] = ["ok", "revise"];
 
-/// H9's four checks: every criterion can be verified, everything the spec
-/// names exists, the criteria do not contradict each other, and "how to test"
-/// is written as step-by-step actions.
 pub const CHECKS: [&str; 4] = ["verifiable", "exists", "consistent", "steps"];
+
+pub const CHECK_CONSISTENT: &str = CHECKS[2];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpecVerdict {
@@ -88,6 +75,8 @@ pub enum SpecReviewError {
     ReviseWithoutFinding(String),
     #[error("spec-review.json criterion '{id}' has a finding whose check '{check}' is not one of verifiable, exists, consistent, steps")]
     BadCheck { id: String, check: String },
+    #[error("spec-review.json criterion '{id}' has a finding whose check '{check}' is not consistent; a consistency review reports only consistent")]
+    NotConsistency { id: String, check: String },
     #[error("spec-review.json criterion '{0}' has a finding with no location (write file:line, or spec for the spec text itself)")]
     BlankLocation(String),
     #[error("spec-review.json criterion '{0}' has a finding with no note")]
@@ -96,28 +85,20 @@ pub enum SpecReviewError {
     ApproveWithRevise { id: String },
     #[error("spec-review.json says REVISE but marks no criterion revise")]
     ReviseWithoutRevise,
-    /// SR-3: an APPROVE proposes no edits.
     #[error("spec-review.json says APPROVE but proposes {0} edit(s); an APPROVE proposes none")]
     ApproveWithEdits(usize),
-    /// SR-3: an edit review's document always lists its edits.
     #[error("spec-review.json has no edits array; an edit review lists its edits (an empty array when it proposes none)")]
     NoEdits,
-    /// SR-3: an edit without one of its seven properties, or with another.
     #[error("spec-review.json edits array is malformed (every edit has exactly field, op, at, anchor, text, criterion, reason): {0}")]
     BadEdits(String),
 }
 
-/// Shape and self-consistency only. Coverage against the task's criteria is
-/// `check_coverage`.
 pub fn parse_spec_review(json: &str) -> Result<SpecReviewDocument, SpecReviewError> {
     let doc: SpecReviewDocument = serde_json::from_str(json)?;
     check_document(&doc, false)?;
     Ok(doc)
 }
 
-/// The self-consistency rules of a parsed document, returning its verdict.
-/// `edits_present` (SR-3, edit mode) lets a REVISE mark no criterion
-/// `revise`: the edits are what it asks to change.
 pub fn check_document(
     doc: &SpecReviewDocument,
     edits_present: bool,
@@ -132,8 +113,6 @@ pub fn check_document(
                 verdict: c.verdict.clone(),
             });
         }
-        // An `ok` criterion may carry findings too (suggestions); they are
-        // held to the same rules.
         for f in &c.findings {
             if !CHECKS.contains(&f.check.trim()) {
                 return Err(SpecReviewError::BadCheck {
@@ -148,7 +127,6 @@ pub fn check_document(
                 return Err(SpecReviewError::BlankNote(c.id.clone()));
             }
         }
-        // A `revise` with nothing to change is not actionable.
         if c.verdict.trim() == "revise" && c.findings.is_empty() {
             return Err(SpecReviewError::ReviseWithoutFinding(c.id.clone()));
         }
@@ -163,9 +141,18 @@ pub fn check_document(
     }
 }
 
-/// Every expected criterion exactly once, and nothing else - the same rules
-/// as `review_json::check_coverage`. `expected` comes from
-/// `review_json::ac_ids`.
+pub fn check_consistency_only(doc: &SpecReviewDocument) -> Result<(), SpecReviewError> {
+    for c in &doc.criteria {
+        if let Some(f) = c.findings.iter().find(|f| f.check.trim() != CHECK_CONSISTENT) {
+            return Err(SpecReviewError::NotConsistency {
+                id: c.id.clone(),
+                check: f.check.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
 pub fn check_coverage(doc: &SpecReviewDocument, expected: &[String]) -> Result<(), SpecReviewError> {
     for id in expected {
         if !doc.criteria.iter().any(|c| c.id.trim() == id) {
@@ -186,11 +173,6 @@ pub fn check_coverage(doc: &SpecReviewDocument, expected: &[String]) -> Result<(
     Ok(())
 }
 
-/// The JSON Schema a spec reviewer's final message is held to (SR-2: codex
-/// `--output-schema`, antigravity `--json-schema`). Strict, as the API's
-/// structured output requires: no extra keys anywhere and every property
-/// required. It only shapes the document; `parse_spec_review` and
-/// `check_coverage` still decide whether it is a verdict.
 pub fn output_schema() -> serde_json::Value {
     serde_json::json!({
         "type": "object",
@@ -219,6 +201,13 @@ pub fn output_schema() -> serde_json::Value {
             }},
         },
     })
+}
+
+pub fn consistency_output_schema() -> serde_json::Value {
+    let mut schema = output_schema();
+    schema["properties"]["criteria"]["items"]["properties"]["findings"]["items"]["properties"]["check"]["enum"] =
+        serde_json::json!([CHECK_CONSISTENT]);
+    schema
 }
 
 #[cfg(test)]
@@ -380,5 +369,28 @@ mod tests {
                 .unwrap()
         )
         .is_ok());
+    }
+
+    #[test]
+    fn the_consistency_schema_allows_only_the_consistent_check_and_stays_strict() {
+        fn assert_strict(v: &serde_json::Value, at: &str) {
+            if v["type"] == "object" {
+                assert_eq!(v["additionalProperties"], serde_json::json!(false), "{at}");
+                let required: Vec<&str> = v["required"].as_array().unwrap().iter().filter_map(|r| r.as_str()).collect();
+                for (name, property) in v["properties"].as_object().unwrap() {
+                    assert!(required.contains(&name.as_str()), "{at}: {name} is not required");
+                    assert_strict(property, &format!("{at}.{name}"));
+                }
+            }
+            if v["type"] == "array" {
+                assert_strict(&v["items"], &format!("{at}[]"));
+            }
+        }
+        let schema = consistency_output_schema();
+        assert_eq!(
+            schema["properties"]["criteria"]["items"]["properties"]["findings"]["items"]["properties"]["check"]["enum"],
+            serde_json::json!(["consistent"])
+        );
+        assert_strict(&schema, "schema");
     }
 }

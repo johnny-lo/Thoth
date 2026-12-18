@@ -1,12 +1,3 @@
-//! The dispatch decision table (DT-7, T12/T13): one row per model, profile,
-//! task type and effort, from `models::thoth_breakdown` of every (profile, model), and
-//! every launch's choice and outcome, from the run lines of this computer and
-//! the shared records folder. Read only; `thoth models --json` carries it as
-//! `decision_table`, and the report page and the panel read it from there.
-//! The JSON carries no pass or reject counts and no verdicts: the commander
-//! judges models by the external tables, not by this record; the report page
-//! shows them to the human from the Rust values.
-
 use crate::commands::models::{self, ThothBreakdown};
 use crate::config::Paths;
 use crate::records::{LineWithPrevious, Shared};
@@ -17,7 +8,6 @@ use std::collections::{BTreeSet, HashSet};
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 
-/// The window `summary.choices_recent` counts.
 pub(crate) const RECENT_DAYS: i64 = 7;
 
 pub(crate) const TASK_TYPE_ORDER: [&str; 5] = ["code", "research", "review", "docs", "mechanical"];
@@ -42,8 +32,6 @@ pub(crate) struct Row {
 }
 
 impl Row {
-    /// PASS over PASS + REJECT; `reviewed` also counts UNVERIFIED, so it is
-    /// not the denominator (as in DT-5's `evidence_of`).
     pub(crate) fn pass_rate(&self) -> Option<f64> {
         let decided = self.pass + self.reject;
         (decided != 0).then(|| self.pass as f64 / decided as f64)
@@ -54,7 +42,6 @@ impl Row {
             .then(|| self.tokens as f64 / self.implementer_runs as f64)
     }
 
-    /// Five-hour points per reliable run.
     pub(crate) fn quota_avg(&self) -> Option<f64> {
         if self.quota_runs == 0 {
             return None;
@@ -62,7 +49,6 @@ impl Row {
         self.quota_points.map(|p| p / self.quota_runs as f64)
     }
 
-    /// Weekly points per reliable run.
     pub(crate) fn quota_avg_weekly(&self) -> Option<f64> {
         if self.quota_runs_weekly == 0 {
             return None;
@@ -105,8 +91,6 @@ fn insert_sorted(list: &mut Vec<String>, value: &str) {
     }
 }
 
-/// Listed values in their order, then unlisted ones by name, then None.
-/// `recommend`'s usage rows (RJ-2) sort with it too.
 pub(crate) fn rank<'a>(value: &'a Option<String>, order: &[&str]) -> (u8, usize, &'a str) {
     match value.as_deref() {
         Some(s) => match order.iter().position(|x| *x == s) {
@@ -117,8 +101,6 @@ pub(crate) fn rank<'a>(value: &'a Option<String>, order: &[&str]) -> (u8, usize,
     }
 }
 
-/// One row per (model, profile, task type, effort): difficulty is merged;
-/// groups without implementer runs give no row.
 pub(crate) fn rows_from(breakdowns: &[(String, String, Vec<ThothBreakdown>)]) -> Vec<Row> {
     let mut rows: Vec<Row> = Vec::new();
     for (profile, model, groups) in breakdowns {
@@ -159,7 +141,6 @@ pub(crate) fn rows_from(breakdowns: &[(String, String, Vec<ThothBreakdown>)]) ->
             row.reviewed += g.reviewed;
             row.pass += g.pass;
             row.reject += g.reject;
-            // Runs from before DT-1 have only input and output tokens.
             row.tokens += g.total_tokens.max(g.input_tokens + g.output_tokens);
             row.quota_points = add_points(row.quota_points, g.quota_points);
             row.quota_runs += g.quota_runs;
@@ -184,7 +165,6 @@ pub(crate) fn rows_from(breakdowns: &[(String, String, Vec<ThothBreakdown>)]) ->
     rows
 }
 
-/// One launch: what was chosen, why, and what became of it.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Choice {
     pub run_id: String,
@@ -204,7 +184,6 @@ pub(crate) struct Choice {
     pub previous_run: Option<String>,
     pub reason: Option<String>,
     pub status: String,
-    /// For the report page only; not in the JSON.
     pub verdict: Option<String>,
 }
 
@@ -236,9 +215,6 @@ fn parsed(started_at: &Option<String>) -> Option<OffsetDateTime> {
     OffsetDateTime::parse(started_at.as_deref()?, &Rfc3339).ok()
 }
 
-/// Every run, each role, newest first; an unknown start time sorts last.
-/// The `previous_run` beside a line is read from this computer's
-/// `launch_choice`; the other computers' lines do not carry it.
 pub(crate) fn choices_from(lines: &[LineWithPrevious]) -> Vec<Choice> {
     let mut out: Vec<Choice> = lines
         .iter()
@@ -330,8 +306,6 @@ impl Table {
     }
 }
 
-/// The whole table: this computer's databases plus the shared lines whose
-/// run is not here, each run once.
 pub(crate) fn build(
     paths: &Paths,
     repos: &[String],

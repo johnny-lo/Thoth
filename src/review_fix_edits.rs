@@ -1,14 +1,3 @@
-//! RFIX-1: the small fix a code reviewer may attach to a REJECT (`review
-//! start --edit`), and the mechanical bounds Thoth holds it to before it is
-//! committed for the confirmer (`review confirm`).
-//!
-//! The reviewer stays read-only: it lists its edits in `review.json`
-//! (`edits`), and Thoth applies them in the fix worktree, measures the result
-//! against the candidate with git, and either commits it on the fix branch or
-//! refuses it. Thoth never judges what an edit means; that is the
-//! confirmer's job. Everything here works on a directory and git, never on
-//! the database.
-
 use crate::review_json::Findings;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -16,25 +5,21 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The most changed lines (added plus deleted, against the candidate) a fix
-/// may have. The prompt, the docs and the bounds check all read this.
 pub const MAX_CHANGED_LINES: u64 = 40;
-/// The most files a fix may touch.
 pub const MAX_FILES: usize = 3;
 
-/// The confirmer's input, in the fix worktree.
 pub const INPUT_DIR: &str = ".agent/review-fix-input";
 pub const INPUT_SPEC: &str = "spec.json";
 pub const INPUT_FINDINGS: &str = "findings.json";
 pub const INPUT_EDITS: &str = "edits.json";
 pub const INPUT_PATCH: &str = "fix.patch";
 
-/// The stages a refused fix names, in the order they are checked.
 pub mod stage {
     pub const WORKTREE: &str = "worktree";
     pub const EDITS: &str = "edits";
     pub const APPLY: &str = "apply";
     pub const SIZE: &str = "size";
+    pub const BEHAVIOUR_COVERAGE: &str = "behaviour_coverage";
     pub const BOUNDS: &str = "bounds";
     pub const SPEC_FILE: &str = "spec_file";
     pub const TESTS: &str = "tests";
@@ -42,7 +27,6 @@ pub mod stage {
     pub const WRITE: &str = "write";
 }
 
-/// One edit as the reviewer wrote it: every key there and no other.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FixEdit {
@@ -53,7 +37,6 @@ pub struct FixEdit {
     pub reason: String,
 }
 
-/// Why a fix was not applied: the stage and a sentence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
     pub stage: &'static str,
@@ -66,27 +49,20 @@ impl Refusal {
     }
 }
 
-/// What an edit is bound to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Binding {
-    /// An acceptance criterion the review judged unmet.
     Criterion(String),
-    /// `extra_findings[i]`.
     Extra(usize),
 }
 
-/// An edit that passed the field and binding rules.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bound {
     pub edit: FixEdit,
     pub binding: Binding,
-    /// The bound finding's `fix_size` and `category`, as stored.
     pub fix_size: Option<String>,
     pub category: Option<String>,
 }
 
-/// The `edits` of an edit-mode document: an array, possibly empty. `Err`
-/// says why the document is not one (it is then invalid, not refused).
 pub fn edit_list(doc: &Value) -> std::result::Result<Vec<Value>, String> {
     match doc.get("edits") {
         None => Err("review.json has no \"edits\": an edit-mode review always carries it, [] when it attaches no fix".into()),
@@ -96,23 +72,14 @@ pub fn edit_list(doc: &Value) -> std::result::Result<Vec<Value>, String> {
     }
 }
 
-/// Windows device names, refused as any segment's stem on every platform.
 const DEVICE_NAMES: [&str; 24] = [
     "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
     "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9", "conin$",
     "conout$",
 ];
 
-/// The first segments a fix may never write under (compared after
-/// lower-casing and dropping trailing dots and spaces, which Windows drops
-/// too).
 const RESERVED_TOP: [&str; 3] = [".agent", ".agents", ".git"];
 
-/// The text rules of an edit's `path`, the same on both platforms: a
-/// non-empty relative path with `/` separators only, no empty, `.` or `..`
-/// segment, no backslash, colon or NUL, nothing under `.agent/`, `.agents/`
-/// or `.git/`, no segment that is a Windows device name (with an extension
-/// too) or ends in a dot or a space.
 pub fn check_path(path: &str) -> std::result::Result<(), String> {
     if path.is_empty() {
         return Err("the path is empty".into());
@@ -152,9 +119,6 @@ pub fn check_path(path: &str) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// The file-system half of the path rules: the file and every parent that
-/// exists is not a symlink or a junction, and the path resolves inside
-/// `root`.
 pub fn check_fs_path(root: &Path, path: &str) -> std::result::Result<(), String> {
     let mut at = root.to_path_buf();
     for segment in path.split('/') {
@@ -169,7 +133,6 @@ pub fn check_fs_path(root: &Path, path: &str) -> std::result::Result<(), String>
         }
     }
     let real_root = std::fs::canonicalize(root).map_err(|e| format!("resolving the fix worktree failed: {e}"))?;
-    // The deepest part that exists, resolved; the rest is plain segments.
     let mut probe = root.join(path);
     while !probe.exists() {
         match probe.parent() {
@@ -188,11 +151,6 @@ fn rel(root: &Path, at: &Path) -> String {
     at.strip_prefix(root).unwrap_or(at).display().to_string().replace('\\', "/")
 }
 
-/// The field and binding rules for every edit, in order, before anything is
-/// applied: the strict shape, `path` (`check_path`, then `check_fs_path`
-/// under `root`), a create (`old` empty) with a non-empty `new`, a
-/// non-blank `reason`, and a `criterion` that names an acceptance criterion
-/// the review judged unmet or `extra_findings[i]` of this review.
 pub fn validate(root: &Path, items: &[Value], findings: &Findings) -> std::result::Result<Vec<Bound>, Refusal> {
     let refuse = |i: usize, why: String| Refusal::new(stage::EDITS, format!("edit {i}: {why}"));
     let mut out = Vec::new();
@@ -214,8 +172,6 @@ pub fn validate(root: &Path, items: &[Value], findings: &Findings) -> std::resul
     Ok(out)
 }
 
-/// What `criterion` names: an unmet criterion of `findings`, or
-/// `extra_findings[i]`.
 fn bind(criterion: &str, findings: &Findings) -> std::result::Result<(Binding, Option<String>, Option<String>), String> {
     let c = criterion.trim();
     if let Some(rest) = c.strip_prefix("extra_findings[").and_then(|r| r.strip_suffix(']')) {
@@ -235,22 +191,13 @@ fn bind(criterion: &str, findings: &Findings) -> std::result::Result<(Binding, O
     }
 }
 
-/// One applied edit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppliedOp {
     pub index: usize,
     pub path: String,
-    /// `create` or `replace`.
     pub op: &'static str,
 }
 
-/// Applies `edits` to the files under `root`, in order, each one seeing the
-/// earlier ones. `old` empty creates `path` (which must not exist) with
-/// `new`; otherwise `old` must occur exactly once in the file. CRLF compares
-/// as LF, `new` is turned into LF, and a file that had CRLF is written back
-/// with CRLF. Only regular UTF-8 text files are touched. When any edit fails,
-/// or the edits leave every file as it was, every file is put back and the
-/// refusal (stage `apply`) is returned.
 pub fn apply(root: &Path, edits: &[FixEdit]) -> std::result::Result<Vec<AppliedOp>, Refusal> {
     let mut originals: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
     let result = apply_inner(root, edits, &mut originals);
@@ -339,13 +286,10 @@ fn apply_inner(
     Ok(out)
 }
 
-/// One file of a fix, against the candidate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileStat {
     pub path: String,
-    /// `added`, `modified` or `deleted`.
     pub status: String,
-    /// `None` for a binary file (numstat prints `-`).
     pub added: Option<u64>,
     pub deleted: Option<u64>,
 }
@@ -356,7 +300,6 @@ impl FileStat {
     }
 }
 
-/// A fix's size against the candidate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diff {
     pub files: Vec<FileStat>,
@@ -370,8 +313,6 @@ impl Diff {
     }
 }
 
-/// git run in `dir` with the given extra environment; stdout bytes, or an
-/// error with git's message.
 fn git(dir: &Path, env: &[(&str, &Path)], args: &[&str]) -> Result<Vec<u8>> {
     let mut cmd = Command::new("git");
     cmd.args(args).current_dir(dir);
@@ -392,9 +333,6 @@ fn git(dir: &Path, env: &[(&str, &Path)], args: &[&str]) -> Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
-/// A temporary git index holding the fix worktree's whole result: the
-/// candidate's tree plus every file on disk (untracked and ignored ones
-/// too), Thoth's `.agent/` and `.agents/` left out. Removed on drop.
 pub struct Staged {
     worktree: PathBuf,
     index: PathBuf,
@@ -408,8 +346,6 @@ impl Drop for Staged {
 }
 
 impl Staged {
-    /// Stages the result of `worktree` against `candidate`, with the index
-    /// file at `index` (in the run dir, outside the worktree).
     pub fn new(worktree: &Path, candidate: &str, index: &Path) -> Result<Staged> {
         let _ = std::fs::remove_file(index);
         let staged = Staged {
@@ -426,9 +362,6 @@ impl Staged {
         git(&self.worktree, &[("GIT_INDEX_FILE", &self.index)], args)
     }
 
-    /// Every changed file with its numstat, git's own counting: a replaced
-    /// line is one deleted and one added, a path is counted once with its
-    /// net change.
     pub fn diff(&self) -> Result<Diff> {
         let numstat = self.git(&["diff", "--cached", "--numstat", "-z", "--no-renames", &self.candidate])?;
         let status = self.git(&["diff", "--cached", "--name-status", "-z", "--no-renames", &self.candidate])?;
@@ -467,8 +400,6 @@ impl Staged {
         Ok(Diff { files, changed_lines, file_count })
     }
 
-    /// The `-U0` diff of one path: its deleted and added lines, without the
-    /// leading `-`/`+`.
     pub fn line_changes(&self, path: &str) -> Result<(Vec<String>, Vec<String>)> {
         let out = self.git(&[
             "diff", "--cached", "-U0", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv",
@@ -499,10 +430,6 @@ impl Staged {
         Ok((deleted, added))
     }
 
-    /// Commits the staged result on top of the candidate (no branch moves,
-    /// nothing checked out) and returns the new commit's sha. The identity is
-    /// the repository's own, or `thoth` when none is configured, like the
-    /// commit Thoth makes for a codex worker.
     pub fn commit(&self, message: &str) -> Result<String> {
         let tree = String::from_utf8_lossy(&self.git(&["write-tree"])?).trim().to_string();
         let mut args: Vec<&str> = Vec::new();
@@ -514,8 +441,6 @@ impl Staged {
     }
 }
 
-/// (b) `bounds`: no binary file, at most `MAX_CHANGED_LINES` changed lines in
-/// at most `MAX_FILES` files.
 pub fn check_bounds(diff: &Diff) -> std::result::Result<(), Refusal> {
     if let Some(f) = diff.files.iter().find(|f| f.added.is_none() || f.deleted.is_none()) {
         return Err(Refusal::new(stage::BOUNDS, format!("{} is binary to git; a fix touches text files only", f.path)));
@@ -535,12 +460,6 @@ pub fn check_bounds(diff: &Diff) -> std::result::Result<(), Refusal> {
     Ok(())
 }
 
-/// (a) `size`: every bound finding is `S` or `M` (advisory or not), every
-/// blocking unmet criterion has an edit, and (GATE-1) so does every extra
-/// finding whose severity is not `minor` (trimmed, any case; an empty or
-/// unknown one blocks). REV-2: an advisory finding
-/// (`review_json::category_blocks` is false; no category blocks) needs no
-/// edit, like a minor extra finding.
 pub fn check_size(bound: &[Bound], findings: &Findings) -> std::result::Result<(), Refusal> {
     use crate::review_json::category_blocks;
     for (i, b) in bound.iter().enumerate() {
@@ -592,22 +511,16 @@ pub fn check_size(bound: &[Bound], findings: &Findings) -> std::result::Result<(
     Ok(())
 }
 
-/// REV-2 (AC3): the rule a `size` refusal for a missing edit spells out.
 const SIZE_COVERAGE: &str = "a fix covers every blocking unmet criterion and every extra finding that is neither minor nor advisory (an advisory category or a minor severity needs no edit; no category counts as blocking), or the task is redone";
 
 fn label(category: Option<&str>) -> &str {
     category.map(str::trim).filter(|c| !c.is_empty()).unwrap_or("not given")
 }
 
-/// Whether `text` parses as a Thoth spec (what `spec lint` reports as
-/// `invalid_spec` when it does not).
 pub fn is_spec_text(text: &str) -> bool {
     crate::spec::parse_spec(text).is_ok()
 }
 
-/// (d) `tests`: an existing test file loses no line; no deleted line holds
-/// `assert` (any case), `#[test]` or `#[cfg(test)]`; no added line holds
-/// `#[ignore]`. `is_test` is the protected-file rule for test files.
 pub fn check_tests(
     staged: &Staged,
     diff: &Diff,
@@ -643,9 +556,6 @@ pub fn check_tests(
     Ok(Ok(()))
 }
 
-/// `git status` entries of `dir` outside `.agent/` and `.agents/`, as
-/// paths: tracked changes (staged or not) and untracked files, and with
-/// `ignored` the ignored files too.
 pub fn project_changes(dir: &Path, ignored: bool) -> Result<Vec<String>> {
     let mut args = vec!["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"];
     if ignored {
@@ -663,9 +573,6 @@ pub fn project_changes(dir: &Path, ignored: bool) -> Result<Vec<String>> {
         .collect())
 }
 
-/// Puts the fix worktree back at `commit`: HEAD detached there, tracked
-/// files as committed, every untracked and ignored file outside `.agent/`
-/// and `.agents/` removed.
 pub fn reset_worktree(dir: &Path, commit: &str) -> Result<()> {
     git(dir, &[], &["checkout", "--detach", "--force", commit])?;
     git(dir, &[], &["reset", "--hard", commit])?;
@@ -673,8 +580,6 @@ pub fn reset_worktree(dir: &Path, commit: &str) -> Result<()> {
     Ok(())
 }
 
-/// The sha `refs/heads/BRANCH` points at, or `None` when there is no such
-/// branch.
 pub fn branch_sha(root: &Path, branch: &str) -> Result<Option<String>> {
     let mut cmd = Command::new("git");
     cmd.args(["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).current_dir(root);
@@ -687,8 +592,6 @@ pub fn branch_sha(root: &Path, branch: &str) -> Result<Option<String>> {
     }
 }
 
-/// Points `refs/heads/BRANCH` at `sha` (creating it), or deletes it with
-/// `None`.
 pub fn set_branch(root: &Path, branch: &str, sha: Option<&str>) -> Result<()> {
     let name = format!("refs/heads/{branch}");
     match sha {
@@ -698,8 +601,6 @@ pub fn set_branch(root: &Path, branch: &str, sha: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// The edit section of an edit-mode reviewer's prompt. `claude` is whether
-/// the reviewer writes `.agent/review.json` itself.
 pub fn edit_prompt_section(claude: bool) -> String {
     let own_file = if claude {
         "You still change no project file yourself: the only file you write is .agent/review.json, your report."
@@ -717,7 +618,8 @@ pub fn edit_prompt_section(claude: bool) -> String {
          - reason: not blank.\n\
          Edits apply in order and each sees the earlier ones; CRLF and LF compare alike.\n\
          Limits, checked mechanically (one broken limit refuses the whole fix, your REJECT stands, and the task is redone from the candidate):\n\
-         - every edit is bound to a finding whose fix_size is S or M; every unmet criterion whose category is blocking or not given, and every extra finding whose severity is not minor and whose category is blocking or not given, has at least one edit (an advisory finding or a minor extra finding needs none);\n\
+         - every edit is bound to a finding whose fix_size is S or M; every unmet criterion whose category is blocking or not given, and every extra finding whose category is blocking or not given, has at least one edit: a minor extra finding whose category is blocking or not given needs an edit too, an advisory finding needs none;\n\
+         - a REJECT with a spec_error finding attaches no edits: a spec contradiction is answered by rewriting the spec, which a fix never does;\n\
          - at most {MAX_CHANGED_LINES} changed lines (added plus deleted against the candidate, a replaced line counts 2) in at most {MAX_FILES} files, text files only;\n\
          - no file that is a Thoth spec, no check input or check-word file;\n\
          - an existing test file may only gain lines; no deleted line holds assert, #[test] or #[cfg(test)], no added line holds #[ignore].\n\
@@ -725,8 +627,6 @@ pub fn edit_prompt_section(claude: bool) -> String {
     )
 }
 
-/// The JSON Schema of an edit-mode report for codex and agy: the review
-/// schema plus `edits`, strict at every level.
 pub fn edit_output_schema() -> Value {
     let mut schema = crate::review_json::output_schema();
     schema["required"] = json!(["verdict", "findings", "edits"]);
@@ -745,7 +645,6 @@ pub fn edit_output_schema() -> Value {
     schema
 }
 
-/// How a confirmer hands its document back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum How {
     ShellRedirect,
@@ -753,7 +652,6 @@ pub enum How {
     StructuredOutput,
 }
 
-/// The confirmer's prompt: the same for every harness but the delivery line.
 pub fn confirm_prompt(task_id: &str, fix_commit: &str, how: How) -> String {
     let deliver = match how {
         How::ShellRedirect => format!(
@@ -767,6 +665,10 @@ pub fn confirm_prompt(task_id: &str, fix_commit: &str, how: How) -> String {
         How::ShellRedirect => "change no file but your report",
         How::FinalMessage | How::StructuredOutput => "do not modify any file",
     };
+    let encoding = match how {
+        How::FinalMessage => crate::adapter::codex_windows_encoding_paragraph(),
+        How::ShellRedirect | How::StructuredOutput => String::new(),
+    };
     format!(
         "You are the confirmer the commander chose for task {task_id}. Another reviewer rejected the candidate and attached a small fix; thoth applied it and this checkout is the candidate with the fix committed ({fix_commit}). You did not write the implementation and have no session of the implementer's: judge only what is in front of you.\n\n\
          ## Input\n\
@@ -774,7 +676,7 @@ pub fn confirm_prompt(task_id: &str, fix_commit: &str, how: How) -> String {
          ## What to judge\n\
          For each edit, only: does it resolve the finding it is bound to; does it change what the spec means; does it bypass or weaken a test; does it break something else. Do not review the rest of the change again, do not raise new findings, and {no_write}.\n\
          Answer every edit index exactly once: \"ok\", or \"revise\" with a note saying what is wrong. The verdict is APPROVE when every edit is ok and REVISE when at least one is revise.\n\n\
-         ## Output\n\
+         {encoding}## Output\n\
          {deliver}\n\
          Shape: {{\"verdict\":\"APPROVE\",\"edits\":[{{\"index\":0,\"verdict\":\"ok\",\"note\":\"\"}}]}}\n"
     )
@@ -966,8 +868,6 @@ mod tests {
         let f = findings();
         let bound = validate(tmp.path(), &[item("a", "", "x", "AC1", "r")], &f).unwrap();
         assert!(check_size(&bound, &f).is_ok());
-        // REV-2: AC1 is labelled docs (advisory) in `findings`, so leaving it
-        // unbound is refused only once it carries a blocking category.
         let mut blocking = f.clone();
         blocking.criteria[0].category = Some("error_path".into());
         let extra_only = validate(tmp.path(), &[item("a", "", "x", "extra_findings[0]", "r")], &blocking).unwrap();
@@ -982,10 +882,6 @@ mod tests {
         assert_eq!(check_size(&bound, &unsized_).unwrap_err().stage, stage::SIZE);
     }
 
-    /// REV-2 (AC3): an advisory unmet criterion or extra finding needs no
-    /// edit; a blocking or unlabelled one still does, and the refusal names
-    /// it and says advisory and minor findings need none. A bound advisory
-    /// finding still has to be S or M.
     #[test]
     fn size_lets_advisory_findings_go_without_an_edit() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1065,5 +961,25 @@ mod tests {
         }
         assert!(strict(&edit_output_schema()));
         assert!(edit_output_schema()["required"].as_array().unwrap().contains(&json!("edits")));
+    }
+
+    #[test]
+    fn windows_encoding_the_confirmer_prompt_carries_the_sentence_for_final_message_only() {
+        let sentence = crate::adapter::CODEX_WINDOWS_ENCODING_NOTE;
+        assert!(sentence.contains("ConstrainedLanguage") && sentence.contains("Read files with rg -n '^' FILE"));
+        let codex = confirm_prompt("T1", "abc123", How::FinalMessage);
+        if cfg!(windows) {
+            assert_eq!(codex.matches(sentence).count(), 1, "{codex}");
+            let at = codex.find(sentence).unwrap();
+            assert!(at < codex.find("\n## Output\n").unwrap(), "{codex}");
+            assert!(codex.find("## What to judge").unwrap() < at, "{codex}");
+            assert!(codex.contains(&format!("{sentence}\n\n## Output\n")), "{codex}");
+        } else {
+            assert!(!codex.contains("Encoding on Windows"), "{codex}");
+        }
+        for how in [How::ShellRedirect, How::StructuredOutput] {
+            let p = confirm_prompt("T1", "abc123", how);
+            assert!(!p.contains("Encoding on Windows") && !p.contains("ConstrainedLanguage"), "{how:?}: {p}");
+        }
     }
 }

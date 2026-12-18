@@ -1,8 +1,5 @@
 mod common;
 
-/// Drives a task all the way to `reject`: implement with the `hooks` scenario,
-/// then review it with `review_reject`. Returns
-/// `(task_id, implementer_run_id, candidate_commit)`.
 fn rejected_task(f: &common::Fixture, spec: &str) -> (String, String, String) {
     f.cmd().arg("init").assert().success();
     f.add_profile("claude-b");
@@ -98,16 +95,11 @@ fn stuck_rework_refuses_until_spec_is_updated_even_with_allow_attempt() {
     assert_eq!(dispatch["attempt"], 2);
 }
 
-/// brief §13: `reject` → `dispatch` gives attempt 2, a new worktree branched
-/// from the previous candidate, and a run spec carrying the folded findings.
 #[test]
 fn a_rejected_task_reworks_as_attempt_two_from_the_previous_candidate() {
     let f = common::fixture();
     let (task_id, first_run, candidate) = rejected_task(&f, common::Fixture::SPEC_TWO_AC);
 
-    // Task 8 Step 5: a rejected task is the Supervisor's next piece of work, so
-    // `status` with no arguments must list it. Before `is_dead_end` dropped
-    // `Reject`, the one task that needed attention was the one hidden.
     let out = f
         .cmd()
         .args(["status", "--json"])
@@ -128,8 +120,6 @@ fn a_rejected_task_reworks_as_attempt_two_from_the_previous_candidate() {
         "a rejected task must stay in `status`: {listed:?}"
     );
 
-    // `crash` so nothing commits: the new worktree's HEAD is then provably the
-    // previous candidate rather than whatever a second worker did to it.
     let d = f.dispatch(&task_id, "claude-b", "crash", &[]);
     assert_eq!(d["attempt"].as_i64(), Some(2));
     assert_eq!(d["rework"].as_bool(), Some(true));
@@ -161,7 +151,6 @@ fn a_rejected_task_reworks_as_attempt_two_from_the_previous_candidate() {
         format!("thoth/{task_id}/a2")
     );
 
-    // the run's spec carries the addendum; the task's spec does not
     let second_run = d["run_id"].as_str().unwrap().to_string();
     let conn = f.state_conn();
     let run_spec: String = conn
@@ -205,7 +194,6 @@ fn a_rejected_task_reworks_as_attempt_two_from_the_previous_candidate() {
         "the task's own spec must stay as the Supervisor wrote it"
     );
 
-    // the evidence sequence keeps counting across attempts (brief §6)
     let (code, _status) = f.wait_for(&task_id, "180s");
     assert_eq!(code, 0);
     let codes: Vec<String> = f
@@ -219,9 +207,6 @@ fn a_rejected_task_reworks_as_attempt_two_from_the_previous_candidate() {
         "attempt 2 crashed, so it added none - but the sequence is per task, not per attempt"
     );
 
-    // and the prompt the runner built actually contains the findings. Read
-    // after the wait above: `prompt.txt` is written by the detached runner, so
-    // reading it while the run is still starting up is a race.
     let prompt = std::fs::read_to_string(
         f.home_path()
             .join("repos")
@@ -238,7 +223,6 @@ fn a_rejected_task_reworks_as_attempt_two_from_the_previous_candidate() {
     assert!(prompt.contains("This is attempt 2"));
     assert!(prompt.contains("no captured evidence"));
 
-    // R4: a task that has runs reports the attempt it is on and its cap
     let out = f
         .cmd()
         .args(["status", &task_id, "--json"])
@@ -252,23 +236,17 @@ fn a_rejected_task_reworks_as_attempt_two_from_the_previous_candidate() {
     assert_eq!(v["attempt_cap"], 2);
 }
 
-/// brief §13: the third attempt is refused by the cap, and `--allow-attempt`
-/// lets exactly that one dispatch through.
 #[test]
 fn the_attempt_cap_refuses_a_third_attempt_unless_allow_attempt_is_passed() {
     let f = common::fixture();
     let (task_id, _first_run, _candidate) = rejected_task(&f, common::Fixture::SPEC_TWO_AC);
 
-    // attempt 2 is within the default cap of 2
     let d = f.dispatch(&task_id, "claude-b", "crash", &[]);
     assert_eq!(d["attempt"].as_i64(), Some(2));
     let (code, status) = f.wait_for(&task_id, "180s");
     assert_eq!(code, 0);
     assert_eq!(status, "interrupted");
 
-    // Put the task back to `reject` directly rather than running a second full
-    // review: the cap logic is what this test is about, and a second review
-    // would only re-prove Task 7.
     f.state_conn()
         .execute(
             "UPDATE tasks SET status = 'reject' WHERE task_id = ?1",
@@ -276,7 +254,6 @@ fn the_attempt_cap_refuses_a_third_attempt_unless_allow_attempt_is_passed() {
         )
         .unwrap();
 
-    // attempt 3 is past the cap
     let err = f
         .cmd()
         .env("FAKE_SCENARIO", "crash")
@@ -297,7 +274,6 @@ fn the_attempt_cap_refuses_a_third_attempt_unless_allow_attempt_is_passed() {
         "a refused dispatch changes nothing"
     );
 
-    // and a run count that did not grow
     let runs: i64 = f
         .state_conn()
         .query_row(
@@ -308,7 +284,6 @@ fn the_attempt_cap_refuses_a_third_attempt_unless_allow_attempt_is_passed() {
         .unwrap();
     assert_eq!(runs, 0);
 
-    // --allow-attempt 3 lets it through
     let d = f.dispatch(&task_id, "claude-b", "crash", &["--allow-attempt", "3"]);
     assert_eq!(d["attempt"].as_i64(), Some(3));
     assert_eq!(
@@ -317,9 +292,6 @@ fn the_attempt_cap_refuses_a_third_attempt_unless_allow_attempt_is_passed() {
         "the cap itself is untouched"
     );
 
-    // R2 (fix round 1): attempt 2 crashed, so it never completed - the
-    // findings and the commits attempt 3 inherits are attempt 1's, and the
-    // addendum has to say 1 rather than "the attempt before this one".
     let third_run = d["run_id"].as_str().unwrap().to_string();
     let run_spec: String = f
         .state_conn()
@@ -338,7 +310,6 @@ fn the_attempt_cap_refuses_a_third_attempt_unless_allow_attempt_is_passed() {
     let (code, _status) = f.wait_for(&task_id, "180s");
     assert_eq!(code, 0);
 
-    // ...and only that one dispatch: the cap gates the next attempt again
     f.state_conn()
         .execute(
             "UPDATE tasks SET status = 'reject' WHERE task_id = ?1",
@@ -353,8 +324,6 @@ fn the_attempt_cap_refuses_a_third_attempt_unless_allow_attempt_is_passed() {
         .failure();
 }
 
-/// v6 §6.2: at important/high risk the findings are not folded mechanically.
-/// `dispatch` refuses and names the way forward; `task update-spec` is it.
 #[test]
 fn an_important_risk_rework_needs_the_spec_rewritten_first() {
     let f = common::fixture();
@@ -375,7 +344,6 @@ fn an_important_risk_rework_needs_the_spec_rewritten_first() {
     assert!(err.contains("risk 'important'"), "got {err}");
     assert!(err.contains("task update-spec"), "got {err}");
 
-    // rewrite the spec, which is also allowed to change the risk
     let new_spec = f.home_path().join("rewritten.json");
     std::fs::write(
         &new_spec,
@@ -420,12 +388,10 @@ fn an_important_risk_rework_needs_the_spec_rewritten_first() {
     assert_eq!(detail["acceptance_criteria_from"], 2);
     assert_eq!(detail["acceptance_criteria_to"], 3);
 
-    // now the rework goes through
     let d = f.dispatch(&task_id, "claude-b", "crash", &[]);
     assert_eq!(d["attempt"].as_i64(), Some(2));
     assert_eq!(d["rework"].as_bool(), Some(true));
 
-    // and update-spec is refused while the task is running
     f.cmd()
         .args(["task", "update-spec", &task_id, "-f"])
         .arg(&new_spec)
@@ -433,20 +399,12 @@ fn an_important_risk_rework_needs_the_spec_rewritten_first() {
         .failure();
 }
 
-/// trial 20's fix: an important-risk REJECT used to refuse `dispatch` forever,
-/// because `task update-spec` never moves the task off `reject` and dispatch's
-/// gate only looked at risk and status. Once a `spec_updated` postdates the
-/// REJECT it answers, the rework proceeds like a low/normal one - new attempt,
-/// new worktree from the previous candidate, cap and `--allow-attempt` still
-/// apply - but folds nothing, because the Supervisor's rewrite replaces the
-/// findings rather than sitting alongside them.
 #[test]
 fn an_important_risk_rework_proceeds_once_the_spec_is_rewritten_after_the_reject() {
     let f = common::fixture();
     let important = r#"{"goal":"guard the ledger","acceptance_criteria":["AC1: rejects a double spend","AC2: logs the rejection"],"constraints":[],"non_goals":[],"excluded_alternatives":[],"risk":"important"}"#;
     let (task_id, first_run, candidate) = rejected_task(&f, important);
 
-    // still refused: no update-spec has happened yet
     f.cmd()
         .env("FAKE_SCENARIO", "crash")
         .env("FAKE_TASK_ID", &task_id)
@@ -454,8 +412,6 @@ fn an_important_risk_rework_proceeds_once_the_spec_is_rewritten_after_the_reject
         .assert()
         .failure();
 
-    // rewrite the spec, keeping risk important - the fold path this exercises
-    // is the rewrite, not a risk downgrade (that is the older test above)
     let new_spec = f.home_path().join("rewritten-important.json");
     std::fs::write(
         &new_spec,
@@ -468,15 +424,15 @@ fn an_important_risk_rework_proceeds_once_the_spec_is_rewritten_after_the_reject
         .assert()
         .success();
 
-    // now the rework goes through, folding nothing
     let d = f.dispatch(&task_id, "claude-b", "hooks", &[]);
     assert_eq!(d["attempt"].as_i64(), Some(2));
     assert_eq!(d["rework"].as_bool(), Some(true));
     assert_eq!(d["folded_by"].as_str(), Some("spec_rewrite"));
-    assert_eq!(d["folded_findings"].as_i64(), Some(0));
+    assert_eq!(d["folded_findings"].as_i64(), Some(2));
+    assert_eq!(d["folded_advisory"].as_i64(), Some(0));
     assert!(
         d["warnings"].as_array().unwrap().is_empty(),
-        "AC3: a spec-rewrite rework that folds zero findings does not warn, \
+        "AC3: a spec-rewrite rework does not warn, \
          it is expected there: {d}"
     );
 
@@ -498,16 +454,15 @@ fn an_important_risk_rework_proceeds_once_the_spec_is_rewritten_after_the_reject
         run_spec["rework"]["previous_candidate"],
         serde_json::json!(candidate)
     );
+    let unmet = run_spec["rework"]["unmet"].as_array().unwrap();
+    assert_eq!(unmet.len(), 1, "the rewrite carries the REJECT's findings for reference: {run_spec}");
+    assert!(unmet[0].as_str().unwrap().contains("no captured evidence"), "{run_spec}");
     assert_eq!(
-        run_spec["rework"]["unmet"],
-        serde_json::json!([]),
-        "the rewrite replaces the findings, it does not fold them: {run_spec}"
-    );
-    assert_eq!(
-        run_spec["rework"]["extra_findings"],
-        serde_json::json!([]),
+        run_spec["rework"]["extra_findings"].as_array().unwrap().len(),
+        1,
         "{run_spec}"
     );
+    assert_eq!(run_spec["rework"]["spec_rewrite"], serde_json::json!(true), "{run_spec}");
     assert!(
         run_spec["acceptance_criteria"]
             .as_array()
@@ -517,7 +472,6 @@ fn an_important_risk_rework_proceeds_once_the_spec_is_rewritten_after_the_reject
         "the run's spec is the Supervisor's rewrite, not the original: {run_spec}"
     );
 
-    // that attempt reaches review and is rejected again
     let (code, status) = f.wait_for(&task_id, "180s");
     assert_eq!(code, 0);
     assert_eq!(status, "in_review", "{}", f.explain_task(&task_id));
@@ -538,9 +492,6 @@ fn an_important_risk_rework_proceeds_once_the_spec_is_rewritten_after_the_reject
         f.explain_task(&task_id)
     );
 
-    // the cap default is 2, and this task has already spent both attempts on
-    // real reworks - raise it directly so the next check is about the risk
-    // gate, not the cap (the cap has its own test above)
     f.state_conn()
         .execute(
             "UPDATE tasks SET attempt_cap = 5 WHERE task_id = ?1",
@@ -548,7 +499,6 @@ fn an_important_risk_rework_proceeds_once_the_spec_is_rewritten_after_the_reject
         )
         .unwrap();
 
-    // a REJECT recorded after the only update-spec so far refuses again
     let err = f
         .cmd()
         .env("FAKE_SCENARIO", "crash")
@@ -563,7 +513,6 @@ fn an_important_risk_rework_proceeds_once_the_spec_is_rewritten_after_the_reject
     assert!(err.contains("risk 'important'"), "got {err}");
     assert!(err.contains("task update-spec"), "got {err}");
 
-    // ...until the next update-spec answers this REJECT too
     f.cmd()
         .args(["task", "update-spec", &task_id, "-f"])
         .arg(&new_spec)
@@ -574,10 +523,6 @@ fn an_important_risk_rework_proceeds_once_the_spec_is_rewritten_after_the_reject
     assert_eq!(d["folded_by"].as_str(), Some("spec_rewrite"));
 }
 
-/// Appends a `verdict` event straight into `events`, the way a real REJECT
-/// (reviewer-run or `review record`) would, without needing a `risk: high`
-/// task to also satisfy ingest rule 5 (a claim citing control_plane evidence)
-/// just to reach `in_review` in the first place.
 fn append_reject_verdict(f: &common::Fixture, task_id: &str) {
     f.state_conn()
         .execute(
@@ -588,11 +533,6 @@ fn append_reject_verdict(f: &common::Fixture, task_id: &str) {
         .unwrap();
 }
 
-/// The same escape hatch at `risk: high`, driven directly against the DB
-/// (see `append_reject_verdict`) rather than through a real high-risk
-/// implementer run, which `a_rejected_task_reworks_...`'s `hooks` scenario
-/// cannot satisfy (ingest rule 5 needs a control_plane-evidence citation that
-/// scenario never cites).
 #[test]
 fn a_high_risk_rework_also_proceeds_once_the_spec_is_rewritten_after_the_reject() {
     let f = common::fixture();
@@ -635,9 +575,6 @@ fn a_high_risk_rework_also_proceeds_once_the_spec_is_rewritten_after_the_reject(
     assert_eq!(d["folded_findings"].as_i64(), Some(0));
     assert!(d["warnings"].as_array().unwrap().is_empty(), "{d}");
 
-    // attempt 2 crashed, so put the task back to `reject` and record a
-    // second REJECT: it postdates the only update-spec so far, so dispatch
-    // must refuse again until a fresh one answers it
     let (code, status) = f.wait_for(&task_id, "180s");
     assert_eq!(code, 0);
     assert_eq!(status, "interrupted");
@@ -672,25 +609,12 @@ fn a_high_risk_rework_also_proceeds_once_the_spec_is_rewritten_after_the_reject(
     assert_eq!(d["folded_by"].as_str(), Some("spec_rewrite"));
 }
 
-/// I1 (fix round 1): every decision a dispatch makes - the attempt number, the
-/// worktree, the cap, the risk gate, the findings fold - comes from the task
-/// status it read before it did any of them. If that status moves to a
-/// *different* entry status underneath (`in_review` → `reject` is the one that
-/// matters: a reviewer settling REJECT while `git worktree add` runs), the
-/// transaction must refuse rather than commit a run that skipped the whole
-/// rework path.
-///
-/// The interleave is real, not simulated: `dispatch` reads the task row before
-/// it probes the profile's auth, so a parked auth probe (`FAKE_AUTH_MARKER` +
-/// `FAKE_AUTH_DELAY_MS`) puts this test exactly in the gap. The marker proves
-/// the read already happened, so there is no timing assumption.
 #[test]
 fn a_task_that_moves_to_another_entry_status_mid_dispatch_is_refused() {
     let f = common::fixture();
     f.cmd().arg("init").assert().success();
     f.add_profile("claude-b");
     let (task_id, _) = f.create_task(common::Fixture::SPEC_TWO_AC);
-    // `in_review` is an entry status that reuses the attempt and folds nothing
     f.state_conn()
         .execute(
             "UPDATE tasks SET status = 'in_review' WHERE task_id = ?1",
@@ -721,8 +645,6 @@ fn a_task_that_moves_to_another_entry_status_mid_dispatch_is_refused() {
         );
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
-    // the reviewer lands its REJECT verdict now, after the read, before the
-    // transaction
     f.state_conn()
         .execute(
             "UPDATE tasks SET status = 'reject' WHERE task_id = ?1",
@@ -762,16 +684,12 @@ fn a_task_that_moves_to_another_entry_status_mid_dispatch_is_refused() {
     );
 }
 
-/// R3 (fix round 1): a rework that folds nothing still costs an attempt, so it
-/// warns. R2: with no completed previous run there is no attempt to name and
-/// no commits to build on, and the prompt must not pretend otherwise.
 #[test]
 fn a_rework_with_nothing_to_fold_warns_and_the_prompt_claims_no_commits() {
     let f = common::fixture();
     f.cmd().arg("init").assert().success();
     f.add_profile("claude-b");
     let (task_id, _) = f.create_task(common::Fixture::SPEC_TWO_AC);
-    // straight to `reject` with no review and no run behind it
     f.state_conn()
         .execute(
             "UPDATE tasks SET status = 'reject' WHERE task_id = ?1",
@@ -829,9 +747,6 @@ fn a_rework_with_nothing_to_fold_warns_and_the_prompt_claims_no_commits() {
     );
 }
 
-/// R4 (fix round 1): a task with no runs has spent no attempts. `--json` keeps
-/// both keys (one schema) with `attempt: null`; the human line omits the
-/// bracket rather than printing an attempt number that never existed.
 #[test]
 fn status_reports_no_attempt_at_all_before_a_task_has_run() {
     let f = common::fixture();
@@ -869,8 +784,6 @@ fn status_reports_no_attempt_at_all_before_a_task_has_run() {
     );
 }
 
-/// `verify --at-base` on a rework run baselines the task's own base_commit,
-/// not the previous attempt's candidate the rework's worktree started from.
 #[test]
 fn verify_at_base_on_a_rework_run_uses_the_tasks_base_commit() {
     let f = common::fixture();
@@ -887,11 +800,6 @@ fn verify_at_base_on_a_rework_run_uses_the_tasks_base_commit() {
     let (code, _) = f.wait_for(&task_id, "180s");
     assert_eq!(code, 0);
 
-    // Passes only where HEAD is exactly `base` (`rev-parse` output compared by
-    // `git diff --quiet` would also pass on an identical tree, so ask for the
-    // id). AC14: a shell check is one program and plain arguments, so the
-    // comparison is a script, on PATH because the baseline checkout holds only
-    // what base_commit holds.
     let bin = tempfile::tempdir().unwrap();
     let shell = if cfg!(windows) {
         std::fs::write(
@@ -914,7 +822,6 @@ fn verify_at_base_on_a_rework_run_uses_the_tasks_base_commit() {
     entries.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
     let path = std::env::join_paths(entries).unwrap();
     let cmd = format!("isbase {base}");
-    // P7-1b: verify runs approved checks, not what the worker declared.
     f.cmd()
         .args(["checks", "add", "at-base", "--cmd", &cmd, "--shell", shell, "--json"])
         .assert()

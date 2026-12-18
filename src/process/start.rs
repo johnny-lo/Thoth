@@ -1,43 +1,12 @@
-//! CANCEL-1: which process a recorded pid names.
-//!
-//! A pid alone does not name a process: the operating system hands a freed
-//! pid to the next process it starts, which can be another of the user's
-//! claude sessions or another thoth run's runner. So every process thoth
-//! records is recorded with its start as the operating system reports it,
-//! taken by the process that started it, and a recorded pid counts as that
-//! process only while the process holding the pid has the same start.
-//!
-//! The start is one text that names the pid it was read from:
-//! - Windows: `PID@windows:TICKS`, TICKS the creation time `GetProcessTimes`
-//!   reports (100-nanosecond ticks since 1601, decimal).
-//! - Linux: `PID@linux:BOOT:TICKS`, BOOT the boot id
-//!   (`/proc/sys/kernel/random/boot_id`) and TICKS the start time in clock
-//!   ticks after boot (field 22 of `/proc/PID/stat`).
-//!
-//! The text stays the same for the whole life of one process (an exec on
-//! Linux keeps it) and differs for every other process that ever holds the
-//! same pid, after a reboot too. A recorded start counts only when it
-//! parses, is this platform's form and names the pid recorded beside it;
-//! anything else reads as no start, and the caller keeps the rule it had
-//! before (an image-name comparison). So a pid that a thoth from before this
-//! change wrote beside this version's start is judged by that older rule.
-//!
-//! A process counts as running only while it runs: an exited process that
-//! some handle still keeps open on Windows, and a zombie on Linux, are gone.
-
 use std::path::PathBuf;
 use std::process::Child;
 
-/// The operating system's own record of when a process started.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stamp {
-    /// `GetProcessTimes`' creation time.
     Windows { ticks: u64 },
-    /// The boot id and field 22 of `/proc/PID/stat`.
     Linux { boot: String, ticks: u64 },
 }
 
-/// One process: its pid and its start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Start {
     pub pid: u32,
@@ -45,7 +14,6 @@ pub struct Start {
 }
 
 impl Start {
-    /// The text thoth records: `PID@windows:TICKS` or `PID@linux:BOOT:TICKS`.
     pub fn text(&self) -> String {
         match &self.stamp {
             Stamp::Windows { ticks } => format!("{}@windows:{ticks}", self.pid),
@@ -53,9 +21,6 @@ impl Start {
         }
     }
 
-    /// Reads a recorded text back. `None` for anything that is not exactly
-    /// one of the two forms: no `@`, a PID or TICKS that is not decimal, an
-    /// unknown platform word, a Linux text without BOOT.
     pub fn parse(text: &str) -> Option<Start> {
         let (pid, rest) = text.split_once('@')?;
         let pid = decimal(pid)?.try_into().ok()?;
@@ -81,7 +46,6 @@ impl Start {
         }
     }
 
-    /// The same process seen one tick later: what the test switches record.
     #[cfg(any(debug_assertions, test))]
     fn one_tick_later(mut self) -> Start {
         match &mut self.stamp {
@@ -91,7 +55,6 @@ impl Start {
     }
 }
 
-/// A non-empty run of ASCII digits, as a number.
 fn decimal(s: &str) -> Option<u64> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -99,41 +62,23 @@ fn decimal(s: &str) -> Option<u64> {
     s.parse().ok()
 }
 
-/// A boot id as the kernel prints it: non-empty, no `:` and no blank.
 fn valid_boot(s: &str) -> bool {
     !s.is_empty() && !s.contains(':') && !s.chars().any(char::is_whitespace)
 }
 
-/// The start recorded beside `pid`, when it counts (see the module comment):
-/// it parses, is this platform's form and names `pid`. Anything else - no
-/// text, a malformed one, one naming another pid - is `None`: no start.
 pub fn recorded(text: Option<&str>, pid: u32) -> Option<Start> {
     Start::parse(text?.trim())
         .filter(|s| s.pid == pid && s.of_this_platform())
 }
 
-/// What the process now holding a recorded pid is, against the start
-/// recorded beside it.
 pub enum Verdict {
-    /// No start counts beside the pid (none recorded, malformed, naming
-    /// another pid): the caller's older rule decides.
     NoRecord,
-    /// No running process holds the pid.
     Gone,
-    /// The process holding the pid has another start: it is not the
-    /// recorded one.
     Other,
-    /// The process holding the pid is the recorded one. On Windows the
-    /// value keeps it open, so its pid cannot pass to another process until
-    /// the value is dropped.
     Same(Held),
-    /// The process holding the pid could not be asked (access denied, an
-    /// unreadable `/proc`): the caller's older rule decides.
     Unreadable,
 }
 
-/// Judges the process now holding `pid` against `recorded_text`, the start
-/// recorded beside it.
 pub fn judge(pid: u32, recorded_text: Option<&str>) -> Verdict {
     let Some(want) = recorded(recorded_text, pid) else {
         return Verdict::NoRecord;
@@ -146,8 +91,6 @@ pub fn judge(pid: u32, recorded_text: Option<&str>) -> Verdict {
     }
 }
 
-/// `judge` for a pid as the database stores it. A value that is no `u32`
-/// cannot be named by any start, so it is `NoRecord`.
 pub fn judge_stored(pid: i64, recorded_text: Option<&str>) -> Verdict {
     match u32::try_from(pid) {
         Ok(pid) => judge(pid, recorded_text),
@@ -155,59 +98,32 @@ pub fn judge_stored(pid: i64, recorded_text: Option<&str>) -> Verdict {
     }
 }
 
-/// The process holding a pid right now.
 enum Now {
     Gone,
     Running(Start, Held),
     Unreadable,
 }
 
-/// The start of a child this process started and still holds (not yet
-/// waited for), so its pid cannot have passed to another process. `None`
-/// when it cannot be read.
 pub fn of_child(child: &Child) -> Option<Start> {
     imp::of_child(child)
 }
 
-/// This process's own start.
 pub fn of_self() -> Option<Start> {
     imp::of_self()
 }
 
-/// Linux: the start of whatever holds `pid` now, running or not; for a
-/// process this one did not start, the caller checks afterwards that the
-/// pid is still the one it meant (`linux::spawn_detached_started`).
 #[cfg(target_os = "linux")]
 pub fn of_pid(pid: u32) -> Option<Start> {
     imp::of_pid(pid)
 }
 
-// --- recording, and the test switches --------------------------------------------
-
-/// Which recorded process a start belongs to, for the test switches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// What dispatch, resume, review start and spec review start record for
-    /// the runner.
     Runner,
-    /// What the runner records for its worker.
     Worker,
-    /// A pipeline's background process, its verify step and its slot file.
     Pipeline,
 }
 
-/// The text to record for a just-started process of `kind`; `None` when its
-/// start could not be read (it is never guessed).
-///
-/// Debug builds read three test-only switches, each a comma-separated list
-/// of kinds (`runner`, `worker`, `pipeline`; see `parse_kinds`):
-/// `THOTH_TEST_NO_START` records none, as a thoth from before CANCEL-1;
-/// `THOTH_TEST_OTHER_PID_START` records one whose PID and TICKS are one
-/// higher, as when such a thoth wrote a new pid beside this version's start;
-/// `THOTH_TEST_WRONG_START` records one whose TICKS is one higher, so the
-/// recorded process looks gone while it keeps running under the same pid.
-/// Release builds never read them. For tests only; deliberately left out of
-/// the user documentation.
 pub fn record_text(kind: Kind, start: Option<Start>) -> Option<String> {
     let start = start?;
     #[cfg(debug_assertions)]
@@ -234,8 +150,6 @@ fn switched(kind: Kind, start: Start) -> Option<Start> {
     Some(start)
 }
 
-/// A test switch's list of kinds: comma-separated, blanks trimmed, unknown
-/// words ignored; no value or an empty one is an empty list.
 #[cfg_attr(not(debug_assertions), allow(dead_code))]
 pub fn parse_kinds(raw: Option<&str>) -> Vec<Kind> {
     raw.unwrap_or("")
@@ -249,11 +163,6 @@ pub fn parse_kinds(raw: Option<&str>) -> Vec<Kind> {
         .collect()
 }
 
-/// The file a pause switch names (`THOTH_TEST_RUNNER_PAUSE_FILE`,
-/// `THOTH_TEST_PIPELINE_PAUSE_FILE`): while it exists the runner or
-/// pipeline whose environment carries the switch writes no heartbeat. Debug
-/// builds only; a release build always returns `None`. For tests only;
-/// deliberately left out of the user documentation.
 pub fn test_pause_file(var: &str) -> Option<PathBuf> {
     #[cfg(debug_assertions)]
     {
@@ -266,8 +175,6 @@ pub fn test_pause_file(var: &str) -> Option<PathBuf> {
     }
 }
 
-// --- Linux ------------------------------------------------------------------------
-
 #[cfg(target_os = "linux")]
 pub use imp::Held;
 
@@ -277,11 +184,8 @@ mod imp {
     use std::process::Child;
     use std::sync::OnceLock;
 
-    /// Nothing to hold on Linux: the start is compared right before the
-    /// kill (the short window that leaves is a CANCEL-1 non-goal).
     pub struct Held;
 
-    /// The boot id, read once. `None` when it cannot be read.
     pub(super) fn boot_id() -> Option<String> {
         static BOOT: OnceLock<Option<String>> = OnceLock::new();
         BOOT.get_or_init(|| {
@@ -293,11 +197,6 @@ mod imp {
         .clone()
     }
 
-    /// Whether the process has exited (a zombie, or dead), and its start
-    /// time in clock ticks (field 22), from one `/proc/PID/stat` line. The
-    /// name field may hold spaces and parentheses, so the fields are read
-    /// after the last `)`: the first of them is field 3 (the state), so
-    /// field 22 is the twentieth.
     pub(super) fn parse_stat(text: &str) -> Option<(bool, u64)> {
         let rest = &text[text.rfind(')')? + 1..];
         let fields: Vec<&str> = rest.split_whitespace().collect();
@@ -310,7 +209,6 @@ mod imp {
         e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH)
     }
 
-    /// `Ok(None)`: no process holds `pid`.
     fn read(pid: u32) -> Result<Option<(bool, Start)>, String> {
         let text = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
             Ok(t) => t,
@@ -344,8 +242,6 @@ mod imp {
     }
 }
 
-// --- Windows ----------------------------------------------------------------------
-
 #[cfg(windows)]
 pub use imp::Held;
 
@@ -363,9 +259,6 @@ mod imp {
         PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     };
 
-    /// An open handle to the recorded process: while it is open the process
-    /// object stays, so its pid cannot pass to another process. Closed on
-    /// drop.
     pub struct Held(HANDLE);
 
     impl Drop for Held {
@@ -378,17 +271,21 @@ mod imp {
         }
     }
 
-    /// The creation time of the process behind `handle`, in FILETIME ticks.
     pub(super) fn creation_ticks(handle: HANDLE) -> Option<u64> {
         let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
         let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
         // SAFETY: the four out-pointers are valid FILETIMEs on this stack.
+        // `handle` is open for the whole call and has the query access
+        // GetProcessTimes needs: `now` passes the handle `open` returned with
+        // PROCESS_QUERY_LIMITED_INFORMATION and keeps it open in `Held` until
+        // `now` returns; `of_child` passes the handle owned by the `Child` it
+        // borrows, which CreateProcess opened with full access; `of_self`
+        // passes the current-process pseudo-handle, which is always valid and
+        // has full access. The call writes only into the four FILETIMEs.
         let ok = unsafe { GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) };
         (ok != 0).then(|| (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
     }
 
-    /// Opens `pid` for the query (and, when allowed, the wait) this needs.
-    /// `Ok(None)`: no process holds `pid`.
     fn open(pid: u32) -> Result<Option<(HANDLE, bool)>, String> {
         for (access, can_wait) in [
             (PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, true),
@@ -399,7 +296,8 @@ mod imp {
             if !h.is_null() {
                 return Ok(Some((h, can_wait)));
             }
-            // SAFETY: read right after the failed call.
+            // SAFETY: read right after the failed call. GetLastError takes no
+            // arguments and only reads this thread's last-error value.
             let err = unsafe { GetLastError() };
             if err == ERROR_INVALID_PARAMETER {
                 return Ok(None);
@@ -414,15 +312,20 @@ mod imp {
         Ok(None)
     }
 
-    /// Whether the process behind `h` is still running (not merely kept by
-    /// an open handle after it exited).
     fn running(h: HANDLE, can_wait: bool) -> bool {
         if can_wait {
-            // SAFETY: a zero timeout only polls the handle's state.
+            // SAFETY: a zero timeout only polls the handle's state. `h` is the
+            // process handle `open` returned to `now`, whose `Held` keeps it
+            // open until `now` returns, and `can_wait` is true only when
+            // `open` succeeded with PROCESS_SYNCHRONIZE, the access
+            // WaitForSingleObject needs.
             return unsafe { WaitForSingleObject(h, 0) } == WAIT_TIMEOUT;
         }
         let mut code: u32 = 0;
-        // SAFETY: `code` is a valid out-pointer.
+        // SAFETY: `code` is a valid out-pointer. `h` is the process handle
+        // `open` returned to `now` with PROCESS_QUERY_LIMITED_INFORMATION, the
+        // access GetExitCodeProcess needs, and `now`'s `Held` keeps it open
+        // until `now` returns.
         let ok = unsafe { GetExitCodeProcess(h, &mut code) };
         ok != 0 && code == STILL_ACTIVE as u32
     }
@@ -455,13 +358,11 @@ mod imp {
     }
 }
 
-// AC9: the process:: group runs one test at a time (`--test-threads=1`).
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::process::{Command, Stdio};
 
-    /// A child that runs for half a minute unless killed.
     fn sleeper() -> Child {
         #[cfg(windows)]
         let mut c = Command::new("ping");
@@ -474,7 +375,6 @@ mod tests {
         c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn a sleeper")
     }
 
-    /// A well-formed text of this platform for `pid`.
     fn here(pid: u32) -> String {
         if cfg!(windows) {
             format!("{pid}@windows:133")
@@ -489,8 +389,6 @@ mod tests {
         let second = of_self().expect("this process's start, again");
         assert_eq!(first.text(), second.text());
         assert_eq!(first.pid, std::process::id());
-        // the same as another process reading it by pid, which is how it is
-        // judged later
         assert!(matches!(judge(first.pid, Some(&first.text())), Verdict::Same(_)));
         let off = Start::parse(&first.text()).unwrap().one_tick_later();
         assert!(matches!(judge(first.pid, Some(&off.text())), Verdict::Other));
@@ -531,14 +429,12 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn field_22_is_read_after_the_last_paren_and_the_boot_id_is_part_of_the_text() {
-        // fields 4 to 21 carry their own number, field 22 is the start
         let middle: Vec<String> = (4..=21).map(|n| n.to_string()).collect();
         let middle = middle.join(" ");
         let line = format!("4242 (a b) c)) S {middle} 987654 23 24");
         assert_eq!(imp::parse_stat(&line), Some((false, 987654)));
         let zombie = format!("4242 (x) Z {middle} 55 23");
         assert_eq!(imp::parse_stat(&zombie), Some((true, 55)));
-        // shorter than 22 fields, or no name field at all
         assert_eq!(imp::parse_stat("42 (sleep) S 7 42 42 0 -1"), None);
         assert_eq!(imp::parse_stat("garbage"), None);
 
@@ -574,11 +470,9 @@ mod tests {
             assert_eq!(Start::parse(bad), None, "{bad:?}");
             assert_eq!(recorded(Some(bad), 42), None, "{bad:?}");
         }
-        // the other platform's form parses, but never counts here
         let other = if cfg!(windows) { "42@linux:b:1" } else { "42@windows:1" };
         assert!(Start::parse(other).is_some());
         assert_eq!(recorded(Some(other), 42), None);
-        // and a start that does not count leaves the pid to the older rule
         let me = std::process::id();
         assert!(matches!(judge(me, Some(&here(me + 1))), Verdict::NoRecord));
         assert!(matches!(judge(me, Some("not a start")), Verdict::NoRecord));

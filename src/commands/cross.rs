@@ -1,46 +1,27 @@
-//! CROSS-1: `recommend`'s cross table. Each account gets the models it can
-//! run now (what `thoth models` lists, minus the ones a run proved
-//! unavailable); each model gets the rows of the three filtered tables whose
-//! name is one of the model's own names, and Thoth's own usage of that
-//! account and model. A name that matches nothing leaves the cell null and is
-//! listed in `unmatched`: no prefix, similarity or alias table, no guessing
-//! (the user, 2026-10-21), and nothing here picks (RJ-1).
-
 use crate::commands::models::{self, Listed};
 use crate::commands::own_usage::Row;
 use crate::lang::{self, Lang};
 use serde_json::{json, Map, Value};
 
-/// The three tables in the order a model row and `missing` list them, with
-/// the key of each table row's name.
 pub(crate) const TABLES: [(&str, &str); 3] = [
     ("agent_arena", "model_name"),
     ("artificial_analysis", "name"),
     ("ai_stupid_level", "name"),
 ];
 
-/// The usage row keys that the cross table already says (the account and the
-/// model) or that belong to the account, not the row.
 const USAGE_DROPPED: [&str; 5] = ["profile", "model", "plan", "plan_label", "shared"];
 
-/// A name's normalized base and the effort word of its trailing parenthesis,
-/// read the way the tables read their rows' `effort`.
 fn parts(name: &str) -> (String, Option<String>) {
     let (base, effort) = models::aa_name_parts(name);
     (models::normalized(base), effort)
 }
 
-/// Whether one of an account's names for a model is a table row's name: the
-/// same normalized base, and the same effort when the own name has one.
 pub(crate) fn name_matches(own: &str, row: &str) -> bool {
     let (own_base, own_effort) = parts(own);
     let (row_base, row_effort) = parts(row);
     !own_base.is_empty() && own_base == row_base && (own_effort.is_none() || own_effort == row_effort)
 }
 
-/// A model's own names: for claude-code the `score_name` (none until the
-/// alias has run once); for codex and antigravity the slug and the display
-/// name (one when they are the same or there is no display name).
 pub(crate) fn names(harness: &str, model: &str, display_name: &str, score_name: Option<&str>) -> Vec<String> {
     match harness {
         crate::adapter::HARNESS_CLAUDE_CODE => score_name.map(|n| vec![n.to_string()]).unwrap_or_default(),
@@ -55,9 +36,6 @@ pub(crate) fn names(harness: &str, model: &str, display_name: &str, score_name: 
     }
 }
 
-/// The rows of one table (`--tables`' rows, in their order) that one of
-/// `names` matches, each once; Agent Arena's without `organization`. Null when
-/// none does.
 pub(crate) fn cell(names: &[String], table: &str, name_key: &str, rows: &[Value]) -> Value {
     let hits: Vec<Value> = rows
         .iter()
@@ -83,7 +61,6 @@ pub(crate) fn cell(names: &[String], table: &str, name_key: &str, rows: &[Value]
     }
 }
 
-/// One usage row as a model row carries it.
 fn usage_json(row: &Row) -> Value {
     let mut value = row.json();
     if let Some(object) = value.as_object_mut() {
@@ -94,7 +71,6 @@ fn usage_json(row: &Row) -> Value {
     value
 }
 
-/// One account's facts for the cross table.
 pub(crate) struct Account<'a> {
     pub(crate) profile_id: &'a str,
     pub(crate) harness: &'a str,
@@ -106,9 +82,6 @@ pub(crate) struct Account<'a> {
     pub(crate) listed: Vec<Listed>,
 }
 
-/// The keys CROSS-1 adds to a candidate, and the account's `unmatched`
-/// entries. `tables` is the `--tables` object (always built: it is the pool
-/// the cells are taken from); `usage` is every usage row of the role.
 pub(crate) fn account(a: Account, tables: &Value, usage: &[Row]) -> (Map<String, Value>, Vec<Value>) {
     let empty = Vec::new();
     let table_rows = |key: &str| tables.pointer(&format!("/{key}/rows")).and_then(Value::as_array).unwrap_or(&empty);
@@ -127,8 +100,6 @@ pub(crate) fn account(a: Account, tables: &Value, usage: &[Row]) -> (Map<String,
         let mut row = Map::new();
         row.insert("model".into(), json!(m.model));
         row.insert("names".into(), json!(own));
-        // AGY-1 (second part): agy refused `--effort` for it on this
-        // profile; the model stays listed and eligible.
         row.insert("no_effort".into(), m.no_effort.as_ref().map_or(Value::Null, crate::model_list::NoEffort::json));
         let mut missing = Vec::new();
         for (table, name_key) in TABLES {
@@ -153,8 +124,6 @@ pub(crate) fn account(a: Account, tables: &Value, usage: &[Row]) -> (Map<String,
         }
         models_out.push(Value::Object(row));
     }
-    // The account's usage rows of models not in `models` now, grouped by
-    // model in the rows' order, so every row is sent exactly once.
     let mut other: Vec<(String, Vec<Value>)> = Vec::new();
     for r in usage.iter().filter(|r| r.profile == a.profile_id && !in_list.contains(&r.model.as_str())) {
         match other.iter_mut().find(|(model, _)| *model == r.model) {
@@ -177,16 +146,10 @@ pub(crate) fn account(a: Account, tables: &Value, usage: &[Row]) -> (Map<String,
     (out, unmatched)
 }
 
-// --- the human output -----------------------------------------------------------------------
-
-/// Display width: an ASCII character is one column, any other two.
 fn width(s: &str) -> usize {
     s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
 }
 
-/// Rows of cells (the first is the header) as lines: two spaces of indent,
-/// every column as wide as its widest cell, two spaces between columns, the
-/// last column not padded.
 pub(crate) fn layout(rows: &[Vec<String>]) -> Vec<String> {
     let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
     let widths: Vec<usize> = (0..columns)
@@ -206,8 +169,6 @@ pub(crate) fn layout(rows: &[Vec<String>]) -> Vec<String> {
         .collect()
 }
 
-/// A JSON number as its value reads: `70.0` is `70`; null or not a number is
-/// `-`.
 fn number(v: &Value) -> String {
     if let Some(i) = v.as_i64() {
         i.to_string()
@@ -218,7 +179,6 @@ fn number(v: &Value) -> String {
     }
 }
 
-/// ` (EFFORT)` of a cell's first row and ` +N` for the other rows.
 fn effort_and_more(first: &Value, rows: &[Value], with_effort: bool) -> String {
     let mut s = String::new();
     if with_effort {
@@ -259,8 +219,6 @@ fn score_cell(table: &str, cell: &Value, no_data: &str) -> String {
     }
 }
 
-/// The three usage columns from the row with the most runs (the first of a
-/// tie).
 fn usage_cells(usage: &[Value], no_data: &str) -> [String; 3] {
     let Some(row) = usage
         .iter()
@@ -292,7 +250,6 @@ fn usage_cells(usage: &[Value], no_data: &str) -> [String; 3] {
     [tokens, quota, left]
 }
 
-/// One window as the first line lists it.
 fn window_text(w: &Value) -> String {
     let name = w["name"].as_str().unwrap_or("");
     let label = match w["group"].as_str() {
@@ -306,8 +263,6 @@ fn window_text(w: &Value) -> String {
     format!("{label} {}% used, {resets}", number(&w["used_percent"]))
 }
 
-/// The name a candidate's block starts with: the plan bracket, with
-/// `shared` added when the account is marked shared.
 fn account_name(c: &Value) -> String {
     let id = c["profile_id"].as_str().unwrap_or("");
     let label = c["plan_label"].as_str();
@@ -319,8 +274,6 @@ fn account_name(c: &Value) -> String {
     crate::plan_label::named(id, bracket.as_deref(), Lang::En)
 }
 
-/// One candidate's block of the human output, from its `--json` object and
-/// the top-level `unmatched`.
 pub(crate) fn human_block(c: &Value, unmatched: &[Value], lang: Lang) -> Vec<String> {
     let no_data = lang::text(lang, "recommend.no_data");
     let empty = Vec::new();
@@ -453,7 +406,6 @@ mod tests {
         assert_eq!(parts("Claude Sonnet 5 (Thinking)"), ("claude-sonnet-5".to_string(), None));
         assert_eq!(parts("Gemini (preview) 3 (xhigh effort)"), ("gemini-preview-3".to_string(), Some("xhigh".to_string())));
         assert_eq!(parts("gemini-3.8-flash"), ("gemini-3-8-flash".to_string(), None));
-        // a parenthesis that is not at the end stays in the base
         assert_eq!(parts("Sol (Max) beta"), ("sol-max-beta".to_string(), None));
     }
 

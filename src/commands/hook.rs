@@ -1,41 +1,15 @@
-//! `thoth hook` — the out-of-band evidence receiver (v6 §2.2, brief §3).
-//!
-//! Claude Code invokes this once per `Bash` `PreToolUse` / `PostToolUse` /
-//! `PostToolUseFailure` with the event payload on stdin. Four hard rules, all
-//! of them Global Constraints:
-//!
-//! * **exit 0, always.** A non-zero hook can change what the worker sees; the
-//!   control plane's bookkeeping must never be able to do that.
-//! * **never print to stdout.** Claude Code parses a hook's stdout as
-//!   `hookSpecificOutput`; anything printed here would be interpreted as a
-//!   decision about the tool call.
-//! * **never open a database.** This runs on the worker's critical path, once
-//!   per shell command. The runner is the single writer (v6 §10.3); this
-//!   process only appends to a file.
-//! * **no network.** Same reason.
-//!
-//! Target cost is well under 50 ms: one JSON parse, one file append, and - only
-//! when the payload carries a `persistedOutputPath` - one streamed file copy.
-
 use crate::evidence::HookBlob;
 use crate::ids;
 use anyhow::{Context, Result};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-/// brief §3 / Open question 8: an inbox line may not exceed 8 MiB. Only an
-/// inline `stdout` can get near that, and when it does the full bytes are in
-/// the blob anyway.
 pub const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 
 pub const HOOKS_FILE: &str = "hooks.jsonl";
 pub const ERRORS_FILE: &str = "hook-errors.log";
 pub const BLOBS_DIR: &str = "blobs";
 
-/// The hook's only diagnostic channel: stdout belongs to Claude Code and a
-/// detached runner has no stderr a human will ever read, so anything worth
-/// saying goes into a file beside the inbox. Never fails loudly — a logging
-/// failure must not compound whatever it was reporting.
 pub fn log_hook_error(inbox_dir: &Path, msg: &str) {
     if std::fs::create_dir_all(inbox_dir).is_err() {
         return;
@@ -49,9 +23,6 @@ pub fn log_hook_error(inbox_dir: &Path, msg: &str) {
     }
 }
 
-/// Serializes one inbox record: `{received_at, event, payload}` plus `blob`
-/// when a persisted output was copied, plus `truncated_by_hook` when the 8 MiB
-/// cap fired.
 pub fn record_line(
     received_at: &str,
     event: &str,
@@ -90,7 +61,6 @@ pub fn record_line(
     build(trimmed, true).to_string()
 }
 
-/// The whole receiver, minus the environment and stdin so a test can drive it.
 pub fn process_payload(raw: &str, inbox_dir: &Path, received_at: &str) -> Result<()> {
     std::fs::create_dir_all(inbox_dir)
         .with_context(|| format!("creating {}", inbox_dir.display()))?;
@@ -101,9 +71,6 @@ pub fn process_payload(raw: &str, inbox_dir: &Path, received_at: &str) -> Result
         .unwrap_or("unknown")
         .to_string();
 
-    // brief §3 and Phase 0 02-evidence-capture.md:53: the persisted output file
-    // belongs to Claude Code's session lifecycle, so it has to be copied *now*.
-    // Reading it a second later is not guaranteed to work.
     let mut blob: Option<HookBlob> = None;
     if let Some(p) = payload["tool_response"]["persistedOutputPath"].as_str() {
         let src = PathBuf::from(p);
@@ -136,9 +103,6 @@ pub fn process_payload(raw: &str, inbox_dir: &Path, received_at: &str) -> Result
         .append(true)
         .open(&target)
         .with_context(|| format!("opening {}", target.display()))?;
-    // One `write_all` for the record *and* its newline. The runner's tailer
-    // only consumes up to the last '\n' it can see, so a concurrent read can
-    // never observe half a record.
     let mut bytes = line.into_bytes();
     bytes.push(b'\n');
     f.write_all(&bytes)
@@ -146,11 +110,7 @@ pub fn process_payload(raw: &str, inbox_dir: &Path, received_at: &str) -> Result
     Ok(())
 }
 
-/// The subcommand. Returns 0 unconditionally; see the module doc.
 pub fn run() -> i32 {
-    // Read bytes, not a `String`: a payload carries arbitrary command output,
-    // and `read_to_string` would reject the whole thing over one bad byte (the
-    // same lesson as the runner's stdout reader).
     let mut buf: Vec<u8> = Vec::new();
     if std::io::stdin().read_to_end(&mut buf).is_err() {
         return 0;
@@ -159,7 +119,6 @@ pub fn run() -> i32 {
 
     let inbox = match std::env::var("THOTH_INBOX_DIR") {
         Ok(v) if !v.trim().is_empty() => PathBuf::from(v),
-        // Without an inbox there is nowhere to write and nowhere to complain.
         _ => return 0,
     };
     if std::env::var("THOTH_RUN_ID")
@@ -242,15 +201,9 @@ mod tests {
         assert_eq!(rows[3]["event"], "PostToolUseFailure");
         assert_eq!(rows[3]["payload"]["error"], "Exit code 3\noops-stderr");
 
-        // The payload is passed through byte-for-byte; the hook adds fields
-        // beside it and never edits it (unless the 8 MiB cap fires).
         let original: serde_json::Value = serde_json::from_str(lines(SAMPLE)[3]).unwrap();
         assert_eq!(rows[3]["payload"], original);
 
-        // Line 6 names a `persistedOutputPath` that no longer exists (Claude
-        // Code owns that file's lifetime and the Phase 0 session is long
-        // gone), so no blob is created and the fallback is recorded instead of
-        // the hook failing.
         assert!(rows[5].get("blob").is_none());
         assert!(inbox.join(ERRORS_FILE).is_file());
         let err = std::fs::read_to_string(inbox.join(ERRORS_FILE)).unwrap();
@@ -315,7 +268,6 @@ mod tests {
         assert_eq!(v["payload"]["tool_response"]["stdout"], "");
         assert_eq!(v["payload"]["tool_response"]["stderr"], "");
 
-        // a small line keeps everything and carries no flag
         let small = serde_json::json!({"hook_event_name": "PostToolUse", "tool_response": {"stdout": "ok"}});
         let line = record_line("2026-09-16T00:00:00Z", "PostToolUse", small, None);
         let v: serde_json::Value = serde_json::from_str(&line).unwrap();
@@ -344,9 +296,6 @@ mod tests {
 
     #[test]
     fn an_unwritable_inbox_dir_fails_process_payload_and_never_panics_when_logging() {
-        // A plain file sitting where the inbox directory would go: `create_dir_all`
-        // cannot turn a file into a directory, so this stands in for a permission
-        // failure without needing platform-specific ACL manipulation.
         let dir = tempfile::tempdir().unwrap();
         let blocked = dir.path().join("blocked-inbox");
         std::fs::write(&blocked, b"not a directory").unwrap();
@@ -362,8 +311,6 @@ mod tests {
             "got: {err:#}"
         );
 
-        // Global Constraint: logging the failure must itself never panic, even
-        // though it will fail to create the very same directory.
         log_hook_error(&blocked, "should be swallowed, not panic");
         assert!(
             !blocked.join(ERRORS_FILE).exists(),
@@ -383,7 +330,6 @@ mod tests {
             "a rejected payload must not append a line"
         );
 
-        // and the caller's own logging path works on the same directory
         log_hook_error(&inbox, "something went wrong");
         let text = std::fs::read_to_string(inbox.join(ERRORS_FILE)).unwrap();
         assert!(text.contains("something went wrong"));

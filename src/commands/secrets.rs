@@ -1,15 +1,3 @@
-//! The two score API keys, kept by Thoth itself in `$THOTH_HOME/secrets.json`
-//! (config-scope G5). The file is separate from config.json so that "never
-//! displayed" rests on one rule: nothing reads this file except the
-//! functions here and `settings::secret`, and they hand the content only to
-//! `secrets.json` itself and to curl's stdin. A value is never taken from the
-//! command line; `thoth config set-secret` reads it from a hidden terminal
-//! prompt or from stdin.
-//!
-//! The registry entry of each key and the precedence rule (environment
-//! variable, then this file, then unset) stay in `settings`; this module owns
-//! the file and the terminal.
-
 use crate::commands::settings::{Kind, Loaded, Setting, REGISTRY};
 use crate::config::Paths;
 use anyhow::{bail, Context, Result};
@@ -20,16 +8,12 @@ use std::path::{Path, PathBuf};
 
 pub(crate) const FILE_NAME: &str = "secrets.json";
 
-/// The longest value accepted; real keys are far shorter.
 const MAX_VALUE_BYTES: usize = 1024;
 
 pub(crate) fn path_in(home: &Path) -> PathBuf {
     home.join(FILE_NAME)
 }
 
-/// Reads `home/secrets.json`; prints nothing and does not look at
-/// THOTH_RUN_ID (the caller decides whether a run may read it). `problem`
-/// never carries any part of the file's content.
 pub(crate) fn load_secrets(home: &Path) -> Loaded {
     let path = path_in(home);
     let text = match fs::read_to_string(&path) {
@@ -46,13 +30,10 @@ pub(crate) fn load_secrets(home: &Path) -> Loaded {
     }
 }
 
-/// The key a secret is stored under in secrets.json: its environment
-/// variable's name in ASCII lower case.
 pub(crate) fn secret_stored_name(s: &Setting) -> String {
     s.env.unwrap_or_default().to_ascii_lowercase()
 }
 
-/// Every stored name secrets.json may hold.
 pub(crate) fn secret_keys() -> Vec<String> {
     REGISTRY
         .iter()
@@ -61,9 +42,6 @@ pub(crate) fn secret_keys() -> Vec<String> {
         .collect()
 }
 
-/// Whether only the owner can read `path`: Unix mode bits only. `None` when
-/// the file does not exist, and always on Windows (the file inherits the
-/// state directory's ACL, which is not inspected).
 pub(crate) fn private(path: &Path) -> Option<bool> {
     #[cfg(unix)]
     {
@@ -77,9 +55,6 @@ pub(crate) fn private(path: &Path) -> Option<bool> {
     }
 }
 
-/// What `config list` and `doctor` say about the file, without touching it
-/// beyond reading. While THOTH_RUN_ID is set the file is not opened at all:
-/// only its existence and mode are reported.
 pub(crate) struct Report {
     pub(crate) path: PathBuf,
     pub(crate) exists: bool,
@@ -104,7 +79,6 @@ impl Report {
         Report { exists: loaded.exists, path, read, loaded: Some(loaded), unknown_keys: Some(unknown), private }
     }
 
-    /// The stored keys, empty when the file is unusable or not read.
     pub(crate) fn map(&self) -> Map<String, Value> {
         self.loaded.as_ref().map(|l| l.map.clone()).unwrap_or_default()
     }
@@ -117,7 +91,6 @@ impl Report {
         self.loaded.as_ref().and_then(|l| l.problem.as_deref())
     }
 
-    /// `exists` and `!ok`.
     pub(crate) fn broken(&self) -> bool {
         self.exists && self.ok() == Some(false)
     }
@@ -137,9 +110,6 @@ impl Report {
         v
     }
 
-    /// The warning lines `config list` prints after `elsewhere`; while
-    /// THOTH_RUN_ID is set, only the note that the file is not read (its mode
-    /// stays in the JSON).
     pub(crate) fn warnings(&self) -> Vec<String> {
         let path = self.path.display();
         if !self.read {
@@ -156,7 +126,6 @@ impl Report {
             lines.push(format!("warning: {path} has unknown keys: {} (ignored)", unknown.join(", ")));
         }
         if self.private == Some(false) {
-            // SMALL-20: the command names the path by doctor's quoting rule.
             let quoted = crate::commands::doctor::chmod_path(&path.to_string());
             lines.push(format!("warning: {path} is readable by other users; run chmod 600 {quoted}"));
         }
@@ -164,11 +133,6 @@ impl Report {
     }
 }
 
-/// Stores (`Some`) or removes (`None`) one key of secrets.json atomically,
-/// keeping every other key; returns whether the key was a non-blank string
-/// before (the same rule `settings::secret` reads with). The file is created
-/// readable by its owner only on Unix; on Windows it inherits the state
-/// directory's ACL. No message carries the value.
 pub(crate) fn write_secret(paths: &Paths, stored: &str, value: Option<&str>) -> Result<bool> {
     let path = path_in(&paths.home);
     let mut object = match fs::read_to_string(&path) {
@@ -200,9 +164,6 @@ pub(crate) fn write_secret(paths: &Paths, stored: &str, value: Option<&str>) -> 
     Ok(previous)
 }
 
-/// Writes `object` to `temp` (created exclusively, mode 0600 on Unix) and
-/// renames it over `path`; afterwards the final file's mode is set to 0600
-/// too, which repairs an older file with a wider mode.
 fn replace_file(temp: &Path, path: &Path, object: &Map<String, Value>) -> Result<()> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -230,8 +191,6 @@ fn replace_file(temp: &Path, path: &Path, object: &Map<String, Value>) -> Result
     Ok(())
 }
 
-/// Checks a typed or piped value and returns it without its one trailing
-/// line ending. Every message names the key, never the input.
 pub(crate) fn validate_secret_value(key: &str, raw: &str) -> Result<String> {
     let value = raw
         .strip_suffix("\r\n")
@@ -249,8 +208,6 @@ pub(crate) fn validate_secret_value(key: &str, raw: &str) -> Result<String> {
     Ok(value.to_string())
 }
 
-/// The value from a non-terminal stdin: the whole input, which must be
-/// exactly one line.
 pub(crate) fn read_secret_from(key: &str, mut input: impl Read) -> Result<String> {
     let mut raw = String::new();
     input
@@ -266,8 +223,6 @@ pub(crate) fn read_secret_from(key: &str, mut input: impl Read) -> Result<String
     validate_secret_value(key, &raw)
 }
 
-/// The value for `key` (environment variable `var`): typed at a hidden
-/// prompt when stdin is a terminal, else read from stdin.
 pub(crate) fn read_secret_value(key: &str, var: &str) -> Result<String> {
     let stdin = std::io::stdin();
     if !stdin.is_terminal() {
@@ -291,9 +246,6 @@ pub(crate) fn read_secret_value(key: &str, var: &str) -> Result<String> {
     validate_secret_value(key, &line)
 }
 
-/// Echo switched off on stdin for as long as this value lives; the previous
-/// mode comes back on drop, so a failed read or a refused value restores it
-/// too. Ctrl+C during the prompt skips the drop (a known limitation).
 #[cfg(target_os = "linux")]
 struct HiddenInput {
     original: libc::termios,
@@ -351,7 +303,10 @@ impl HiddenInput {
         let mut original = 0u32;
         // SAFETY: `original` is a live u32 the call writes into; a non-console
         // stdin (a pipe, or mintty's pty) makes the call fail, which is
-        // reported rather than ignored.
+        // reported rather than ignored. `handle` is the standard input handle
+        // GetStdHandle returned above, checked to be neither null nor
+        // INVALID_HANDLE_VALUE; this process keeps it open and nothing here
+        // closes it.
         if unsafe { GetConsoleMode(handle, &mut original) } == 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -400,9 +355,6 @@ mod tests {
     #[test]
     fn secret_prefers_env_then_file_and_ignores_the_file_in_a_run() {
         let _guard = crate::ENV_LOCK.lock().unwrap();
-        // The host may carry real keys in its environment: clear both before
-        // anything reads them, put them back at the end, and assert without
-        // printing what `secret` returned.
         let names = ["AISTUPIDLEVEL_API_KEY", "ARTIFICIALANALYSIS_API_KEY", "THOTH_RUN_ID"];
         let saved: Vec<_> = names.iter().map(|k| (*k, std::env::var_os(k))).collect();
         for name in names {
@@ -525,11 +477,6 @@ mod tests {
 
     #[test]
     fn the_parsed_command_line_cannot_be_printed_with_debug() {
-        // `config set-secret` keeps what follows KEY (and KEY itself, where a
-        // key may be pasted by mistake) in the parsed command line, so `Cli`,
-        // `Command` and `ConfigAction` have no Debug that could print it.
-        // Method lookup takes `Probe<T>`'s `is_debug` when T is Debug and
-        // falls back to the one on `&Probe<T>` otherwise.
         use std::marker::PhantomData;
         struct Probe<T>(PhantomData<T>);
         trait IsDebug {

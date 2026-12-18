@@ -1,7 +1,3 @@
-//! Data-layer access to the `checks` and `check_approvals` tables.
-//!
-//! `crate::checks` re-exports the public functions to preserve existing paths.
-
 use crate::checks::{Approval, Check, Fingerprint};
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -27,8 +23,6 @@ fn row_to_check(r: &rusqlite::Row<'_>) -> rusqlite::Result<Check> {
     })
 }
 
-/// The `scope` column, or a literal NULL on a table older than v7 that has
-/// not been migrated yet (`thoth doctor` reads state.db without migrating).
 fn scope_col(conn: &Connection) -> Result<&'static str> {
     Ok(if crate::db::migrations::column_exists(conn, "checks", "scope")? {
         "scope"
@@ -37,9 +31,6 @@ fn scope_col(conn: &Connection) -> Result<&'static str> {
     })
 }
 
-/// The `exe_pin` column, or the literal `'hash'` on a v3 table that has not
-/// been migrated yet (`thoth doctor` and `thoth setup` read state.db without
-/// migrating it).
 fn exe_pin_col(conn: &Connection) -> Result<&'static str> {
     Ok(if crate::db::migrations::column_exists(conn, "checks", "exe_pin")? {
         "exe_pin"
@@ -66,8 +57,6 @@ pub fn list_checks(conn: &Connection) -> Result<Vec<Check>> {
     Ok(rows)
 }
 
-/// Whether `check_approvals` exists (state.db v6); `thoth doctor` and `thoth
-/// setup` read an older state.db without migrating it.
 fn approvals_table(conn: &Connection) -> Result<bool> {
     let n: i64 = conn.query_row(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='check_approvals'",
@@ -77,8 +66,6 @@ fn approvals_table(conn: &Connection) -> Result<bool> {
     Ok(n > 0)
 }
 
-/// Every approval of `check_id`, newest first. Without `check_approvals`,
-/// the `checks` row's own approval (if any) as one `migrated` approval.
 pub fn approvals(conn: &Connection, check_id: &str) -> Result<Vec<Approval>> {
     if !approvals_table(conn)? {
         let row = get_check(conn, check_id)?;
@@ -115,8 +102,6 @@ pub fn approvals(conn: &Connection, check_id: &str) -> Result<Vec<Approval>> {
     Ok(rows)
 }
 
-/// Adds one approval of `check_id` and copies it into the `checks` row's
-/// `approved_*` columns, which always hold the newest one.
 pub fn record_approval(
     conn: &Connection,
     check_id: &str,
@@ -141,7 +126,6 @@ pub fn record_approval(
     Ok(())
 }
 
-/// Forgets every approval of `check_id`.
 fn clear_approvals(conn: &Connection, check_id: &str) -> Result<()> {
     if approvals_table(conn)? {
         conn.execute("DELETE FROM check_approvals WHERE check_id = ?1", [check_id])?;
@@ -149,8 +133,6 @@ fn clear_approvals(conn: &Connection, check_id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Inserts, or replaces the whole row - which also forgets every approval,
-/// even when the new definition is identical.
 pub fn put_check(conn: &Connection, c: &Check) -> Result<()> {
     clear_approvals(conn, &c.check_id)?;
     conn.execute(
@@ -170,7 +152,6 @@ pub fn put_check(conn: &Connection, c: &Check) -> Result<()> {
     Ok(())
 }
 
-/// Deletes the row and every approval of it.
 pub fn delete_check(conn: &Connection, id: &str) -> Result<bool> {
     clear_approvals(conn, id)?;
     Ok(conn.execute("DELETE FROM checks WHERE check_id = ?1", [id])? > 0)

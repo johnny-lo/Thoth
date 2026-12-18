@@ -1,6 +1,3 @@
-//! LESS-3 (H6): `thoth spec lint`, the same lint run first by `task create`,
-//! `task update-spec` and `spec review start`, and the MCP `thoth_spec_lint`.
-
 mod common;
 
 use common::Fixture;
@@ -10,7 +7,6 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-/// Every rule the lint has, each once: four errors, five warnings.
 fn bad() -> Value {
     json!({
         "goal": "lint fixture",
@@ -34,7 +30,6 @@ fn json_of(out: &[u8]) -> Value {
     serde_json::from_str(String::from_utf8_lossy(out).trim()).unwrap()
 }
 
-/// init, check c1 in the catalogue, and `src/present.rs` in the main tree.
 fn lint_fixture() -> Fixture {
     let f = common::fixture();
     f.cmd().arg("init").assert().success();
@@ -121,7 +116,6 @@ fn spec_lint_a_clean_spec_has_no_problems() {
     let out = f.cmd().args(["spec", "lint"]).arg(&file).assert().code(0).get_output().clone();
     assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "no problems found");
 
-    // a file that cannot be read fails the way task create does
     let missing = f.home_path().join("nope.json");
     let err = f.cmd().args(["spec", "lint"]).arg(&missing).assert().code(1).get_output().stderr.clone();
     assert!(String::from_utf8(err).unwrap().contains("reading spec"));
@@ -154,7 +148,6 @@ fn spec_lint_gates_task_create_and_update_spec() {
     assert_eq!(lint_lines.len(), 1, "{}", v["warnings"]);
     assert!(lint_lines[0].starts_with("spec lint: line_number"), "{}", lint_lines[0]);
 
-    // without --json the warning goes to stderr
     let out = f.cmd().args(["task", "create", "-f"]).arg(&warn_file).assert().success().get_output().clone();
     assert!(String::from_utf8(out.stderr).unwrap().contains("warning: spec lint: line_number"));
 

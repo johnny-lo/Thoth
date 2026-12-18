@@ -1,7 +1,3 @@
-//! DOC-1: a docs, research or review task is closed with `task accept`, and
-//! `task result` shows what its worker delivered. Always the fake claude and a
-//! temporary THOTH_HOME.
-
 mod common;
 
 use common::Fixture;
@@ -23,15 +19,11 @@ fn setup() -> Fixture {
     f
 }
 
-/// Creates a task of `task_type`, dispatches the fake's `ok` scenario and
-/// waits for `in_review`. Returns (task_id, run_id).
 fn delivered(f: &Fixture, task_type: &str) -> (String, String) {
     let (task_id, _) = f.create_task(&spec(task_type));
     let d = f.dispatch(&task_id, "claude-b", "ok", &[]);
     let run_id = d["run_id"].as_str().unwrap().to_string();
     f.wait_for_task_status(&task_id, &["in_review"], 120);
-    // The runner settles the run before it writes the task status; wait for
-    // the run row too, so nothing below races a live run.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while run_status(f, &run_id) != "completed" {
         assert!(std::time::Instant::now() < deadline, "run {run_id} never completed");
@@ -47,7 +39,6 @@ fn json_ok(f: &Fixture, args: &[&str]) -> Value {
     serde_json::from_slice(&out).expect("valid json")
 }
 
-/// Runs a command that must exit 1 and returns its stderr.
 fn refused(f: &Fixture, args: &[&str]) -> String {
     let out = f.cmd().args(args).assert().code(1).get_output().clone();
     String::from_utf8_lossy(&out.stderr).to_string()
@@ -77,8 +68,6 @@ fn review_rows(f: &Fixture) -> i64 {
         .unwrap()
 }
 
-/// (a) the whole path: read the delivery, accept it, and every entry that
-/// would start more work or record a decision refuses afterwards.
 #[test]
 fn a_docs_task_is_read_accepted_and_then_closed_to_everything() {
     let f = setup();
@@ -104,7 +93,6 @@ fn a_docs_task_is_read_accepted_and_then_closed_to_everything() {
     assert_eq!(r["claims"][0]["evidence"], serde_json::json!([]));
     let candidate = r["candidate_commit"].clone();
 
-    // The human form: the summary under `summary:` and one line per claim.
     let mut c = f.cmd();
     c.args(["task", "result", &task_id]);
     let text = String::from_utf8(f.run_ok(c, "task result")).unwrap();
@@ -156,12 +144,10 @@ fn a_docs_task_is_read_accepted_and_then_closed_to_everything() {
         "{all}"
     );
 
-    // Still readable after the task is closed.
     let again = json_ok(&f, &["task", "result", &task_id, "--json"]);
     assert_eq!(again["summary"], SUMMARY);
     assert_eq!(again["task_status"], "accepted");
 
-    // Nothing that starts work or records a decision takes it any more.
     let spec_file = f.home_path().join("new-spec.json");
     fs::write(&spec_file, spec("docs")).unwrap();
     let pass_doc = {
@@ -196,7 +182,6 @@ fn a_docs_task_is_read_accepted_and_then_closed_to_everything() {
     assert_eq!(review_rows(&f), reviews_before, "review record wrote a reviews row");
 }
 
-/// (b) a code task is not taken: it waits for a review.
 #[test]
 fn a_code_task_is_refused_by_accept_and_by_close_from_in_review() {
     let f = setup();
@@ -210,7 +195,6 @@ fn a_code_task_is_refused_by_accept_and_by_close_from_in_review() {
     assert_eq!(event_count(&f), before);
 }
 
-/// (c) research and review tasks are accepted; any status but in_review is refused.
 #[test]
 fn research_and_review_tasks_are_accepted_and_only_from_in_review() {
     let f = setup();
@@ -239,7 +223,6 @@ fn research_and_review_tasks_are_accepted_and_only_from_in_review() {
     }
 }
 
-/// (d) a live run blocks the accept, with the shared live-run wording.
 #[test]
 fn accept_refuses_while_a_run_is_live() {
     let f = setup();
@@ -255,8 +238,6 @@ fn accept_refuses_while_a_run_is_live() {
     assert_eq!(event_count(&f), before);
 }
 
-/// (e) and `--run`: no result before a run delivered one; a run of another
-/// task is refused.
 #[test]
 fn result_needs_an_ingested_result_of_this_task() {
     let f = setup();
@@ -274,7 +255,6 @@ fn result_needs_an_ingested_result_of_this_task() {
     assert!(err.contains(&task_id), "{err}");
 }
 
-/// (f) a delivered docs task can still be abandoned instead.
 #[test]
 fn close_cancels_an_in_review_docs_task() {
     let f = setup();
@@ -293,7 +273,6 @@ fn close_cancels_an_in_review_docs_task() {
     assert_eq!(closed[0]["detail"]["from"], "in_review");
 }
 
-/// (g) the reason is required.
 #[test]
 fn accept_refuses_an_empty_reason() {
     let f = setup();
@@ -307,7 +286,6 @@ fn accept_refuses_an_empty_reason() {
     }
 }
 
-/// (h) an older interrupted run of an accepted task is not resumed.
 #[test]
 fn resume_refuses_a_run_of_an_accepted_task() {
     let f = setup();
@@ -325,7 +303,6 @@ fn resume_refuses_a_run_of_an_accepted_task() {
     assert_eq!(run_status(&f, &run_id), "interrupted");
 }
 
-/// (i) a worker cannot take its own delivery.
 #[test]
 fn accept_refuses_inside_a_run() {
     let f = setup();
@@ -348,8 +325,6 @@ fn accept_refuses_inside_a_run() {
     assert_eq!(a["status"], "accepted", "{a}");
 }
 
-/// AC8: an accepted run is used, not judged - records carry no verdict for
-/// it and `thoth models` counts it as a completed run with no review.
 #[test]
 fn an_accepted_run_has_no_verdict_in_records_or_models() {
     let f = setup();
@@ -380,7 +355,6 @@ fn an_accepted_run_has_no_verdict_in_records_or_models() {
     assert_eq!(line["task_type"], "docs", "{line}");
     assert_eq!(line["status"], "completed", "{line}");
 
-    // No key and no --refresh, and an empty PATH, so nothing reaches the network.
     let empty = tempfile::tempdir().unwrap();
     let out = f
         .cmd()
@@ -413,13 +387,10 @@ fn an_accepted_run_has_no_verdict_in_records_or_models() {
     assert_eq!(docs["implementer_runs"], 1, "{docs}");
     assert_eq!(docs["completed"], 1, "{docs}");
     assert_eq!(docs["reviewed"], 0, "{docs}");
-    // RJ-3 (AC10): `thoth models --json` has no pass or reject counts
     assert!(docs.get("pass").is_none(), "{docs}");
     assert!(docs.get("reject").is_none(), "{docs}");
 }
 
-/// RFIX-2: a `task_type` task delivered by the fake's `ok` scenario, read
-/// through the CLI only: (task, implementer run).
 fn delivered_cli(f: &Fixture, task_type: &str) -> (String, String) {
     let (task_id, _) = f.create_task(&spec(task_type));
     let d = f.dispatch(&task_id, "claude-b", "ok", &[]);
@@ -431,9 +402,6 @@ fn delivered_cli(f: &Fixture, task_type: &str) -> (String, String) {
     (task_id, run_id)
 }
 
-/// RFIX-2 AC7 (b): a docs or review task whose `review start --edit` left a
-/// pending fix refuses `task accept`, naming `thoth verify EDIT_RUN` and then
-/// `thoth review confirm`; the task stays in_review with no task_accepted.
 #[test]
 fn rfix2_task_accept_refuses_a_document_task_with_a_pending_fix() {
     std::thread::scope(|scope| {
@@ -441,7 +409,6 @@ fn rfix2_task_accept_refuses_a_document_task_with_a_pending_fix() {
             scope.spawn(move || {
                 let f = setup();
                 f.add_profile("claude-a");
-                // a file the fix edits, kept byte for byte by git
                 let repo = f.repo_path();
                 fs::write(repo.join(".gitattributes"), "* -text\n").unwrap();
                 fs::write(repo.join("notes.txt"), "one\n").unwrap();
@@ -490,8 +457,6 @@ fn rfix2_task_accept_refuses_a_document_task_with_a_pending_fix() {
     });
 }
 
-/// RFIX-2 AC7 (b): a delivered document task without a pending fix is
-/// accepted as before.
 #[test]
 fn rfix2_task_accept_still_takes_a_document_task_without_a_pending_fix() {
     let f = setup();

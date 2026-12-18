@@ -51,8 +51,6 @@ import {
 } from './model'
 import type { Ran } from './model'
 
-// Every value comes from the thoth CLI's --json output. The panel writes only after a second press:
-// cancel a live run, close a task, or dispatch it again exactly as its last run.
 const PANE = 'thoth'
 const RUN_PANE = 'thoth-run'
 const TITLE = 'Thoth'
@@ -60,13 +58,10 @@ const THOTH_TIMEOUT_MS = 20_000
 const WRITE_TIMEOUT_MS = 60_000
 const snapshot = atom({ plugin: 'thoth', key: 'snapshot' } as const, null)
 const project = atom({ plugin: 'thoth', key: 'project' } as const, '')
-// The task whose worker the run pane shows, and what was last read of that worker.
 const watching = atom({ plugin: 'thoth', key: 'watching' } as const, null)
 const worker = atom({ plugin: 'thoth', key: 'worker' } as const, null)
-// The Cancel, Close task or Dispatch again waiting for its second press.
 const confirming = atom({ plugin: 'thoth', key: 'confirming' } as const, null)
 
-// A Text prop set that marks a line red, or leaves it as it is.
 const red = (isRed: boolean) => (isRed ? { color: 'red' } : {})
 
 type Options = { language: Lang; thothBin: string; thothHome: string }
@@ -76,7 +71,6 @@ function optionsOf(raw: PluginOptions): Options {
   return { language: langOf(raw.language), thothBin: text(raw.thoth_bin), thothHome: text(raw.thoth_home) }
 }
 
-// Worktrees of one repo share thoth's registration: run in the git common dir's root, else the cwd.
 async function projectOf($: EngineInterface): Promise<string> {
   const cwd = await $.session.cwd()
   try {
@@ -87,7 +81,6 @@ async function projectOf($: EngineInterface): Promise<string> {
   return cwd.replace(/\\/g, '/')
 }
 
-/** Runs thoth in `cwd`, else the repository's root; null when it could not start or timed out. */
 async function thoth($: EngineInterface, options: Options, args: string[], cwd = '', timeoutMs = THOTH_TIMEOUT_MS): Promise<Ran> {
   const env: Record<string, string> = options.thothHome ? { THOTH_HOME: options.thothHome } : {}
   try {
@@ -101,12 +94,9 @@ async function thoth($: EngineInterface, options: Options, args: string[], cwd =
   }
 }
 
-// Per load: a reload drops the timer and starts the cycle over from session.start.
 let timer: { cancel: () => void } | undefined
-// The one pending redraw that moves the heading's seconds on.
 let tick: { cancel: () => void } | undefined
 
-// `checks list` hashes every check's program and inputs: run it at most once a minute, `/thoth` aside.
 const CHECKS_EVERY_MS = 60_000
 let checksAt: number | null = null
 let checksKnown: ThothCheck[] = []
@@ -115,13 +105,11 @@ async function readChecks($: EngineInterface, options: Options, force: boolean):
   const now = await $.clock.now()
   if (!force && checksAt !== null && now - checksAt < CHECKS_EVERY_MS) return checksKnown
   checksAt = now
-  // A read that fails keeps the rows last read; only a good answer replaces them.
   const listed = parseChecks(await thoth($, options, ['checks', 'list', '--json']))
   if (listed !== null) checksKnown = listed
   return checksKnown
 }
 
-// `models --json` opens every repository's database for the decision table: at most once a minute too.
 const TABLE_EVERY_MS = 60_000
 let tableAt: number | null = null
 let tableKnown: ThothTable | null = null
@@ -134,7 +122,6 @@ async function readTable($: EngineInterface, options: Options, force: boolean): 
   return tableKnown
 }
 
-// `profile list --json` names each account's login: at most once a minute too; a failure is no names.
 const LOGINS_EVERY_MS = 60_000
 let loginsAt: number | null = null
 let loginsKnown: ThothLogin[] = []
@@ -147,7 +134,6 @@ async function readLogins($: EngineInterface, options: Options, force: boolean):
   return loginsKnown
 }
 
-// The decisions plugin's cards, read only; none when it is not installed or unreadable.
 async function cardCount($: EngineInterface): Promise<number> {
   try {
     const items = (await $.state.get({ plugin: 'decisions', key: 'items' } as never)) as { value?: unknown }
@@ -166,7 +152,6 @@ async function readSnapshot($: EngineInterface, options: Options, force: boolean
   }
   const outsideRepo = parseOutsideRepo(status.stdout)
   const profiles = parseProfiles(await thoth($, options, ['profile', 'usage', '--json']))
-  // Checks belong to one repository: outside one there are none to list.
   const checks = outsideRepo ? [] : await readChecks($, options, force)
   const table = await readTable($, options, force)
   const logins = await readLogins($, options, force)
@@ -184,12 +169,9 @@ async function readSnapshot($: EngineInterface, options: Options, force: boolean
   }
 }
 
-// This session's own place in the event log; the store carries it between sessions.
 const cursor = atom({ plugin: 'thoth', key: 'cursor' } as const, null)
-// The title of every task this session has read, by task_id: a task that leaves the list is still named.
 const titles = atom({ plugin: 'thoth', key: 'titles' } as const, {})
 
-// The shared store value only moves up; a store that fails costs nothing else.
 async function raiseStored($: EngineInterface, key: string, seq: number): Promise<void> {
   try {
     const stored = await $.store.get(key)
@@ -197,7 +179,6 @@ async function raiseStored($: EngineInterface, key: string, seq: number): Promis
   } catch {}
 }
 
-// Toasts each announced event once per session: the cursor is kept before the toasts go up.
 async function announce($: EngineInterface, options: Options, current: ThothSnapshot): Promise<void> {
   const key = cursorKey(await read($, project))
   let seen = await read($, cursor)
@@ -206,7 +187,6 @@ async function announce($: EngineInterface, options: Options, current: ThothSnap
     try {
       stored = await $.store.get(key)
     } catch {
-      // An unreadable store is not an empty one: leave the cursor unset and ask again next time.
       return
     }
     if (typeof stored === 'number') {
@@ -215,7 +195,6 @@ async function announce($: EngineInterface, options: Options, current: ThothSnap
     }
   }
   if (seen === null) {
-    // First load anywhere: start from what is there now, announcing none of it.
     const first = parseEvents(await thoth($, options, ['events', '--since', '0', '--json']))
     if (first === null) return
     await update($, cursor, () => first.lastSeq)
@@ -260,10 +239,8 @@ function emptyWorker(task_id: string, fetchedAt: number): ThothWorker {
   }
 }
 
-// One pass over the watched task's newest run; a pass asked for while one runs returns at once.
 let isPolling = false
 
-// Returns the task whose worker the pass read, null when it read none.
 async function pollOnce($: EngineInterface, options: Options): Promise<string | null> {
   const watched = await read($, watching)
   if (watched === null) return null
@@ -271,7 +248,6 @@ async function pollOnce($: EngineInterface, options: Options): Promise<string | 
   const before = previous !== null && previous.task_id === watched.task_id ? previous : null
   const now = await $.clock.now()
   const store = async (next: ThothWorker) => {
-    // The person may have closed the pane or watched another task while thoth answered.
     const still = await read($, watching)
     if (still === null || still.task_id !== watched.task_id) return
     await update($, worker, () => next)
@@ -321,11 +297,8 @@ async function pollOnce($: EngineInterface, options: Options): Promise<string | 
   return watched.task_id
 }
 
-// The task of the last Watch worker press that came while a pass was running; one press is kept.
 let pressedDuring: string | null = null
 
-// `pressed` is the task of a Watch worker press; a request without one (the main refresh) is dropped
-// while a pass runs. A press for another task than the running pass reads is polled right after it.
 async function pollWorker($: EngineInterface, options: Options, pressed: string | null = null): Promise<void> {
   if (isPolling) {
     if (pressed !== null) pressedDuring = pressed
@@ -338,7 +311,6 @@ async function pollWorker($: EngineInterface, options: Options, pressed: string 
       try {
         polled = await pollOnce($, options)
       } catch {
-        // The run pane is a side view: its failure never reaches the main refresh.
       }
       const wanted = pressedDuring
       pressedDuring = null
@@ -350,12 +322,9 @@ async function pollWorker($: EngineInterface, options: Options, pressed: string 
   }
 }
 
-// The refresh that is running, and the one forced refresh that waits for it.
 let running: Promise<void> | null = null
 let forcedNext: Promise<void> | null = null
 
-// A refresh asked for while one runs is dropped, but a forced one (`/thoth`) is kept: it runs right
-// after, so what the person asked for is not older than the command. Forced requests share one.
 function refresh($: EngineInterface, options: Options, force = false): Promise<void> {
   if (running !== null) {
     if (!force) return Promise.resolve()
@@ -387,13 +356,12 @@ async function refreshNow($: EngineInterface, options: Options, force: boolean):
       } catch {}
     }
     if (fresh.problem === null) {
-      // The event cursor is per repository: outside one there is no log to announce from.
       if (!fresh.outsideRepo) await announce($, options, fresh)
       await pollWorker($, options)
     }
   } catch {
-    // A failed step must not stop the cycle: the next refresh is still scheduled below.
   }
+  lastRead = drawn
   timer?.cancel()
   timer = $.clock.after(nextDelay(drawn), () => {
     timer = undefined
@@ -401,13 +369,53 @@ async function refreshNow($: EngineInterface, options: Options, force: boolean):
   })
 }
 
-/** Drops a waiting action once the task left its section or its live run changed. */
+const LIGHT_EVERY_MS = 3_000
+const LIGHT_FOR_MS = 15 * 60_000
+let lastRead: ThothSnapshot | null = null
+let lightUntil = 0
+let lightTimer: { cancel: () => void } | undefined
+let isChecking = false
+
+const hasTaskInProgress = (tasks: ThothTask[]) => groupTasks(tasks).inProgress.length > 0
+const runningRefresh = (): Promise<void> | null => running
+
+async function lightCheck($: EngineInterface, options: Options): Promise<void> {
+  if (isChecking || running !== null) return
+  if (lastRead === null || lastRead.problem !== null || hasTaskInProgress(lastRead.tasks)) return
+  isChecking = true
+  try {
+    const status = await thoth($, options, ['status', '--json'])
+    if (status === null || statusProblem(status) !== null) return
+    if (!hasTaskInProgress(parseTasks(status.stdout))) return
+    for (let busy = runningRefresh(); busy !== null; busy = runningRefresh()) await busy.catch(() => {})
+    if (lastRead === null || !hasTaskInProgress(lastRead.tasks)) await refresh($, options)
+  } finally {
+    isChecking = false
+  }
+}
+
+function scheduleLightCheck($: EngineInterface, options: Options): void {
+  lightTimer?.cancel()
+  lightTimer = $.clock.after(LIGHT_EVERY_MS, () => {
+    lightTimer = undefined
+    void (async () => {
+      if ((await $.clock.now()) > lightUntil) return
+      scheduleLightCheck($, options)
+      await lightCheck($, options)
+    })().catch(() => {})
+  })
+}
+
+async function keepLightChecking($: EngineInterface, options: Options): Promise<void> {
+  lightUntil = (await $.clock.now()) + LIGHT_FOR_MS
+  if (lightTimer === undefined) scheduleLightCheck($, options)
+}
+
 async function dropUnfitConfirm($: EngineInterface, current: ThothSnapshot): Promise<void> {
   const waiting = await read($, confirming)
   if (waiting !== null && !confirmStillFits(waiting, current)) await update($, confirming, () => null)
 }
 
-/** Where a task's commands run: its own repository outside one, else the project. */
 const repoOf = (task: ThothTask, outsideRepo: boolean) => (outsideRepo ? task.repo : '')
 
 function waitingAction(kind: ThothConfirm['kind'], task: ThothTask, outsideRepo: boolean): ThothConfirm {
@@ -425,7 +433,6 @@ function waitingAction(kind: ThothConfirm['kind'], task: ThothTask, outsideRepo:
   }
 }
 
-/** First press of Cancel: nothing runs; the live run is the one a confirm stops. */
 async function askCancel($: EngineInterface, task: ThothTask, outsideRepo: boolean): Promise<void> {
   const live = task.live_run
   if (!live) return
@@ -433,13 +440,11 @@ async function askCancel($: EngineInterface, task: ThothTask, outsideRepo: boole
   await update($, confirming, () => next)
 }
 
-/** First press of Close task: nothing runs. */
 async function askClose($: EngineInterface, task: ThothTask, outsideRepo: boolean): Promise<void> {
   const next = waitingAction('close', task, outsideRepo)
   await update($, confirming, () => next)
 }
 
-/** First press of Dispatch again: reads the task's last implementer run, writes nothing. */
 async function askAgain($: EngineInterface, options: Options, task: ThothTask, outsideRepo: boolean): Promise<void> {
   const lang = options.language
   const title = taskName(task.title, lang)
@@ -458,7 +463,6 @@ async function askAgain($: EngineInterface, options: Options, task: ThothTask, o
     $.ui.toast(t(lang, 'noEarlierRun', { title }))
     return
   }
-  // The same account is out of quota or logged out: say what to do, offer no confirm.
   const stuck = last.interrupted_reason === 'quota' || last.interrupted_reason === 'auth'
   const next = {
     ...waitingAction('again', task, outsideRepo),
@@ -471,10 +475,8 @@ async function askAgain($: EngineInterface, options: Options, task: ThothTask, o
   await update($, confirming, () => next)
 }
 
-// The tasks whose confirmed action is running: another confirm meanwhile runs nothing.
 const acting = new Set<string>()
 
-/** Second press: runs the waiting action once, says how it went, and refreshes. */
 async function runConfirmed($: EngineInterface, options: Options, taskId: string): Promise<void> {
   const lang = options.language
   const waiting = await read($, confirming)
@@ -513,8 +515,9 @@ export const register: Register = (on, raw) => {
     tableKnown = null
     loginsAt = null
     loginsKnown = []
-    // The engine keeps the last session's state: nothing is being watched yet, no action waits for a
-    // second press, and a pane left over from before a reload would only show an empty list.
+    lastRead = null
+    lightTimer?.cancel()
+    lightTimer = undefined
     try {
       await update($, confirming, () => null)
       await update($, watching, () => null)
@@ -527,7 +530,6 @@ export const register: Register = (on, raw) => {
     return started
   })
 
-  // Closing the run pane stops the polling: refresh reads `watching` and finds nothing.
   on('ui.close', { id: RUN_PANE }, async ($, e, next) => {
     const done = await next(e)
     try {
@@ -543,10 +545,18 @@ export const register: Register = (on, raw) => {
     return { text: t(lang, 'commandOpened') }
   })
 
-  // Something may have moved while the person typed; do not hold the prompt for it.
   on('prompt.submit', ($, e, next) => {
     void refresh($, options).catch(() => {})
+    void keepLightChecking($, options).catch(() => {})
     return next(e)
+  })
+
+  on('tool.call', async ($, e, next) => {
+    try {
+      return await next(e)
+    } finally {
+      void keepLightChecking($, options).catch(() => {})
+    }
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
@@ -576,7 +586,6 @@ export const register: Register = (on, raw) => {
     const outside = current.outsideRepo
     const account = accountOf(current, lang)
     const line = (task: (typeof current.tasks)[number]) => fit(taskLineIn(task, outside, lang, account), columns)
-    // The action waiting for its second press, while it still fits the task as drawn.
     const waiting = await read($, confirming)
     const open = waiting !== null && confirmStillFits(waiting, current) ? waiting : null
     const yes = { cancel: 'yesCancel', close: 'yesClose', again: 'yesAgain' } as const
@@ -601,7 +610,6 @@ export const register: Register = (on, raw) => {
       )
     }
     const watch = async (task: { task_id: string; title: string; repo: string }) => {
-      // Outside a repository the worker is read in its task's repository; inside, in the project.
       await update($, watching, () => ({ task_id: task.task_id, title: task.title, repo: outside ? task.repo : '' }))
       await update($, worker, () => null)
       await $.ui.open({ id: RUN_PANE, title: fit(taskName(task.title, lang), 30) })
@@ -689,7 +697,6 @@ export const register: Register = (on, raw) => {
       tick = undefined
       $.ui.invalidate('ui.render')
     })
-    // The account's login name and label come from the last refresh; the id itself stays as thoth gave it.
     const shown = await read($, snapshot)
     const head = [
       taskName(watched.title, lang),
@@ -733,9 +740,7 @@ export const register: Register = (on, raw) => {
     if (text === null) return next(e)
     const { Box, Text, Button } = $.ui.resolve(e)
     const label = t(lang, 'open')
-    // The Button draws as `[ label ]`, one cell of gap before it.
     const room = Math.max(0, e.props.bodyColumns - textWidth(label) - 5)
-    // A tree returned here replaces what the mods after this one draw, so theirs goes underneath.
     const after = await next(e)
     return (
       <Box flexDirection="column">

@@ -1,11 +1,3 @@
-//! RJ-1: Thoth no longer picks the profile, model or effort for `dispatch`,
-//! `review start` and `spec review start`; the commander gives them, and
-//! this module checks and records what was given.
-//!
-//! Everything here only reads, except `mark_recovered` and
-//! `mark_logged_in_again`, which the callers run once the run row exists. A
-//! refusal therefore leaves nothing behind.
-
 use crate::adapter::effort::{self, SupportedLevels};
 use crate::db::global::{self, Profile};
 use crate::db::state::Run;
@@ -14,19 +6,12 @@ use anyhow::{bail, Result};
 use rusqlite::Connection;
 use std::path::Path;
 
-/// The value of `--profile`, `--model` or `--effort` that used to ask Thoth
-/// to pick. Refused now; still why `profile add auto` is refused.
 pub(crate) const AUTO: &str = "auto";
 
-/// Whether a `--model` or `--effort` value is `auto` (trimmed, any case).
-/// `--profile` is compared exactly, like every profile id.
 pub(crate) fn is_auto(value: &str) -> bool {
     value.trim().eq_ignore_ascii_case(AUTO)
 }
 
-/// RJ-1 (AC1): refuses `--profile auto`, `--model auto` and `--effort auto`,
-/// the first check of the three launch commands. `role` is the role
-/// `thoth recommend` takes (`implementer` or `reviewer`).
 pub(crate) fn refuse_auto(
     role: &str,
     task: &str,
@@ -56,50 +41,32 @@ pub(crate) fn refuse_auto(
     )
 }
 
-/// How a launch treats a left-out `--model` or `--effort`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Retry {
-    /// `dispatch` and `review start`: a reroute in the same attempt keeps the
-    /// previous run's model and effort.
     KeepsPrevious,
-    /// `spec review start`: there is no attempt to continue, so every launch
-    /// gives its own.
     EveryTime,
-    /// `review confirm` (RFIX-1): the commander names the confirmer every
-    /// time; nothing is kept from the edit review.
     Confirm,
 }
 
-/// What the commander gave, and the run a left-out value is kept from.
 pub(crate) struct Request<'a> {
-    /// The resolved task id.
     pub(crate) task_id: &'a str,
-    /// The role `thoth recommend` takes: `implementer` or `reviewer`.
     pub(crate) role: &'a str,
     pub(crate) model: Option<&'a str>,
-    /// `--effort`, already checked by `effort::parse_level`.
     pub(crate) effort: Option<String>,
-    /// DT-2: the newest run of this role and attempt (`None` for a spec
-    /// review start).
     pub(crate) previous: Option<&'a Run>,
     pub(crate) retry: Retry,
 }
 
-/// The model and effort level a launch uses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Choice {
     pub(crate) model: String,
-    /// The level asked for: `--effort`, or the previous run's. `None` only
-    /// for a model without an effort setting.
     pub(crate) effort: Option<String>,
     pub(crate) inherited_model: bool,
     pub(crate) inherited_effort: bool,
-    /// The run a kept value came from.
     pub(crate) previous_run: Option<String>,
 }
 
 impl Choice {
-    /// AC2 (5): the warning line saying what was kept from which run.
     pub(crate) fn warning(&self) -> Option<String> {
         let run = self.previous_run.as_deref()?;
         let kept = match (self.inherited_model, self.inherited_effort) {
@@ -116,12 +83,6 @@ impl Choice {
     }
 }
 
-/// Whether `model` on `profile` can run without an effort level: the harness
-/// has no effort setting, the model has none (haiku), (AGY-1) the agy model
-/// name carries its level itself (`gemini-3.8-flash-high`), in which case
-/// `launch_settings` records that level through `effort::resolve`, or agy
-/// refused `--effort` for this model on this profile (the runner's
-/// `effort_refused` record, `model_list::no_effort`).
 pub(crate) fn effort_optional(gconn: &Connection, profile: &Profile, model: &str) -> bool {
     effort::carried_level(&profile.harness, model).is_some()
         || crate::model_list::no_effort(gconn, profile, model).is_some()
@@ -131,9 +92,6 @@ pub(crate) fn effort_optional(gconn: &Connection, profile: &Profile, model: &str
         )
 }
 
-/// RJ-1 (AC2): the model, then `check_model` on it, then the effort; refuses
-/// a left-out `--model` or `--effort` that cannot be kept from the previous
-/// run. Runs after the profile lookup; reads only.
 pub(crate) fn choose(
     gconn: &Connection,
     req: &Request<'_>,
@@ -144,9 +102,6 @@ pub(crate) fn choose(
     let (model, inherited_model) = match (req.model, previous) {
         (Some(m), _) => (Some(m.to_string()), false),
         (None, Some(prev)) => {
-            // `check_model` cannot tell a codex or agy model from a Claude
-            // one in every direction, so a model kept across harnesses is
-            // refused here.
             let prev_harness = global::get_profile(gconn, &prev.account)?.map(|p| p.harness);
             if prev_harness.as_deref() != Some(profile.harness.as_str()) {
                 bail!(
@@ -216,7 +171,6 @@ pub(crate) fn choose(
     Ok(Choice { model, effort, inherited_model, inherited_effort, previous_run })
 }
 
-/// RJ-1 (AC3 (2)): with `require-reason` on, every launch needs a reason.
 pub(crate) fn require_reason_gate(
     task_id: &str,
     command: &str,
@@ -233,10 +187,6 @@ pub(crate) fn require_reason_gate(
     Ok(())
 }
 
-/// The launch's `effort::LaunchSettings`: the level asked for, resolved for
-/// the profile's harness and model. Every new run's spec carries it. AGY-1:
-/// an agy model whose effort agy refused on this profile sends none, keeps
-/// the level asked for as `effort_requested`, and says why in the note.
 pub(crate) fn launch_settings(gconn: &Connection, choice: &Choice, profile: &Profile) -> effort::LaunchSettings {
     if let Some(no_effort) = crate::model_list::no_effort(gconn, profile, &choice.model) {
         return effort::LaunchSettings {
@@ -254,34 +204,27 @@ pub(crate) fn launch_settings(gconn: &Connection, choice: &Choice, profile: &Pro
     effort::LaunchSettings { effort_requested: r.requested, effort: r.sent, effort_note: r.note }
 }
 
-/// `launch_choice.source`.
 pub(crate) const SOURCE_DISPATCH: &str = "dispatch";
 pub(crate) const SOURCE_REVIEW_START: &str = "review_start";
 pub(crate) const SOURCE_SPEC_REVIEW_START: &str = "spec_review_start";
-/// SR-3: the author's check of a reviewer's edits.
 pub(crate) const SOURCE_SPEC_REVIEW_CONFIRM: &str = "spec_review_confirm";
-/// RFIX-1: the confirmer of a code reviewer's fix.
 pub(crate) const SOURCE_REVIEW_CONFIRM: &str = "review_confirm";
 
-/// RJ-1 (AC3): one launch as it was chosen, for the `launch_choice` event.
 pub(crate) struct LaunchChoice<'a> {
     pub(crate) role: &'static str,
     pub(crate) source: &'static str,
-    /// The task's spec, for `task_type` and `difficulty` as written.
     pub(crate) task_spec: &'a str,
     pub(crate) risk: &'a str,
     pub(crate) profile: &'a str,
     pub(crate) choice: &'a Choice,
     pub(crate) launch: &'a effort::LaunchSettings,
-    /// AC2's previous run of the same attempt, kept from or not.
     pub(crate) previous: Option<&'a Run>,
-    /// Already trimmed and not empty.
     pub(crate) reason: Option<&'a str>,
     pub(crate) require_reason: bool,
+    pub(crate) read_first_count: usize,
 }
 
 impl LaunchChoice<'_> {
-    /// The `launch_choice` event's detail.
     pub(crate) fn detail(&self) -> serde_json::Value {
         let (task_type, difficulty) = crate::spec::labels(self.task_spec);
         serde_json::json!({
@@ -303,12 +246,11 @@ impl LaunchChoice<'_> {
             "previous_run": self.previous.map(|p| p.run_id.clone()),
             "reason": self.reason,
             "require_reason": self.require_reason,
+            "read_first_count": self.read_first_count,
         })
     }
 }
 
-/// The trimmed `--reason`: `None` when it was not given; an error when it is
-/// empty after trimming.
 pub(crate) fn clean_reason(reason: Option<&str>) -> Result<Option<String>> {
     match reason.map(str::trim) {
         None => Ok(None),
@@ -317,11 +259,6 @@ pub(crate) fn clean_reason(reason: Option<&str>) -> Result<Option<String>> {
     }
 }
 
-/// AC4: `profiles.status: rate_limited -> active` plus a `window_reset` quota
-/// event with `source: auto`, in one transaction. Called only once the run
-/// row exists. Returns whether it changed anything (a concurrent
-/// `profile check` may have cleared the flag already). FC-1: a named profile
-/// recovers too.
 pub(crate) fn mark_recovered(
     gconn: &Connection,
     profile_id: &str,
@@ -348,11 +285,6 @@ pub(crate) fn mark_recovered(
     Ok(parked)
 }
 
-/// FC-1: a named dispatch or review start whose auth check passed on a
-/// `logged_out` profile: `profiles.status: logged_out -> active` plus a
-/// `login_restored` quota event, in one transaction, once the run row exists.
-/// `source` is `dispatch` or `review_start`. Returns whether it changed
-/// anything.
 pub(crate) fn mark_logged_in_again(
     gconn: &Connection,
     profile_id: &str,
@@ -391,7 +323,6 @@ mod tests {
     #[test]
     fn refuse_auto_names_every_auto_flag_and_points_to_recommend() {
         assert!(refuse_auto("implementer", "T1", "claude-a", Some("sonnet"), Some("high")).is_ok());
-        // a profile id is compared exactly
         assert!(refuse_auto("implementer", "T1", "AUTO", None, None).is_ok());
         let e = refuse_auto("reviewer", "T1", "auto", Some(" Auto "), Some("AUTO"))
             .unwrap_err()
@@ -433,9 +364,6 @@ mod tests {
         assert!(clean_reason(Some(" 	 ")).unwrap_err().to_string().contains("--reason must not be empty"));
     }
 
-    /// AC5 (3): no command shows quota events, so tests/launch_choice.rs's
-    /// `spec_review_start_restores_a_reset_profile` checks the status through
-    /// the CLI and this pins the event behind it.
     #[test]
     fn mark_recovered_writes_one_window_reset_without_profile_auto() {
         let conn = Connection::open_in_memory().unwrap();
@@ -463,7 +391,6 @@ mod tests {
             serde_json::json!({"source": "auto", "task_id": "T1", "run_id": "R1"})
         );
 
-        // already active: nothing changes, nothing is written
         assert!(!mark_recovered(&conn, "claude-b", "T1", "R2").unwrap());
         assert!(!mark_recovered(&conn, "claude-a", "T1", "R2").unwrap());
         assert_eq!(global::list_quota_events(&conn, "claude-b").unwrap().len(), 1);

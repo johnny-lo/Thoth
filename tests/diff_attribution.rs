@@ -1,37 +1,21 @@
-//! SMALL-9c: a diff evidence row and the review packet show only the
-//! worker's own changes when the worker merged (or fast-forwarded to) the
-//! main line during its run. Everything is observed through the CLI:
-//! `evidence list --json`, `evidence show --json` and `review packet`, with
-//! fake-claude workers and git on temporary repositories.
-
 mod common;
 
 use common::Fixture;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-/// A in the spec: a file both the main line and the worker edit, in
-/// separate places.
 const SHARED: &str = "src/shared.rs";
-/// B: a file only the worker edits.
 const WORKER_ONLY: &str = "src/worker_only.rs";
-/// T: a test file only the main line adds.
 const MAIN_TEST: &str = "tests/main_line_test.rs";
-/// What the main line writes on line 2 of A, and the worker on line 18.
 const MAIN_LINE: &str = "main line two";
 const WORKER_LINE: &str = "worker line eighteen";
-/// A path holding a space and `[`, which a glob would read as a class.
 const SPECIAL: &str = "src/a [b].rs";
-/// The worker path that `SPECIAL` would match if it were read as a glob.
 const GLOB_MATCH: &str = "src/a b.rs";
 
-/// A `thoth` invocation from the fixture, minus every inherited variable
-/// whose name holds KEY, TOKEN, SECRET or PASSWORD (names only are read).
 fn thoth(f: &Fixture) -> assert_cmd::Command {
     let mut c = f.cmd();
     for (name, _) in std::env::vars_os() {
         let upper = name.to_string_lossy().to_uppercase();
-        // GITENV-1: with GIT_CONFIG_KEY_n the count and values go too, so git never sees a count without its keys
         if ["KEY", "TOKEN", "SECRET", "PASSWORD"].iter().any(|w| upper.contains(w)) || upper == "GIT_CONFIG_COUNT" || upper.starts_with("GIT_CONFIG_VALUE_") {
             c.env_remove(&name);
         }
@@ -39,7 +23,6 @@ fn thoth(f: &Fixture) -> assert_cmd::Command {
     c
 }
 
-/// Runs `c`, requires exit 0 and returns its stdout.
 fn ok(mut c: assert_cmd::Command, what: &str) -> String {
     let out = c.output().expect("spawn thoth");
     assert!(
@@ -57,7 +40,6 @@ fn ok_json(c: assert_cmd::Command, what: &str) -> Value {
     serde_json::from_str(text.trim()).unwrap_or_else(|e| panic!("{what}: {e}: {text}"))
 }
 
-/// git in `dir`, stdout as raw bytes; panics with git's stderr.
 fn git_bytes(dir: &Path, args: &[&str]) -> Vec<u8> {
     let out = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap();
     assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
@@ -74,8 +56,6 @@ fn write(dir: &Path, rel: &str, text: &str) {
     std::fs::write(p, text).unwrap();
 }
 
-/// Stages everything in `dir`, commits with a throwaway identity and returns
-/// the new HEAD.
 fn commit_all(dir: &Path, msg: &str) -> String {
     git(dir, &["add", "-A", "--", "."]);
     git(dir, &["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", msg]);
@@ -86,7 +66,6 @@ fn merge_main(wt: &Path) {
     git(wt, &["-c", "user.email=t@example.com", "-c", "user.name=t", "merge", "--no-edit", "-q", "main"]);
 }
 
-/// Twenty numbered lines, so edits at line 2 and line 18 merge cleanly.
 fn shared_text(main_edit: bool, worker_edit: bool) -> String {
     (1..=20)
         .map(|i| match i {
@@ -97,8 +76,6 @@ fn shared_text(main_edit: bool, worker_edit: bool) -> String {
         .collect()
 }
 
-/// A fixture repo with A, B and a file to restore committed on `main`,
-/// initialised, with profile claude-b.
 fn setup() -> Fixture {
     let f = common::fixture();
     let repo = f.repo_path();
@@ -119,8 +96,6 @@ fn setup() -> Fixture {
     f
 }
 
-/// `task create [--base REF] -f SPEC --json` with the normal-risk two-AC
-/// spec; returns (task_id, base_commit).
 fn create_task(f: &Fixture, base: Option<&str>) -> (String, String) {
     let spec = f.home_path().join("spec.json");
     std::fs::write(&spec, Fixture::SPEC_TWO_AC).unwrap();
@@ -134,7 +109,6 @@ fn create_task(f: &Fixture, base: Option<&str>) -> (String, String) {
     (v["task_id"].as_str().unwrap().to_string(), v["base_commit"].as_str().unwrap().to_string())
 }
 
-/// `dispatch TASK` with a fake-claude scenario and extra environment.
 fn dispatch(f: &Fixture, task: &str, scenario: &str, env: &[(&str, &str)]) -> Value {
     let mut c = thoth(f);
     c.env("FAKE_SCENARIO", scenario).env("FAKE_TASK_ID", task);
@@ -145,14 +119,12 @@ fn dispatch(f: &Fixture, task: &str, scenario: &str, env: &[(&str, &str)]) -> Va
     ok_json(c, "dispatch")
 }
 
-/// `resume RUN --json` with the fake's `resume` scenario.
 fn resume(f: &Fixture, task: &str, run: &str) {
     let mut c = thoth(f);
     c.env("FAKE_SCENARIO", "resume").env("FAKE_TASK_ID", task).args(["resume", run, "--json"]);
     ok_json(c, "resume");
 }
 
-/// `wait TASK --json` until a wait-terminal status, which it returns.
 fn wait(f: &Fixture, task: &str) -> String {
     let mut c = thoth(f);
     c.args(["wait", task, "--timeout", "180s", "--json"]);
@@ -167,7 +139,6 @@ fn strings(v: &Value) -> Vec<String> {
     v.as_array().unwrap_or_else(|| panic!("not an array: {v}")).iter().map(s).collect()
 }
 
-/// The newest diff evidence row of `run`, from `evidence list --json`.
 fn newest_diff(f: &Fixture, task: &str, run: &str) -> Value {
     let mut c = thoth(f);
     c.args(["evidence", "list", task, "--json"]);
@@ -181,7 +152,6 @@ fn newest_diff(f: &Fixture, task: &str, run: &str) -> Value {
         .unwrap_or_else(|| panic!("no diff row for run {run}: {v:#}"))
 }
 
-/// `evidence show CODE --task TASK --bytes N --json`, whole.
 fn show(f: &Fixture, task: &str, code: &str) -> Value {
     let mut c = thoth(f);
     c.args(["evidence", "show", code, "--task", task, "--bytes", "100000000", "--json"]);
@@ -190,7 +160,6 @@ fn show(f: &Fixture, task: &str, code: &str) -> Value {
     v
 }
 
-/// Records a valid REJECT covering both criteria of the fixture spec.
 fn record_reject(f: &Fixture, task: &str) {
     let review = r#"{"verdict":"REJECT","findings":{"criteria":[
         {"id":"AC1","verdict":"unmet","note":"needs another pass"},
@@ -209,9 +178,6 @@ fn sorted(mut v: Vec<String>) -> Vec<String> {
     v
 }
 
-/// Case (a): the worker's interrupted worktree edits A (line 18) and B,
-/// then merges a main line that edited A (line 2) and added T; the same
-/// attempt then completes. Returns (fixture, task, run, main-line commit).
 fn merged_first_round() -> (Fixture, String, String, String) {
     let f = setup();
     let repo = f.repo_path();
@@ -237,8 +203,6 @@ fn merged_first_round() -> (Fixture, String, String, String) {
     (f, task, run, main_commit)
 }
 
-/// AC5 (a): after a first-round merge of the main line, the diff starts at
-/// the merge base, leaves out T and keeps only the worker's hunks of A.
 #[test]
 fn a_first_round_merge_of_main_starts_the_diff_at_the_merge_base() {
     let (f, task, run, main_commit) = merged_first_round();
@@ -249,7 +213,6 @@ fn a_first_round_merge_of_main_starts_the_diff_at_the_merge_base() {
     assert_eq!(d["from_commit"], main_commit.as_str(), "{d:#}");
     assert_ne!(d["run_base_commit"], d["from_commit"], "{d:#}");
     assert_eq!(d["integrated_files"], json!([MAIN_TEST]), "{d:#}");
-    // the hooks worker adds src/added.rs and tests/added_test.rs itself
     assert_eq!(
         sorted(strings(&d["files_changed"])),
         ["src/added.rs", SHARED, WORKER_ONLY, "tests/added_test.rs"],
@@ -269,7 +232,6 @@ fn a_first_round_merge_of_main_starts_the_diff_at_the_merge_base() {
     assert!(patch.contains(WORKER_ONLY), "{patch}");
 }
 
-/// AC5 (f): both packet formats for case (a).
 #[test]
 fn the_packet_explains_where_a_merged_diff_starts_and_what_it_leaves_out() {
     let (f, task, run, main_commit) = merged_first_round();
@@ -316,8 +278,6 @@ fn the_packet_explains_where_a_merged_diff_starts_and_what_it_leaves_out() {
     assert!(!diffs_section.contains(&format!("+++ b/{MAIN_TEST}")), "{diffs_section}");
 }
 
-/// AC5 (b): the main line moved but the worker never merged it: the diff
-/// is today's, byte for byte, including a file that is not UTF-8.
 #[test]
 fn without_a_merge_the_diff_is_gits_own_from_the_run_base() {
     let f = setup();
@@ -371,9 +331,6 @@ fn without_a_merge_the_diff_is_gits_own_from_the_run_base() {
     assert!(!patch.contains(MAIN_LINE), "{patch}");
 }
 
-/// How `path` can appear in a stat or a patch: as written, and as git's
-/// C-quoted form (core.quotepath, on by default, writes each byte from 0x80
-/// up as a backslash and three octal digits).
 fn printed_forms(path: &str) -> Vec<String> {
     let quoted: String = path
         .bytes()
@@ -386,11 +343,6 @@ fn printed_forms(path: &str) -> Vec<String> {
     }
 }
 
-/// Cases (c) and (g): attempt 1 completes and is rejected, the main line
-/// moves, the rework (from the previous candidate) crashes, merges the main
-/// line and commits its own edits, and is resumed to completion. The main
-/// line also adds each of `extra_main`, and the rework each of
-/// `extra_worker`.
 fn rework_that_merges_main(extra_main: &[&str], extra_worker: &[&str]) {
     let f = setup();
     let repo = f.repo_path();
@@ -453,30 +405,21 @@ fn rework_that_merges_main(extra_main: &[&str], extra_worker: &[&str]) {
     }
 }
 
-/// AC5 (c): a rework round that merges the main line keeps the run's base
-/// as its start and leaves out the paths only the main line changed.
 #[test]
 fn a_rework_that_merges_main_leaves_out_the_main_lines_own_paths() {
     rework_that_merges_main(&[], &[]);
 }
 
-/// AC5 (g): an integrated path with a space and `[` is matched literally,
-/// and the worker path a glob reading would match stays in the diff.
 #[test]
 fn an_integrated_path_with_glob_characters_is_matched_literally() {
     rework_that_merges_main(&[SPECIAL], &[GLOB_MATCH]);
 }
 
-/// AC2: a main-line-only path that holds U+FFFD is valid UTF-8, so it is
-/// left out like any other; only a path git prints in bytes that are not
-/// UTF-8 stays in the diff.
 #[test]
 fn an_integrated_path_holding_the_replacement_character_is_left_out() {
     rework_that_merges_main(&["src/\u{FFFD}.rs"], &[]);
 }
 
-/// AC5 (d): a task on a branch the main worktree's HEAD has not merged has
-/// no integration tip, so nothing is attributed.
 #[test]
 fn a_task_on_an_unmerged_branch_has_no_tip_and_nothing_left_out() {
     let f = setup();
@@ -503,10 +446,6 @@ fn a_task_on_an_unmerged_branch_has_no_tip_and_nothing_left_out() {
     assert!(patch.contains("b/src/added.rs") && patch.contains("b/tests/added_test.rs"), "{patch}");
 }
 
-/// Requires the diff row's blob to be, byte for byte, what `git diff
-/// --patch --stat FROM..CANDIDATE` prints in the fixture repo (its length
-/// and SHA-256 against the row's `bytes` and `sha256`), and `evidence show`
-/// to verify it; returns the `evidence show --json` response.
 fn assert_blob_is_gits_diff(f: &Fixture, task: &str, row: &Value, from: &str) -> Value {
     use sha2::{Digest, Sha256};
     let range = format!("{from}..{}", s(&row["detail"]["to_commit"]));
@@ -519,14 +458,11 @@ fn assert_blob_is_gits_diff(f: &Fixture, task: &str, row: &Value, from: &str) ->
     shown
 }
 
-/// Stages nothing new: commits what is in the index (so an index-only
-/// mode, symlink or gitlink entry is kept) and returns the new HEAD.
 fn commit_staged(dir: &Path, msg: &str) -> String {
     git(dir, &["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", msg]);
     git(dir, &["rev-parse", "HEAD"])
 }
 
-/// Writes `bytes` as a blob and returns its id.
 fn hash_object(dir: &Path, bytes: &[u8]) -> String {
     use std::io::Write as _;
     let mut child = std::process::Command::new("git")
@@ -542,11 +478,6 @@ fn hash_object(dir: &Path, bytes: &[u8]) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
 
-/// AC2: equal means the same tree entry. The main line changes the content
-/// of two files, deletes one and adds a gitlink; the worker fast-forwards to
-/// it and then changes only the mode of one file and the type of another
-/// (a symlink). Those two stay in the diff; the deletion and the gitlink,
-/// as the main line made them, are left out.
 #[test]
 fn only_a_path_whose_tree_entry_equals_the_tips_is_left_out() {
     let f = setup();
@@ -576,7 +507,6 @@ fn only_a_path_whose_tree_entry_equals_the_tips_is_left_out() {
     git(&wt, &["update-index", "--cacheinfo", &format!("120000,{target},src/linked.rs")]);
     let cand = commit_staged(&wt, "worker: a mode and a type");
 
-    // `resume` commits nothing, so the index-only entries stay as committed
     resume(&f, &task, &run);
     assert_eq!(wait(&f, &task), "in_review", "{}", f.explain_task(&task));
     let row = newest_diff(&f, &task, &run);
@@ -596,10 +526,6 @@ fn only_a_path_whose_tree_entry_equals_the_tips_is_left_out() {
     assert!(!patch.contains("gone.rs"), "{patch}");
 }
 
-/// AC1: when a git step of the attributed view fails, the row is today's
-/// whole diff from the run's base. Here the root tree of the merge base is
-/// removed from the object store after the worker merged it; only the
-/// attributed diff (merge base to candidate) reads that tree.
 #[test]
 fn a_failing_attribution_step_falls_back_to_the_whole_diff_from_the_run_base() {
     let f = setup();
@@ -619,14 +545,11 @@ fn a_failing_attribution_step_falls_back_to_the_whole_diff_from_the_run_base() {
     commit_all(&wt, "worker: B");
     git(&wt, &["-c", "user.email=t@example.com", "-c", "user.name=t", "merge", "--no-edit", "-q", &m1]);
     let cand = git(&wt, &["rev-parse", "HEAD"]);
-    // with every object present the diff would start at m1 (AC1): the merge
-    // base with the tip is m1, which is not the run's base and contains it
     assert_eq!(git(&repo, &["merge-base", &cand, &m2]), m1);
     assert_ne!(m1, base);
     git(&repo, &["merge-base", "--is-ancestor", &base, &m1]);
 
     let tree = git(&repo, &["rev-parse", &format!("{m1}^{{tree}}")]);
-    // the task's worktree is linked to the fixture repo and shares its objects
     let loose = repo.join(".git").join("objects").join(&tree[..2]).join(&tree[2..]);
     assert!(loose.is_file(), "the merge base's tree is a loose object: {}", loose.display());
     let mut perms = std::fs::metadata(&loose).unwrap().permissions();
@@ -652,7 +575,6 @@ fn a_failing_attribution_step_falls_back_to_the_whole_diff_from_the_run_base() {
     assert!(s(&shown["content"]).contains(&format!("b/{MAIN_TEST}")), "{shown:#}");
 }
 
-/// The `diffs[]` entry of `review packet TASK --json` for evidence `code`.
 fn packet_diff(f: &Fixture, task: &str, code: &str) -> Value {
     let mut c = thoth(f);
     c.args(["review", "packet", task, "--json"]);
@@ -666,11 +588,6 @@ fn packet_diff(f: &Fixture, task: &str, code: &str) -> Value {
         .unwrap_or_else(|| panic!("no packet diff {code}: {v:#}"))
 }
 
-/// AC7: the task's base holds `before` (the files given, all committed on
-/// the main line); the main line then removes `main_removes` and writes
-/// `main_writes`; the crashed worker commits `worker_writes` on top of a
-/// merge of that main line, and the same run is resumed to completion.
-/// Returns (fixture, task, run, tip, candidate).
 fn kind_change(
     before: &[(&str, &str)],
     main_removes: &str,
@@ -708,10 +625,6 @@ fn kind_change(
     (f, task, run, tip, cand)
 }
 
-/// AC7: the main line turns file assets/item into a directory holding
-/// main.txt, and the worker merges it and adds own.txt there. The directory
-/// differs between the tip and the candidate, so only main.txt is left out
-/// and own.txt shows in the files, the stat and the patch.
 #[test]
 fn a_file_the_main_line_turned_into_a_directory_keeps_the_workers_file_in_it() {
     let (f, task, run, tip, cand) = kind_change(
@@ -742,9 +655,6 @@ fn a_file_the_main_line_turned_into_a_directory_keeps_the_workers_file_in_it() {
     assert!(!patch.contains("main.txt"), "{patch}");
 }
 
-/// AC7, the reverse: the main line turns directory assets/item into a file
-/// and the worker merges it and changes that file. The file the main line
-/// removed is left out; the worker's change to the new file shows.
 #[test]
 fn a_directory_the_main_line_turned_into_a_file_keeps_the_workers_change_to_it() {
     let (f, task, run, tip, cand) = kind_change(
@@ -775,13 +685,6 @@ fn a_directory_the_main_line_turned_into_a_file_keeps_the_workers_change_to_it()
     assert!(!patch.contains("old.txt"), "{patch}");
 }
 
-/// AC2 and "list more, never fewer": a path the worker's diff cannot leave
-/// out without also hiding a worker change below it. The first attempt adds
-/// assets/kind/own.txt; the main line adds a file named assets/kind; the
-/// rework deletes its directory and merges the main line, so assets/kind
-/// equals the tip's while the deletion of own.txt is the worker's own. A
-/// path filter would hide both, so the row is today's diff from the run's
-/// base.
 #[test]
 fn a_left_out_path_that_would_hide_a_worker_change_below_it_falls_back_to_the_whole_diff() {
     let f = setup();
@@ -825,8 +728,6 @@ fn a_left_out_path_that_would_hide_a_worker_change_below_it_falls_back_to_the_wh
     assert!(patch.contains("-written by the fake worker"), "{patch}");
 }
 
-/// AC5 (e): a rework that puts a file back to its task-base content, with
-/// an unrelated main-line commit and no merge, keeps that file in the diff.
 #[test]
 fn a_file_the_rework_restores_to_its_base_content_stays_in_the_diff() {
     let f = setup();

@@ -1,24 +1,3 @@
-//! Test double for an approved check (AUTO-1a's pipeline tests). Never used in
-//! production: tests register it with `thoth checks add ID --cmd "PATH MODE ..."`.
-//!
-//! Modes:
-//! - `env`: prints `CARGO_BUILD_JOBS=...` and `RUST_TEST_THREADS=...` (the
-//!   value, or `<unset>`), and nothing else; exit 0.
-//! - `exit N`: exits N.
-//! - `gate NAME [EXIT]`: appends `start NAME PID MS` to `$FAKE_CHECK_DIR/NAME.log`
-//!   (MS: milliseconds since the Unix epoch), waits up to 300 s for
-//!   `$FAKE_CHECK_DIR/NAME.go`, appends `end NAME PID MS` and exits EXIT
-//!   (default 0).
-//! - `seq NAME C1 C2 ...`: counts its calls in `$FAKE_CHECK_DIR/NAME.count`
-//!   and exits with code k of the list on call k (the last one past its end).
-//! - `priority`: prints the process priority class, `below_normal`, `normal`
-//!   or `other` (Windows), or `unknown` elsewhere; exit 0.
-//! - `args ...`: prints each argument after `args` on its own line, then
-//!   `file: NAME` for each file in its working directory (sorted), so a test
-//!   can tell which commit it ran on; exit 0.
-//!
-//! A mode that needs `FAKE_CHECK_DIR` without it set exits 70.
-
 use std::io::Write;
 
 fn now_ms() -> u128 {
@@ -64,6 +43,111 @@ fn priority() -> &'static str {
 fn priority() -> &'static str {
     "unknown"
 }
+
+struct FakeTest {
+    name: String,
+    label: String,
+    failed: bool,
+}
+
+struct FakeBinary {
+    name: String,
+    report: bool,
+    counts: Option<(String, String, String)>,
+    tests: Vec<FakeTest>,
+}
+
+fn libtest() {
+    let plan = std::fs::read_to_string(LIBTEST_PLAN).unwrap_or_default();
+    let mut binaries: Vec<FakeBinary> = Vec::new();
+    let mut sleep_secs = 0u64;
+    for line in plan.lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        match words.as_slice() {
+            ["sleep", n] => sleep_secs = n.parse().unwrap_or(0),
+            ["binary", name, rest @ ..] => binaries.push(FakeBinary {
+                name: name.to_string(),
+                report: !rest.contains(&"noreport"),
+                counts: None,
+                tests: Vec::new(),
+            }),
+            ["counts", passed, failed, rest @ ..] => {
+                if let Some(b) = binaries.last_mut() {
+                    let filtered = rest.first().copied().unwrap_or("0");
+                    b.counts = Some((passed.to_string(), failed.to_string(), filtered.to_string()));
+                }
+            }
+            [outcome @ ("pass" | "fail"), name, label @ ..] => {
+                if let Some(b) = binaries.last_mut() {
+                    b.tests.push(FakeTest {
+                        name: name.to_string(),
+                        label: if label.is_empty() { String::new() } else { format!(" - {}", label.join(" ")) },
+                        failed: *outcome == "fail",
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_secs(sleep_secs));
+    let mut failed_targets: Vec<String> = Vec::new();
+    for b in &binaries {
+        eprintln!("     Running tests/{}.rs (target/debug/deps/{}-0000)", b.name, b.name);
+        let target = format!("--test {}", b.name);
+        if !b.report {
+            eprintln!("error: test failed, to rerun pass `{target}`");
+            failed_targets.push(target);
+            continue;
+        }
+        let n = b.tests.len();
+        println!();
+        println!("running {n} {}", if n == 1 { "test" } else { "tests" });
+        for t in &b.tests {
+            println!("test {}{} ... {}", t.name, t.label, if t.failed { "FAILED" } else { "ok" });
+        }
+        let failed: Vec<&String> = b.tests.iter().filter(|t| t.failed).map(|t| &t.name).collect();
+        if !failed.is_empty() {
+            println!();
+            println!("failures:");
+            println!();
+            for name in &failed {
+                println!("---- {name} stdout ----");
+                println!("thread '{name}' panicked at tests/{}.rs:1:1:", b.name);
+                println!("test {name} ... FAILED");
+                println!();
+            }
+            println!();
+            println!("failures:");
+            for name in &failed {
+                println!("    {name}");
+            }
+        }
+        println!();
+        let (passed, failed_count, filtered) = b.counts.clone().unwrap_or_else(|| {
+            ((n - failed.len()).to_string(), failed.len().to_string(), "0".to_string())
+        });
+        println!(
+            "test result: {}. {passed} passed; {failed_count} failed; 0 ignored; 0 measured; {filtered} filtered out; finished in 0.00s",
+            if failed.is_empty() { "ok" } else { "FAILED" },
+        );
+        println!();
+        if !failed.is_empty() {
+            eprintln!("error: test failed, to rerun pass `{target}`");
+            failed_targets.push(target);
+        }
+    }
+    if failed_targets.is_empty() {
+        return;
+    }
+    let n = failed_targets.len();
+    eprintln!("error: {n} {} failed:", if n == 1 { "target" } else { "targets" });
+    for t in &failed_targets {
+        eprintln!("    `{t}`");
+    }
+    std::process::exit(101);
+}
+
+const LIBTEST_PLAN: &str = "libtest-plan.txt";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -126,6 +210,7 @@ fn main() {
                 println!("file: {f}");
             }
         }
+        Some("test") => libtest(),
         _ => {
             eprintln!("fake-check: unknown mode {args:?}");
             std::process::exit(64);

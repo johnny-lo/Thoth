@@ -1,18 +1,3 @@
-//! RVI-1: the codex and antigravity reviewers read the delivered result
-//! (`.agent/review-input/result.json`) and are told what a silent check and
-//! linux-container prove. Shared by `tests/codex.rs` and
-//! `tests/antigravity.rs`, which run every case once per reviewer harness.
-//!
-//! Only the CLI and the files the fakes consumed are read: no database
-//! access. Every thoth process goes through `clean`, which drops the test
-//! process's variables whose names hold KEY, TOKEN, SECRET or PASSWORD (names
-//! only are inspected). Every fake secret is built by joining strings, and the
-//! exact-value one lives in the fixture's own secrets.json.
-//!
-//! The reviewer is the `review_delivery` fake scenario
-//! (`src/bin/support/delivery_review.rs`): it judges each criterion from tags
-//! in its text, so these tests check the material and instructions thoth
-//! supplies, not a live model's judgment.
 #![allow(dead_code)]
 
 use super::common::{self, Fixture};
@@ -48,11 +33,6 @@ impl Reviewer {
     }
 }
 
-/// `f.cmd()` without any inherited variable whose name holds KEY, TOKEN,
-/// SECRET or PASSWORD (only the names are read). git's GIT_CONFIG_COUNT,
-/// GIT_CONFIG_KEY_n and GIT_CONFIG_VALUE_n are one group: a KEY among them
-/// drops all of them, since a count without its keys makes every git command
-/// fail with "missing config key".
 pub fn clean(f: &Fixture) -> assert_cmd::Command {
     let mut c = f.cmd();
     let names: Vec<std::ffi::OsString> = std::env::vars_os().map(|(name, _)| name).collect();
@@ -91,12 +71,8 @@ fn cli(f: &Fixture, args: &[&str]) -> Value {
     run_json(f, c, &args.join(" "))
 }
 
-/// The fake check scripts a fixture repo holds, as (stem, Windows body, Linux
-/// body).
 type Script = (&'static str, String, String);
 
-/// A fresh fixture: `scripts` committed to the repo, init, a claude-code
-/// implementer profile and the reviewer's profile.
 fn setup(reviewer: Reviewer, scripts: &[Script]) -> Fixture {
     let f = common::fixture();
     if !scripts.is_empty() {
@@ -135,7 +111,6 @@ fn commit_scripts(f: &Fixture, scripts: &[Script]) {
     add.extend(names.iter().map(String::as_str));
     common::git(&repo, &add);
     common::git(&repo, &["commit", "-m", "check scripts"]);
-    // checked out again, so git's line-ending conversion matches a worktree's
     for n in &names {
         std::fs::remove_file(repo.join(n)).unwrap();
     }
@@ -195,9 +170,6 @@ fn wait_status(f: &Fixture, task: &str, wanted: &[&str]) -> String {
     }
 }
 
-/// A fake-claude `hooks` delivery (dispatch, or the rework after a REJECT)
-/// with `patch`'s top-level keys set on its result.json; waits until it
-/// settles at in_review. Returns (run_id, implementer worktree).
 fn deliver(f: &Fixture, task: &str, patch: &Value, extra: &[&str]) -> (String, PathBuf) {
     let path = f.home_path().join(format!("rvi-patch-{}.json", ids_now()));
     std::fs::write(&path, patch.to_string()).unwrap();
@@ -214,18 +186,35 @@ fn deliver(f: &Fixture, task: &str, patch: &Value, extra: &[&str]) -> (String, P
     (run, PathBuf::from(d["worktree"].as_str().unwrap()))
 }
 
+fn reject_for_rework(f: &Fixture, task: &str) {
+    let before = cli(f, &["review", "show", task, "--json"]);
+    assert_eq!(before["triage"]["route"], "process_only", "{before:#}");
+    let reopened = cli(f, &["review", "reopen", task, "--reason", "rvi fixture: record a behaviour REJECT", "--json"]);
+    assert_eq!(reopened["task_status"], "in_review", "{reopened:#}");
+    let path = f.home_path().join(format!("rvi-rework-{}.json", ids_now()));
+    let doc = json!({"verdict": "REJECT", "findings": {"criteria": [
+        {"id": "AC1", "verdict": "unmet", "note": "the mapping does not hold", "category": "spec_mismatch"},
+        {"id": "AC2", "verdict": "unmet", "note": "the function is not shown to return seven", "category": "spec_mismatch"},
+    ], "extra_findings": []}});
+    std::fs::write(&path, doc.to_string()).unwrap();
+    let mut c = clean(f);
+    c.args(["review", "record", task, "-f"]).arg(&path).arg("--json");
+    let recorded = run_json(f, c, "review record");
+    assert_eq!(recorded["task_status"], "reject", "{recorded:#}");
+    let after = cli(f, &["review", "show", task, "--json"]);
+    assert_eq!(after["triage"]["route"], "rework", "{after:#}");
+}
+
 fn ids_now() -> u128 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
 }
 
-/// One review: `review start` with the `review_delivery` fake, waited for.
 pub struct Review {
     pub start: Value,
     pub run: String,
     pub target: String,
     pub worktree: PathBuf,
     pub run_dir: PathBuf,
-    /// What the fake consumed (see `delivery_review.rs`).
     pub capture: Value,
 }
 
@@ -235,9 +224,6 @@ impl Review {
     }
 }
 
-/// A reviewer run of the `crash` fake scenario: it fails before any verdict,
-/// so the task stays in_review and the next review of the same attempt
-/// reuses its worktree. Returns that worktree.
 fn crashed_review(f: &Fixture, reviewer: Reviewer, task: &str) -> PathBuf {
     let mut c = clean(f);
     c.env("FAKE_SCENARIO", "crash")
@@ -253,8 +239,15 @@ fn crashed_review(f: &Fixture, reviewer: Reviewer, task: &str) -> PathBuf {
 }
 
 fn review(f: &Fixture, reviewer: Reviewer, task: &str, name: &str) -> Review {
+    review_with(f, reviewer, task, name, &[])
+}
+
+fn review_with(f: &Fixture, reviewer: Reviewer, task: &str, name: &str, envs: &[(&str, &str)]) -> Review {
     let capture = f.home_path().join(format!("capture-{name}.json"));
     let mut c = clean(f);
+    for (k, v) in envs {
+        c.env(k, v);
+    }
     c.env("FAKE_SCENARIO", "review_delivery")
         .env("FAKE_REVIEW_CAPTURE", &capture)
         .env("FAKE_PROMPT_COPY", f.home_path().join(format!("prompt-{name}.txt")))
@@ -283,8 +276,6 @@ fn events(f: &Fixture, task: &str) -> Vec<Value> {
     cli(f, &["events", "--since", "0", "--task", task, "--json"])["events"].as_array().unwrap().clone()
 }
 
-/// The delivery `run` recorded: its newest `result_ingested` event's
-/// `detail.result_json`.
 fn recorded_delivery(f: &Fixture, task: &str, run: &str) -> Value {
     events(f, task)
         .into_iter()
@@ -318,8 +309,6 @@ fn criterion<'a>(show: &'a Value, id: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no {id} in {show:#}"))
 }
 
-/// The review document as `review show --json` gives it, after checking it
-/// was ingested (no `review_invalid` for the run) and cites only real codes.
 fn shown(f: &Fixture, task: &str, r: &Review) -> Value {
     let show = cli(f, &["review", "show", task, "--json"]);
     assert_eq!(show["reviewer_run_id"], json!(r.run), "{show:#}");
@@ -339,7 +328,6 @@ fn shown(f: &Fixture, task: &str, r: &Review) -> Value {
     show
 }
 
-/// The files of the review input folder, sorted.
 fn input_files(r: &Review) -> Vec<String> {
     let mut out: Vec<String> = std::fs::read_dir(r.input())
         .unwrap()
@@ -349,8 +337,6 @@ fn input_files(r: &Review) -> Vec<String> {
     out
 }
 
-/// The lines packet.md shows under `code`'s evidence index entry, up to the
-/// next entry or section.
 fn packet_block(packet: &str, code: &str) -> String {
     let at = packet.find(&format!("\n- {code} | ")).unwrap_or_else(|| panic!("{code} missing from packet.md"));
     packet[at + 1..]
@@ -361,8 +347,6 @@ fn packet_block(packet: &str, code: &str) -> String {
         .join("\n")
 }
 
-/// A verify row's recorded execution error (refused, timed out, incomplete
-/// output, no exit code), from `evidence list --json`'s detail.
 fn execution_error(row: &Value) -> Option<String> {
     (row["detail"]["event"] == "control_plane_rerun")
         .then(|| row["detail"]["error"].as_str().map(str::to_string))
@@ -370,10 +354,6 @@ fn execution_error(row: &Value) -> Option<String> {
         .filter(|e| !e.is_empty())
 }
 
-/// packet.md lists every evidence code, and evidence/<CODE>.txt holds each
-/// whole stored blob (codes of rows whose blob is not readable are skipped).
-/// A verify row with a recorded execution error shows that error under its
-/// packet.md entry and in its evidence file, next to the whole blob.
 fn check_packet_and_evidence(f: &Fixture, task: &str, r: &Review) {
     let packet = std::fs::read_to_string(r.input().join("packet.md")).unwrap();
     for row in evidence_list(f, task) {
@@ -396,14 +376,11 @@ fn check_packet_and_evidence(f: &Fixture, task: &str, r: &Review) {
             }
         }
     }
-    // the fake read the packet and the files thoth wrote, nothing else
     assert_eq!(r.capture["packet"].as_str().unwrap(), packet);
 }
 
 const RESULT_PATH: &str = ".agent/review-input/result.json";
 
-/// AC2, AC3 and AC7: the guidance in the prompt the fake received, and in
-/// the run's prompt.txt.
 fn check_prompt(r: &Review, linux_listed: bool) {
     let received = r.capture["prompt"].as_str().unwrap().to_string();
     let stored = std::fs::read_to_string(r.run_dir.join("prompt.txt")).unwrap();
@@ -432,15 +409,11 @@ fn check_prompt(r: &Review, linux_listed: bool) {
     assert!(received.contains("Every id in \"criteria\" must be one of:"), "{received}");
 }
 
-// --- the deliveries ---------------------------------------------------------
-
 const MAPPING_AC: &str = "AC1: the delivery maps every acceptance criterion to the test that covers it [mapping]";
 const PLAIN_AC: &str = "AC2: the added function returns seven";
 const TEST: &str = "tests/added_test.rs::added_is_seven";
 const GHOST: &str = "tests/ghost.rs::ghost_test_never_written";
 
-/// A mapping for AC1 and AC2, padded with `extra` long entries and a distinct
-/// final one.
 fn mapping(ac2: &str, extra: usize, last: &str) -> Value {
     let mut m = serde_json::Map::new();
     m.insert("AC1".into(), json!(TEST));
@@ -452,17 +425,10 @@ fn mapping(ac2: &str, extra: usize, last: &str) -> Value {
     Value::Object(m)
 }
 
-/// AC1, AC2, AC6, AC7 (and AC5's clean case): three deliveries of one task,
-/// each reviewed in the same review worktree. 1: a mapping whose AC2 test no
-/// evidence holds (REJECT). 2: no mapping at all, a stale extra file left in
-/// review-input before the review (REJECT). 3: a long valid mapping nested
-/// outside the claims plus a mapping in the summary, the implementer's
-/// worktree result.json overwritten before the review (PASS).
 pub fn delivered_result_is_read_from_the_target_run(reviewer: Reviewer) {
     let f = setup(reviewer, &[]);
     let task = create_task(&f, &spec(&[MAPPING_AC, PLAIN_AC], &[]));
 
-    // 1: a misleading mapping
     let misleading = json!({"summary": "first delivery: AC2 is covered by the ghost test",
         "coverage": {"ac_test_map": mapping(GHOST, 0, "FIRST-DELIVERY-END")}});
     let (run1, _) = deliver(&f, &task, &misleading, &[]);
@@ -476,8 +442,8 @@ pub fn delivered_result_is_read_from_the_target_run(reviewer: Reviewer) {
     assert!(c1["note"].as_str().unwrap().contains(GHOST), "{show:#}");
     assert_eq!(r1.capture["mapping_path"], "$.coverage.ac_test_map");
 
-    // 2: no mapping, while run 1's delivery had one
     let missing = json!({"summary": "second delivery: no mapping this time"});
+    reject_for_rework(&f, &task);
     let (run2, _) = deliver(&f, &task, &missing, &[]);
     let r2 = review(&f, reviewer, &task, "r2");
     assert_eq!(r2.target, run2);
@@ -490,28 +456,24 @@ pub fn delivered_result_is_read_from_the_target_run(reviewer: Reviewer) {
     assert_eq!(c1["verdict"], "unmet");
     assert!(c1["note"].as_str().unwrap().contains("no AC-to-test mapping"), "{show:#}");
 
-    // 3: a long valid mapping; the implementer's own file is overwritten
     let summary = format!("third delivery. Mapping: AC1 -> {TEST}; AC2 -> {TEST}.");
     let long = mapping(TEST, 400, "THE-DISTINCT-FINAL-ENTRY");
     let good = json!({"summary": summary, "brief": "third delivery, mapped",
         "report": {"coverage": {"ac_test_map": long}, "optional": {"nested": [1, {"deep": "value"}], "empty": null}}});
+    reject_for_rework(&f, &task);
     let (run3, impl_wt3) = deliver(&f, &task, &good, &["--allow-attempt", "3"]);
-    // a first review of this attempt crashes; its worktree, with the input
-    // written for it plus a stale extra file, is reused by the next one
     let reused = crashed_review(&f, reviewer, &task);
     let input = reused.join(".agent").join("review-input");
     assert!(input.join("result.json").is_file(), "the crashed review got its input");
     let stale = input.join("stale-extra.txt");
     std::fs::write(&stale, "left over from an earlier review\n").unwrap();
     std::fs::write(input.join("result.json"), r#"{"summary":"a previous review's file"}"#).unwrap();
-    // the settled implementer's own file is edited after its delivery
     std::fs::write(impl_wt3.join(".agent").join("result.json"), r#"{"summary":"BOGUS on-disk edit","report":{"coverage":{"ac_test_map":{}}}}"#).unwrap();
     let r3 = review(&f, reviewer, &task, "r3");
     assert_eq!(r3.target, run3);
     assert_eq!(r3.worktree, reused, "the review worktree is reused");
     assert!(!stale.exists(), "the stale file survived the refill");
 
-    // AC1: the file is the whole recorded delivery of the target run
     let file: Value = serde_json::from_str(&std::fs::read_to_string(r3.input().join("result.json")).unwrap()).unwrap();
     let recorded = recorded_delivery(&f, &task, &run3);
     assert_eq!(file, recorded);
@@ -524,7 +486,6 @@ pub fn delivered_result_is_read_from_the_target_run(reviewer: Reviewer) {
     assert_eq!(r3.capture["mapping"].as_object().unwrap().len(), 403);
     assert_eq!(r3.capture["mapping_path"], "$.report.coverage.ac_test_map");
     assert!(r3.capture["result_text"].as_str().unwrap().contains("THE-DISTINCT-FINAL-ENTRY"));
-    // `task result --run` agrees on summary and claims
     let shown_result = cli(&f, &["task", "result", &task, "--run", &run3, "--json"]);
     assert_eq!(shown_result["summary"], json!(summary));
     assert_eq!(
@@ -536,7 +497,6 @@ pub fn delivered_result_is_read_from_the_target_run(reviewer: Reviewer) {
         assert_eq!(a["text"], b["text"]);
     }
 
-    // AC2: the valid review cites real codes holding the mapped test
     let show = shown(&f, &task, &r3);
     assert_eq!(show["verdict"], "PASS", "{show:#}");
     let c1 = criterion(&show, "AC1");
@@ -548,8 +508,6 @@ pub fn delivered_result_is_read_from_the_target_run(reviewer: Reviewer) {
         assert!(text.contains("added_is_seven"), "{code} does not hold the mapped test");
     }
 
-    // the input folder holds packet.md, evidence/ and result.json only, and
-    // no evidence code was invented for the new file
     assert_eq!(input_files(&r3), ["evidence", "packet.md", "result.json"]);
     check_packet_and_evidence(&f, &task, &r3);
     let listed = codes(&f, &task);
@@ -562,10 +520,8 @@ pub fn delivered_result_is_read_from_the_target_run(reviewer: Reviewer) {
     sorted.sort();
     assert_eq!(files, sorted);
 
-    // AC2, AC3, AC7: the instructions, without linux-container
     for r in [&r1, &r2, &r3] {
         check_prompt(r, false);
-        // AC5's clean case: nothing masked, no review_input event
         assert!(review_input_redactions(&f, &task, &r.run).is_empty(), "{}", r.run);
         let started = events(&f, &task)
             .into_iter()
@@ -576,8 +532,6 @@ pub fn delivered_result_is_read_from_the_target_run(reviewer: Reviewer) {
     assert_eq!(r1.start["target_run_id"], json!(run1));
 }
 
-// --- secrets ------------------------------------------------------------------
-
 fn token(body: &str) -> String {
     format!("{}{body}", ["gh", "p_"].concat())
 }
@@ -586,7 +540,6 @@ fn exact_value() -> String {
     ["dummy-rvi-", "exact-value-", "0001"].concat()
 }
 
-/// How often each needle occurs in every key and string of `v`.
 fn occurrences(v: &Value, needle: &str) -> u64 {
     match v {
         Value::String(s) => s.matches(needle).count() as u64,
@@ -616,8 +569,6 @@ fn secret_patch(t1: &str, t2: &str, x: &str) -> Value {
     })
 }
 
-/// Every review-input file, the capture and prompt.txt hold none of
-/// `secrets`.
 fn no_secrets(r: &Review, secrets: &[&str]) {
     let mut texts = vec![
         serde_json::to_string(&r.capture).unwrap(),
@@ -636,10 +587,6 @@ fn no_secrets(r: &Review, secrets: &[&str]) {
     }
 }
 
-/// AC5 (and AC4's unlisted case): deliveries with format and exact-value
-/// secrets in nested values, keys, escaped text and colliding keys. 1: only
-/// the result carries secrets (REJECT, the delivery has no mapping). 2: a
-/// check's output carries one too, through `verify`.
 pub fn delivered_result_is_masked(reviewer: Reviewer) {
     let t1 = token("rviDUMMY0123456789rviDUMMY0123456789");
     let t2 = token("rviOTHER0123456789rviOTHER0123456789");
@@ -661,7 +608,6 @@ pub fn delivered_result_is_masked(reviewer: Reviewer) {
     let exact = occurrences(&patch, &x);
     assert!(github >= 4 && exact >= 3, "{github} {exact}");
 
-    // 1: secrets in the result only
     let (run1, _) = deliver(&f, &task, &patch, &[]);
     let r1 = review(&f, reviewer, &task, "s1");
     assert_eq!(r1.target, run1);
@@ -673,7 +619,7 @@ pub fn delivered_result_is_masked(reviewer: Reviewer) {
     no_secrets(&r1, &[&t1, &t2, &t3, &x]);
     assert_eq!(shown(&f, &task, &r1)["verdict"], "REJECT");
 
-    // 2: and in a check's output
+    reject_for_rework(&f, &task);
     let (run2, _) = deliver(&f, &task, &patch, &[]);
     let v = cli(&f, &["verify", &run2, "--timeout", "120s", "--json"]);
     assert_eq!(v["failures"], 0, "{v:#}");
@@ -685,7 +631,6 @@ pub fn delivered_result_is_masked(reviewer: Reviewer) {
     assert_eq!(r2.target, run2);
     let ev = review_input_redactions(&f, &task, &r2.run);
     assert_eq!(ev.len(), 1, "{ev:#?}");
-    // the check's token: once in packet.md's output tail, once in its file
     assert_eq!(ev[0]["detail"]["kinds"], json!({"github-token": github + 2, "thoth:secrets.json": exact}), "{ev:#?}");
     assert_eq!(ev[0]["detail"]["evidence"], json!([leaky]));
     let file = std::fs::read_to_string(r2.input().join("evidence").join(format!("{leaky}.txt"))).unwrap();
@@ -694,8 +639,6 @@ pub fn delivered_result_is_masked(reviewer: Reviewer) {
     no_secrets(&r2, &[&t1, &t2, &t3, &x]);
     assert!(events(&f, &task).iter().any(|e| e["type"] == "verify_ran" && e["run_id"] == json!(run2)));
 
-    // AC4's unlisted case: the linux-container row is there, the prompt
-    // says nothing about that check
     let packet = r2.capture["packet"].as_str().unwrap();
     assert!(packet.contains("linux-check"), "{packet}");
     let row = evidence_list(&f, &task)
@@ -723,12 +666,6 @@ fn check_masked_result(r: &Review) {
     assert_eq!(v["unrelated"], json!({"number": 7, "flag": true, "text": "kept as it was"}));
 }
 
-// --- checks -----------------------------------------------------------------
-
-/// AC3 and AC4's listed case: silent and loud successes, a failure, a
-/// timeout, a refusal, an incomplete output (exit 0 with output, while a
-/// descendant still held the pipe), a base-only pass and a linux-container
-/// row, all made through `checks` and `verify` with fake scripts.
 pub fn check_evidence_rules(reviewer: Reviewer) {
     let scripts: Vec<Script> = vec![
         ("clippy-quiet", "exit /b 0".into(), "exit 0".into()),
@@ -737,8 +674,6 @@ pub fn check_evidence_rules(reviewer: Reviewer) {
         ("fails", "exit /b 3".into(), "exit 3".into()),
         ("slow", "ping -n 30 127.0.0.1 >nul".into(), "sleep 30".into()),
         ("pending", "exit /b 0".into(), "exit 0".into()),
-        // exits 0 at once; the detached child keeps the output pipe open
-        // past verify's drain grace
         ("incomplete", "echo partial-output-banner\r\nstart /b ping -n 5 127.0.0.1".into(),
             "echo partial-output-banner\nsleep 4 &".into()),
         ("baseonly", r"if exist src\added.rs (exit /b 5) else (exit /b 0)".into(),
@@ -752,7 +687,7 @@ pub fn check_evidence_rules(reviewer: Reviewer) {
         add_check(&f, id, stem);
     }
     approve_checks(&f);
-    add_check(&f, "pending", "pending"); // never approved: refused
+    add_check(&f, "pending", "pending");
     let acs = [
         "AC1: the silent clippy check passes [check:clippy-quiet]",
         "AC2: the silent public-tree check passes [check:tree-quiet]",
@@ -791,7 +726,6 @@ pub fn check_evidence_rules(reviewer: Reviewer) {
     assert!(result_of(&cand, "slow")["error"].as_str().unwrap().contains("timed out"));
     assert!(result_of(&cand, "pending")["exit_code"].is_null());
     assert!(!result_of(&cand, "pending")["error"].as_str().unwrap().is_empty(), "{cand:#}");
-    // incomplete: exit code 0 and output, yet an execution error recorded
     let incomplete = result_of(&cand, "incomplete");
     assert_eq!(incomplete["exit_code"], 0, "{cand:#}");
     assert!(incomplete["stdout_bytes"].as_u64().unwrap() > 0, "{cand:#}");
@@ -800,7 +734,7 @@ pub fn check_evidence_rules(reviewer: Reviewer) {
     assert_eq!(result_of(&base, "baseonly")["exit_code"], 0, "{base:#}");
     let code = |doc: &Value, id: &str| result_of(doc, id)["evidence"].as_str().unwrap().to_string();
 
-    let r = review(&f, reviewer, &task, "c1");
+    let r = review_with(&f, reviewer, &task, "c1", &[("THOTH_TEST_REVIEW_START_SKIPS_REQUIRED_CHECKS", "1")]);
     assert_eq!(r.target, run);
     check_prompt(&r, true);
     for needle in [
@@ -810,7 +744,6 @@ pub fn check_evidence_rules(reviewer: Reviewer) {
     ] {
         assert!(r.capture["prompt"].as_str().unwrap().contains(needle), "{needle}");
     }
-    // the silent rows: empty files, "(no stored output)" in the packet
     let packet = r.capture["packet"].as_str().unwrap();
     for id in ["clippy", "public-tree"] {
         let c = code(&cand, id);
@@ -818,9 +751,6 @@ pub fn check_evidence_rules(reviewer: Reviewer) {
         assert_eq!(std::fs::read_to_string(r.input().join("evidence").join(format!("{c}.txt"))).unwrap(), "");
         assert_eq!(packet_block(packet, &c).trim(), "(no stored output)", "{packet}");
     }
-    // the incomplete, timed-out and refused rows show their recorded error
-    // in packet.md and in their evidence files, the incomplete one next to
-    // its exit 0 and its output
     for id in ["incomplete", "slow", "pending"] {
         let c = code(&cand, id);
         let error = result_of(&cand, id)["error"].as_str().unwrap().to_string();
@@ -855,13 +785,10 @@ pub fn check_evidence_rules(reviewer: Reviewer) {
     expect("AC5", "unmet", vec![code(&cand, "fails")]);
     expect("AC6", "unmet", vec![code(&cand, "slow")]);
     expect("AC7", "unmet", vec![code(&cand, "pending")]);
-    // the base row passed, yet is not promoted to the candidate's success
     expect("AC8", "unmet", vec![code(&cand, "baseonly"), code(&base, "baseonly")]);
     expect("AC9", "met", vec![code(&cand, "linux-container")]);
     expect("AC10", "unmet", vec![code(&cand, "linux-container")]);
     assert!(criterion(&show, "AC10")["note"].as_str().unwrap().contains("not the whole Linux suite"));
-    // an exit-0 check with output and a recorded execution error is not a
-    // pass, not even for a criterion asking for output it did print
     expect("AC11", "unmet", vec![code(&cand, "incomplete")]);
     expect("AC12", "unmet", vec![code(&cand, "incomplete")]);
     for id in ["AC11", "AC12"] {

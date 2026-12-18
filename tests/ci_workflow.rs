@@ -1,12 +1,3 @@
-//! SMALL-13: the CI job that runs when no systemd user manager is usable keeps
-//! a fixed list of integration test files that start no runner. The comment
-//! above that step says how the list is derived. This test derives it the same
-//! way and compares. It checks the repository files CI reads and runs no thoth
-//! command.
-//!
-//! This file never writes one of the derivation's patterns as a literal of its
-//! own: it reads them all from the workflow, so it belongs in the list.
-
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -21,7 +12,6 @@ fn read_lossy(p: &Path) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// The comment block directly above the step, each line without its `#`.
 fn comment_above(lines: &[&str], step: usize) -> Vec<String> {
     let mut block = Vec::new();
     let mut i = step;
@@ -37,7 +27,6 @@ fn comment_above(lines: &[&str], step: usize) -> Vec<String> {
     block
 }
 
-/// Every `-e '...'` argument of the comment's grep command.
 fn patterns_of(comment: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for line in comment {
@@ -52,7 +41,6 @@ fn patterns_of(comment: &[String]) -> Vec<String> {
     out
 }
 
-/// The `#   NAME  (reason)` lines: files left out by hand.
 fn hand_left_out_of(comment: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for line in comment {
@@ -71,7 +59,6 @@ fn hand_left_out_of(comment: &[String]) -> Vec<String> {
     out
 }
 
-/// The names between `tests=(` and its closing `)` in the step.
 fn array_of(lines: &[&str], step: usize) -> Vec<String> {
     let open = lines[step..]
         .iter()
@@ -89,8 +76,6 @@ fn array_of(lines: &[&str], step: usize) -> Vec<String> {
     panic!("the tests=( array is never closed");
 }
 
-/// Paths the public tree leaves out. A checkout of the public tree has no such
-/// file and nothing left to exclude.
 fn public_tree_exclusions() -> Vec<String> {
     let p = root().join("scripts/public_tree.exclude");
     if !p.is_file() {
@@ -133,7 +118,6 @@ fn the_no_runner_list_in_ci_matches_the_derivation_its_comment_gives() {
     sorted.dedup();
     assert_eq!(array, sorted, "the tests array must be sorted, one name per line, without duplicates");
 
-    // tests/*.rs, not tests/common/ or other folders.
     let mut files: Vec<(String, String)> = Vec::new();
     for entry in std::fs::read_dir(root().join("tests")).expect("tests/ exists") {
         let path = entry.unwrap().path();
@@ -167,16 +151,9 @@ fn the_no_runner_list_in_ci_matches_the_derivation_its_comment_gives() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// CI-2: the workflow can be started by hand anywhere, pushes elsewhere stay
-// skipped, and a manual run is not cancelled by a push. Reads the workflow
-// file, which is the interface GitHub reads.
-
 const REPO_CONDITION: &str = "github.repository == 'johnny-lo/Thoth'";
 const DISPATCH_CONDITION: &str = "github.event_name == 'workflow_dispatch'";
 
-/// Lines of a top-level section (`key:` at column 0): everything up to the
-/// next top-level line, comments and blank lines removed.
 fn top_level_section<'a>(lines: &[&'a str], key: &str) -> Vec<&'a str> {
     let header = format!("{key}:");
     let start = lines
@@ -197,13 +174,11 @@ fn ci_can_be_started_by_hand_and_a_push_does_not_cancel_a_manual_run() {
     let lines: Vec<&str> = ci.lines().collect();
     let mut problems: Vec<String> = Vec::new();
 
-    // `on:` keeps a trigger for workflow_dispatch.
     let on = top_level_section(&lines, "on");
     if !on.iter().any(|l| l.trim_end() == "  workflow_dispatch:") {
         problems.push("the `on:` block has no `workflow_dispatch:`".to_string());
     }
 
-    // Every job key directly under `jobs:` carries the guard.
     let jobs = top_level_section(&lines, "jobs");
     let job_starts: Vec<usize> = jobs
         .iter()
@@ -240,7 +215,6 @@ fn ci_can_be_started_by_hand_and_a_push_does_not_cancel_a_manual_run() {
         }
     }
 
-    // The concurrency group tells the event name apart.
     let concurrency = top_level_section(&lines, "concurrency");
     match concurrency.iter().find(|l| l.trim_start().starts_with("group:")) {
         None => problems.push("the concurrency block has no `group:`".to_string()),

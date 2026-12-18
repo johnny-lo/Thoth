@@ -4,8 +4,6 @@ fn default_risk() -> String {
     "normal".to_string()
 }
 
-/// v6 section 6.3 task spec template. Unknown keys are preserved by the caller
-/// (the raw JSON text is what gets stored), not by this struct.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskSpec {
     pub goal: String,
@@ -18,7 +16,6 @@ pub struct TaskSpec {
     pub excluded_alternatives: Vec<String>,
     #[serde(default = "default_risk")]
     pub risk: String,
-    /// Ids of approved checks (`thoth checks`) this task needs to pass.
     #[serde(default)]
     pub checks: Vec<String>,
 }
@@ -35,8 +32,6 @@ pub enum SpecError {
     BadRisk(String),
     #[error("spec.checks is invalid: {0}")]
     BadChecks(String),
-    /// S3-8: `task_type` or `difficulty` holds something other than one of
-    /// its listed strings (null counts as absent).
     #[error("spec.{key} must be one of {allowed} (or left out), got {value}")]
     BadLabel {
         key: &'static str,
@@ -45,10 +40,7 @@ pub enum SpecError {
     },
 }
 
-/// S3-8: the optional `task_type` label. Read from the raw JSON by
-/// `labels` and by `recommend`'s selection; `TaskSpec` has no field for it.
 pub const TASK_TYPES: &[&str] = &["code", "research", "review", "docs", "mechanical"];
-/// S3-8: the optional `difficulty` label, read the same way.
 pub const DIFFICULTIES: &[&str] = &["low", "normal", "high"];
 
 fn check_label(
@@ -67,8 +59,6 @@ fn check_label(
     }
 }
 
-/// The spec's `task_type` and `difficulty` as written; `None` when a key is
-/// absent, null or not a string. For event details, so it does not validate.
 pub fn labels(json: &str) -> (Option<String>, Option<String>) {
     let Ok(raw) = serde_json::from_str::<serde_json::Value>(json) else {
         return (None, None);
@@ -77,26 +67,14 @@ pub fn labels(json: &str) -> (Option<String>, Option<String>) {
     (read("task_type"), read("difficulty"))
 }
 
-/// The `task_type` values whose delivery is a document (a spec, a research
-/// report, a review verdict) rather than code: `task accept` closes these, and
-/// `task close` takes them from `in_review` (DOC-1).
 pub const DOCUMENT_TASK_TYPES: &[&str] = &["docs", "research", "review"];
 
-/// Whether the spec's `task_type` is one of `DOCUMENT_TASK_TYPES`. `false` for
-/// any other value, an absent or non-string key, and JSON that does not parse;
-/// like `labels`, it reads the raw JSON and does not validate. Deliberately not
-/// "the spec has no checks": a document task may have its own checks.
 pub fn is_document_task(json: &str) -> bool {
     labels(json)
         .0
         .is_some_and(|t| DOCUMENT_TASK_TYPES.contains(&t.as_str()))
 }
 
-/// Whether the spec's `task_type` is exactly `research` (RES-1a): only these
-/// tasks get web tools and must deliver sourced `research` claims. `false` for
-/// every other value, including the other document types `docs` and `review`,
-/// an absent or non-string key, and JSON that does not parse. Reads the raw
-/// JSON like `is_document_task`, so a run's spec copy works too.
 pub fn is_research_task(json: &str) -> bool {
     labels(json).0.as_deref() == Some("research")
 }
@@ -129,78 +107,45 @@ pub fn parse_spec(json: &str) -> Result<TaskSpec, SpecError> {
     Ok(spec)
 }
 
-/// brief §9: what a rework dispatch adds to the **run's** copy of the spec.
-///
-/// The task's own spec is never touched by a rework - only `task update-spec`
-/// edits that, and only a Supervisor runs it. `TaskSpec` ignores this key
-/// (serde drops unknown fields), so every existing reader keeps working and
-/// only `parse_rework` looks at it.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ReworkAddendum {
     pub attempt: i64,
     pub previous_run: String,
-    /// The attempt number of `previous_run` - the run whose commits the new
-    /// worktree starts from and whose review produced `unmet`. **Not**
-    /// `attempt - 1`: `latest_completed_run_for_role` skips runs that never
-    /// completed, so after a crashed attempt and an `--allow-attempt` override
-    /// the findings can be two or more attempts old (R2, fix round 1). `0`
-    /// means there was no completed previous run to point at.
     #[serde(default)]
     pub previous_attempt: i64,
     #[serde(default)]
     pub previous_candidate: String,
-    /// One line per unmet acceptance criterion, already flattened by
-    /// `commands::dispatch::fold_findings`.
     #[serde(default)]
     pub unmet: Vec<String>,
     #[serde(default)]
     pub extra_findings: Vec<String>,
-    /// REV-2: the advisory findings (an unmet criterion or extra finding
-    /// whose category `review_json::category_blocks` says does not block),
-    /// formatted like `unmet` and `extra_findings`. Not required fixes; a run
-    /// spec written before REV-2 has no such key and reads back empty.
     #[serde(default)]
     pub advisory: Vec<String>,
+    #[serde(default)]
+    pub spec_rewrite: bool,
 }
 
-/// Reads the `rework` key back out of a run's spec, if there is one. Never
-/// fails: a spec with no addendum, an unparseable spec and a `rework` value of
-/// the wrong shape are all simply "no addendum".
 pub fn parse_rework(spec_json: &str) -> Option<ReworkAddendum> {
     let v: serde_json::Value = serde_json::from_str(spec_json).ok()?;
     let r = v.get("rework")?;
     serde_json::from_value(r.clone()).ok()
 }
 
-/// What a dispatch out of `unverified` adds to the **run's** copy of the spec
-/// when the newest implementer run's `result.json` was rejected at ingest (a
-/// `result_invalid` event). Same rules as `ReworkAddendum`: the task's own spec
-/// is untouched, `TaskSpec` ignores the key, and only `parse_reroute` reads it.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RerouteAddendum {
     pub previous_run: String,
-    /// The event's `detail.reason`, verbatim.
     pub reason: String,
-    /// The event's `detail.rule` (v6 §2.5), when it recorded one.
     #[serde(default)]
     pub rule: Option<i64>,
 }
 
-/// Reads the `reroute` key back out of a run's spec, if there is one. Never
-/// fails: a missing key, an unparseable spec and a value of the wrong shape are
-/// all simply "no addendum".
 pub fn parse_reroute(spec_json: &str) -> Option<RerouteAddendum> {
     let v: serde_json::Value = serde_json::from_str(spec_json).ok()?;
     let r = v.get("reroute")?;
     serde_json::from_value(r.clone()).ok()
 }
 
-/// RD-2 (H14): the refusal message when `raw` holds what the masker takes for
-/// a secret, `None` when it holds none. Lines are numbered from the raw text,
-/// fields from the parsed string values, so a value escaped in the file is
-/// still found. The message names kinds, field paths and line numbers only.
 pub(crate) fn secret_refusal(raw: &str, masker: &crate::redact::Masker) -> Option<String> {
-    // kind -> the lines it is on, kinds in the order they were first found
     let mut line_kinds: Vec<(String, Vec<usize>)> = Vec::new();
     let mut lines: Vec<usize> = Vec::new();
     for (i, line) in raw.split('\n').enumerate() {
@@ -243,10 +188,6 @@ pub(crate) fn secret_refusal(raw: &str, masker: &crate::redact::Masker) -> Optio
     ))
 }
 
-/// Every `KIND in PATH` for the string values and (RD-4) the object keys
-/// under `v`, in walk order (array index, then object keys by name), without
-/// repeats. A key is checked as parsed, so a `\u` escape in the file hides
-/// nothing; in a path, a key stands masked.
 fn walk_strings(v: &serde_json::Value, path: String, masker: &crate::redact::Masker, out: &mut Vec<String>) {
     match v {
         serde_json::Value::String(s) => {
@@ -264,7 +205,6 @@ fn walk_strings(v: &serde_json::Value, path: String, masker: &crate::redact::Mas
         }
         serde_json::Value::Object(map) => {
             for (key, item) in map {
-                // a key may itself be a secret
                 let spans = masker.find(key);
                 let key = masker.mask_text(key).0;
                 let child = if path.is_empty() { key } else { format!("{path}.{key}") };
@@ -327,7 +267,6 @@ mod tests {
     #[test]
     fn secret_refusal_checks_object_keys_even_when_escaped() {
         let token = format!("{}{}", ["gh", "p_"].concat(), "dummyDUMMY0123456789dummyDUMMY012345");
-        // the token's first letter written as a \u escape
         let escaped = format!("\\u{:04x}{}", u32::from('g'), &token[1..]);
         let m = crate::redact::Masker::from_pairs(&[("dummy-rd4-key-value", "env:RD4_X")]);
         let raw = format!(
@@ -412,8 +351,6 @@ mod tests {
     fn with_labels(extra: &str) -> String {
         format!(r#"{{"goal":"g","acceptance_criteria":["AC1: x"]{extra}}}"#)
     }
-
-    // S3-8 AC1: the two optional labels.
 
     #[test]
     fn a_task_type_of_coding_is_rejected_and_the_message_lists_the_five_values() {
@@ -557,7 +494,6 @@ mod tests {
           }
         }"#;
 
-        // `TaskSpec` drops the unknown key, so every existing reader still works
         let s = parse_spec(reworked).unwrap();
         assert_eq!(s.goal, "Add a retry to the uploader");
         assert_eq!(s.risk, "normal");
@@ -571,11 +507,9 @@ mod tests {
         assert!(r.unmet[0].contains("the retry never fires"));
         assert_eq!(r.extra_findings, vec!["minor: a stray TODO".to_string()]);
 
-        // a plain spec has no addendum, and junk is not a panic
         assert!(parse_rework(FULL).is_none());
         assert!(parse_rework("{not json").is_none());
         assert!(parse_rework(r#"{"rework": 7}"#).is_none());
-        // a partial addendum fills in the defaults rather than failing
         let partial = parse_rework(r#"{"rework":{"attempt":3,"previous_run":"R"}}"#).unwrap();
         assert_eq!(partial.attempt, 3);
         assert!(partial.unmet.is_empty());

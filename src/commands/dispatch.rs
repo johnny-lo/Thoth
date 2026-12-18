@@ -79,8 +79,6 @@ fn normalize_finding(note: &str) -> String {
         .to_string()
 }
 
-/// Returns the repeated reason only after three consecutive post-spec failures.
-/// Event sequence, rather than timestamps or review row ordering, is authoritative.
 pub fn stuck_reason(conn: &rusqlite::Connection, task_id: &str) -> Result<Option<StuckReason>> {
     let events = state::events_since(conn, 0, Some(task_id))?;
     let spec_seq = events
@@ -124,10 +122,6 @@ pub fn stuck_reason(conn: &rusqlite::Connection, task_id: &str) -> Result<Option
         return Ok(None);
     }
     let last = &rejects[rejects.len() - STUCK_REPEATS..];
-    // REV-2 (AC2): only blocking findings count. The verdict event's
-    // `criteria` carry no category, so each REJECT's class comes from the
-    // review record its `review_id` points at; `None` here (no such record,
-    // or unreadable findings) makes every criterion of that REJECT blocking.
     let reviews = state::list_reviews_for_task(conn, task_id)?;
     let findings_of = |d: &serde_json::Value| -> Option<crate::review_json::Findings> {
         let id = d["review_id"].as_str()?;
@@ -178,43 +172,17 @@ pub fn stuck_reason(conn: &rusqlite::Connection, task_id: &str) -> Result<Option
 
 pub struct DispatchArgs<'a> {
     pub task: &'a str,
-    /// A profile id (`auto` is refused, RJ-1).
     pub profile: &'a str,
-    /// `--model` as typed; `None` keeps the model of the attempt's previous
-    /// implementer run, and is refused when there is none (RJ-1).
     pub model: Option<&'a str>,
-    /// `--timeout`; `None` takes the default for the effort sent (SMALL-9b).
     pub timeout_seconds: Option<u64>,
     pub allowed_tools: &'a str,
-    /// One-shot override for `tasks.attempt_cap`: permit this dispatch if the
-    /// attempt it computes is at most `N`. Writes nothing, so the next dispatch
-    /// is gated again (Open question 11).
     pub allow_attempt: Option<i64>,
-    /// `--effort`, as typed; validated by `run` before anything is written.
     pub effort: Option<&'a str>,
-    /// `--reason`, as typed (DT-2); trimmed and checked by `run`.
     pub reason: Option<&'a str>,
-    /// `--skip-spec-review`, as typed (SR-1); trimmed and checked by `run`.
     pub skip_spec_review: Option<&'a str>,
     pub json: bool,
 }
 
-/// brief §7, widened by three rulings and then by Phase 2. Phase 1's Open
-/// question 17 admitted `in_review` (reroute) and `unverified` (the result file
-/// was invalid); its Task 9 controller ruling admitted `failed` (the runner
-/// marks a task failed on several of its own exit paths - see
-/// `classify_outcome` and the DB-poll-failure branch in `runner.rs` - and that
-/// task must stay re-dispatchable). Phase 2 adds `reject`, which is v6 §6.2's
-/// rework loop and the one entry status that **bumps the attempt** rather than
-/// reusing it.
-///
-/// `dispatch` itself never assigns `failed` to the task: on its own launch
-/// failure it restores the task to whatever status it found it in and marks
-/// only the stillborn run row `failed` (see `run` below).
-///
-/// Single source of truth for both the fast-path human-readable gate
-/// (`dispatch_allowed`) and the conditional `UPDATE ... WHERE status IN (...)`
-/// that enforces it inside the transaction (Important 1).
 pub const DISPATCH_ENTRY_STATUSES: &[TaskStatus] = &[
     TaskStatus::Queued,
     TaskStatus::Interrupted,
@@ -224,28 +192,8 @@ pub const DISPATCH_ENTRY_STATUSES: &[TaskStatus] = &[
     TaskStatus::Reject,
 ];
 
-/// v6 §6.2: at low and normal risk the control plane folds the reviewer's
-/// findings into the next attempt's spec by itself; at important and high risk
-/// it refuses and sends the Supervisor to `task update-spec`, because a
-/// mechanical fold of a subtle finding is exactly how a spec quietly stops
-/// meaning what the human meant. A risk the control plane cannot read or does
-/// not recognise is not in this list either, so it fails closed onto the
-/// Supervisor rather than onto an automatic fold.
-///
-/// That refusal used to be permanent (trial 20's first important-risk REJECT):
-/// `task update-spec` never moves the task off `reject`, so a dispatch that
-/// only checks risk and status refuses the same task forever. See
-/// `spec_rewritten_since_reject`, which is what lets a dispatch through once
-/// the Supervisor has actually rewritten the spec.
 pub const AUTO_FOLD_RISKS: [&str; 2] = ["low", "normal"];
 
-/// v6 §6.2's escape hatch for an important/high rework: the control plane will
-/// not fold findings itself, but it will let the dispatch through once the
-/// Supervisor's rewrite is *newer* than the REJECT it answers - not merely
-/// present somewhere in the task's history. Comparing event `seq` (not
-/// timestamps, which are only second-resolution and can tie) is what makes a
-/// REJECT recorded after an update-spec refuse again rather than replaying a
-/// stale rewrite.
 pub fn spec_rewritten_since_reject(conn: &rusqlite::Connection, task_id: &str) -> Result<bool> {
     let events = state::events_since(conn, 0, Some(task_id))?;
     let newest_reject_seq = events
@@ -271,14 +219,40 @@ pub fn spec_rewritten_since_reject(conn: &rusqlite::Connection, task_id: &str) -
     Ok(newest_spec_updated_seq.is_some_and(|s| s > reject_seq))
 }
 
+pub fn triage_refusal(task_id: &str, t: &crate::triage::Triage) -> Option<String> {
+    use crate::triage::{PROCESS_ONLY, SPEC_ERROR};
+    let what = match t.route {
+        PROCESS_ONLY => format!(
+            "it has process, format or evidence findings only ({}), and a new implementer attempt is never started for those",
+            if t.classes.process.is_empty() { "none listed".to_string() } else { t.classes.process.join(", ") }
+        ),
+        SPEC_ERROR if !t.spec_rewritten => format!(
+            "it has spec_error findings ({}) and the spec's content has not changed since the REJECT",
+            t.classes.spec_errors.join(", ")
+        ),
+        SPEC_ERROR if t.classes.behaviour.is_empty() => format!(
+            "it has spec_error findings ({}) and no behaviour finding, so the rewritten spec is judged on the same candidate",
+            t.classes.spec_errors.join(", ")
+        ),
+        _ => return None,
+    };
+    let way = if t.reopen_refusal().is_none() {
+        format!("review the same candidate again with `thoth review reopen {task_id} --reason TEXT`")
+    } else {
+        format!("rewrite the spec with `thoth task update-spec {task_id} -f FILE --json`")
+    };
+    Some(format!(
+        "task {task_id} is not reworked: its newest review {} is a REJECT of route {}: {what}. {}{way}, or close the task with `thoth task close {task_id} --reason TEXT`; no flag lifts this",
+        t.review_id,
+        t.route,
+        t.repeat.as_ref().filter(|_| !t.spec_rewritten).map(|r| format!("It repeats REJECT {} of the same candidate. ", r.review_id)).unwrap_or_default(),
+    ))
+}
+
 pub fn dispatch_allowed(task_status: &str) -> bool {
     DISPATCH_ENTRY_STATUSES.iter().any(|s| s.as_str() == task_status)
 }
 
-/// Phase 1 always reused the attempt, because "the reject flow that bumps it is
-/// Phase 2". This is that flow. Only a dispatch out of `reject` increments,
-/// which is also what gives the rework a fresh worktree while a reroute keeps
-/// the existing one (brief §9).
 pub fn next_attempt(existing_max: Option<i64>, from_reject: bool) -> i64 {
     let current = existing_max.unwrap_or(1).max(1);
     if from_reject {
@@ -288,21 +262,14 @@ pub fn next_attempt(existing_max: Option<i64>, from_reject: bool) -> i64 {
     }
 }
 
-/// What `fold_findings` makes of a review: the two required lists a rework
-/// addendum carries, and (REV-2) the advisory findings it lists apart.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FoldedFindings {
-    /// One line per blocking unmet criterion, and per unsupported source.
     pub unmet: Vec<String>,
-    /// One line per blocking extra finding, and per unreachable source.
     pub extra: Vec<String>,
-    /// REV-2: one line per advisory unmet criterion (`ID: NOTE`), then one
-    /// per advisory extra finding (`SEVERITY: NOTE`), in document order.
     pub advisory: Vec<String>,
 }
 
 impl FoldedFindings {
-    /// Every line folded in, required and advisory.
     pub fn len(&self) -> usize {
         self.unmet.len() + self.extra.len() + self.advisory.len()
     }
@@ -312,16 +279,6 @@ impl FoldedFindings {
     }
 }
 
-/// brief §9: flattens a review's `findings` into the lists a rework addendum
-/// carries - one line per unmet criterion, one per extra finding. REV-2: a
-/// finding whose category is advisory (`review_json::category_blocks`; no
-/// category blocks) goes to `advisory` instead of the required lists. A
-/// research source check's findings (`sources` not empty) are not split: all
-/// of them stay required.
-///
-/// Text, not structure, because the consumer is a prompt. Unparseable findings
-/// fold to nothing: a rework with no addendum is a worse outcome than no rework,
-/// but a panic here would be worse than both.
 pub fn fold_findings(findings_json: &str, sources: &[crate::review_json::SourceToCheck]) -> FoldedFindings {
     let Ok(f) = serde_json::from_str::<crate::review_json::Findings>(findings_json) else {
         return FoldedFindings::default();
@@ -382,15 +339,10 @@ pub fn fold_findings(findings_json: &str, sources: &[crate::review_json::SourceT
     FoldedFindings { unmet, extra, advisory }
 }
 
-/// brief §9: the run's spec is the task spec plus a `rework` object. The task's
-/// own spec is untouched, so a later `task update-spec` diffs against what the
-/// Supervisor wrote rather than against a machine-folded copy.
 pub fn rework_spec(task_spec: &str, addendum: &crate::spec::ReworkAddendum) -> Result<String> {
     spec_with_addendum(task_spec, "rework", serde_json::to_value(addendum)?)
 }
 
-/// The same for a reroute out of `unverified`: the run's spec is the task spec
-/// plus a `reroute` object, and the task's own spec is untouched.
 pub fn reroute_spec(task_spec: &str, addendum: &crate::spec::RerouteAddendum) -> Result<String> {
     spec_with_addendum(task_spec, "reroute", serde_json::to_value(addendum)?)
 }
@@ -406,12 +358,8 @@ fn spec_with_addendum(task_spec: &str, key: &str, addendum: serde_json::Value) -
     Ok(v.to_string())
 }
 
-/// The addenda a handoff carries over from the run it continues.
 pub(crate) const CARRIED_ADDENDA: [&str; 2] = ["rework", "reroute"];
 
-/// `run_spec` with the previous run's `rework` and `reroute` objects copied
-/// in verbatim, where the previous run's spec has them (S3-10 AC10). A
-/// previous spec that is not a JSON object carries nothing.
 pub(crate) fn carry_addenda(run_spec: &str, previous_spec: &str) -> Result<String> {
     let previous: serde_json::Value =
         serde_json::from_str(previous_spec).unwrap_or(serde_json::Value::Null);
@@ -424,11 +372,6 @@ pub(crate) fn carry_addenda(run_spec: &str, previous_spec: &str) -> Result<Strin
     Ok(out)
 }
 
-/// Why the task's newest implementer run was sent to `unverified`, if it was
-/// because its result.json was rejected at ingest: that run's newest
-/// `result_invalid` event. `None` when the newest implementer run has no such
-/// event - an `unverified` made by an invalid review, for one - or when a
-/// `result_ingested` event for the run came after it.
 pub fn reroute_addendum(
     conn: &rusqlite::Connection,
     task_id: &str,
@@ -448,8 +391,6 @@ pub fn reroute_addendum(
                 || e.event_type == event_type::RESULT_INGESTED)
                 && e.run_id.as_deref() == Some(&run.run_id)
         });
-    // A later accepted ingest of the same run (`submit --run`) means the
-    // rejection is already fixed, so there is nothing current to quote.
     let Some(event) = event.filter(|e| e.event_type == event_type::RESULT_INVALID) else {
         return Ok(None);
     };
@@ -466,10 +407,6 @@ pub fn reroute_addendum(
     }))
 }
 
-/// S3-9 AC1: the run a dispatch out of `interrupted` or `failed` continues.
-/// The newest implementer run of `attempt` that started (by run id, the same
-/// order as `list_runs_for_task`), if it ended `interrupted` or `failed`. The
-/// profile does not matter: going back to the same profile is a handoff too.
 pub fn handoff_source(
     conn: &rusqlite::Connection,
     task_id: &str,
@@ -487,10 +424,6 @@ pub fn handoff_source(
         }))
 }
 
-/// S3-9 AC5: two runs are on different providers only when both the provider
-/// label (trimmed, case-insensitive) and the harness differ. A provider label
-/// is self-chosen, so the same CLI under another label is not another
-/// provider. An unknown `from` provider counts as different.
 pub fn is_cross_provider(
     from_provider: Option<&str>,
     from_harness: &str,
@@ -502,9 +435,6 @@ pub fn is_cross_provider(
     provider_differs && from_harness != to_harness
 }
 
-/// Removes the worktree's handoff file if dispatch is dropped before its
-/// transaction commits (S3-9 AC3), so a refused dispatch leaves no file a
-/// later worker could read as current.
 struct HandoffCleanup<'a> {
     worktree: Option<&'a Path>,
 }
@@ -519,7 +449,6 @@ impl Drop for HandoffCleanup<'_> {
 
 pub fn run(paths: &Paths, cwd: &Path, args: DispatchArgs<'_>) -> Result<i32> {
     use crate::commands::auto_pick;
-    // RJ-1: `auto` is refused before anything else.
     auto_pick::refuse_auto(
         crate::model::role::IMPLEMENTER,
         args.task,
@@ -527,7 +456,6 @@ pub fn run(paths: &Paths, cwd: &Path, args: DispatchArgs<'_>) -> Result<i32> {
         args.model,
         args.effort,
     )?;
-    // S3-7: reject a bad level before a run row, worktree or event exists.
     let effort_given = args
         .effort
         .map(crate::adapter::effort::parse_level)
@@ -543,8 +471,6 @@ pub fn run(paths: &Paths, cwd: &Path, args: DispatchArgs<'_>) -> Result<i32> {
     let task_id = ids::resolve_prefix(&state::list_task_ids(&conn)?, args.task)?;
     let task = state::get_task(&conn, &task_id)?
         .ok_or_else(|| anyhow::anyhow!("task {task_id} disappeared"))?;
-    // DEMO-1 (AC3): a demo profile outside a demo state directory is refused
-    // before the task's status is read, so the refusal never depends on it.
     crate::adapter::demo::refuse_outside_demo_home(paths, args.profile)?;
     if !dispatch_allowed(&task.status) {
         bail!(
@@ -554,12 +480,8 @@ pub fn run(paths: &Paths, cwd: &Path, args: DispatchArgs<'_>) -> Result<i32> {
         );
     }
 
-    // SR-1 (H11): the spec review gate. Both refusals come before anything
-    // is picked, probed or written.
     let sr = spec_review::state(&conn, &task)?;
     let sr_required = spec_review::required(&conn, &task)?;
-    // Stuck stops every dispatch, first or not, whatever the risk; the skip
-    // flag does not apply.
     if sr.stalled {
         let tail = &sr.streak_ids[sr.streak_ids.len().saturating_sub(3)..];
         bail!(
@@ -577,7 +499,6 @@ pub fn run(paths: &Paths, cwd: &Path, args: DispatchArgs<'_>) -> Result<i32> {
             None => "no spec review is recorded".to_string(),
             Some(n) if n.verdict == SpecVerdict::Revise.as_str() => {
                 let mut why = format!("the newest spec review {} is REVISE", n.spec_review_id);
-                // SR-3: the reviewer's edits are waiting for the author.
                 if sr.pending_edits {
                     why.push_str(&format!(
                         "; its {} edits await the author check: thoth spec review confirm {task_id} \
@@ -604,24 +525,14 @@ pub fn run(paths: &Paths, cwd: &Path, args: DispatchArgs<'_>) -> Result<i32> {
         );
     }
 
-    // I1 (fix round 1): every decision below - the attempt number, the
-    // worktree, the cap, the risk gate, the findings fold - is derived from
-    // *this one* status, read before any transaction opened. It is therefore
-    // the only status the transaction at the bottom may commit against; see
-    // the `transition_task_status` call there. `dispatch_allowed` above stays
-    // the fast pre-check over the whole entry set.
     let entry_status = TaskStatus::parse(&task.status)?;
     let from_reject = entry_status == TaskStatus::Reject;
     let attempt = next_attempt(state::max_attempt(&conn, &task_id)?, from_reject);
-    // The run a rework folds in.
     let rework_from = if from_reject {
         state::latest_completed_run_for_role(&conn, &task_id, crate::model::role::IMPLEMENTER)?
     } else {
         None
     };
-    // DT-2: the newest implementer run of this attempt, whose model and
-    // effort a left-out `--model` / `--effort` keeps (RJ-1). A rework is a new
-    // attempt, so it has none.
     let previous_run = state::list_runs_for_task(&conn, &task_id)?
         .into_iter()
         .rfind(|r| r.attempt == attempt && r.role == crate::model::role::IMPLEMENTER);
@@ -633,10 +544,7 @@ pub fn run(paths: &Paths, cwd: &Path, args: DispatchArgs<'_>) -> Result<i32> {
     };
     crate::adapter::demo::require_launchable(&paths.home, &profile.profile_id, &profile.harness)?;
     let adapter = crate::adapter::for_harness(&profile.harness);
-    // MODELS-1: what a model-rule refusal lists (the stored list).
     let known_models = crate::model_list::known_models_text(&gconn, &profile);
-    // RJ-1: the model and effort the commander gave, or the previous run's.
-    // Every check writes nothing, so a refusal leaves nothing behind.
     let choice = auto_pick::choose(
         &gconn,
         &auto_pick::Request {
@@ -652,10 +560,6 @@ pub fn run(paths: &Paths, cwd: &Path, args: DispatchArgs<'_>) -> Result<i32> {
     )?;
     let require_reason = crate::commands::settings::require_reason(&paths.home);
     auto_pick::require_reason_gate(&task_id, "dispatch", reason.as_deref(), require_reason)?;
-    // FC-1 (H4): the ranking is read to see whether the profile has
-    // recovered or is parked for another quota group; an unreadable ranking
-    // does not stop the dispatch. SMALL-9a: the quota reserve refuses here,
-    // after the refusals above and before the login check starts the CLI.
     let ranked = crate::commands::usage::ranked_candidates(
         paths,
         crate::model::role::IMPLEMENTER,
@@ -674,9 +578,6 @@ pub fn run(paths: &Paths, cwd: &Path, args: DispatchArgs<'_>) -> Result<i32> {
     let recovered = own.is_some_and(|c| c.recovered && c.profile.status == "rate_limited");
     let parked_elsewhere = own.is_some_and(|c| c.parked_elsewhere);
 
-    // Pre-flight: refuse to burn a worktree on a profile that is not logged in.
-    // `probe_auth` is the silent half of `profile check`, so dispatch's own
-    // --json output stays a single JSON document.
     let (_probed, auth) = crate::commands::profile::probe_auth(paths, &profile.profile_id)?;
     if !auth.logged_in {
         bail!(
@@ -689,25 +590,15 @@ pub fn run(paths: &Paths, cwd: &Path, args: DispatchArgs<'_>) -> Result<i32> {
     }
     plan_label::remember_or_warn(&gconn, &profile.profile_id, auth.subscription_type.as_deref());
     crate::login_name::remember_or_warn(&gconn, &profile.profile_id, auth.email.as_deref());
-    // MODELS-1: the list the login check just read is stored, then the model
-    // is checked against it (agy) or against the models a run proved this
-    // account cannot use (Claude), still before anything is written.
     let fresh_models = crate::model_list::remember_or_warn(&gconn, &profile.profile_id, &auth);
     let model_warning =
         crate::model_list::check_launch(&gconn, &profile, &choice.model, fresh_models.as_ref())?;
-    // FC-1: the auth check just passed, so a `logged_out` profile is marked
-    // active again once the run row exists (below).
     let logged_in_again = profile.status == "logged_out";
 
-    // Open question 21's ruling: a profile marked `rate_limited` is warned about,
-    // not refused. The operator often knows the window reset before the DB does,
-    // and refusing would force an extra `profile check` round trip. The timestamp
-    // comes from the newest `rate_limited` quota event, which is what parked it.
     let mut warnings: Vec<String> = Vec::new();
     warnings.extend(model_warning);
     warnings.extend(reserve_note);
     let launch = auto_pick::launch_settings(&gconn, &choice, &profile);
-    // SMALL-9b: the effort sent picks the limit; the previous run's is never kept.
     let timeout_seconds = args
         .timeout_seconds
         .unwrap_or_else(|| crate::adapter::effort::default_timeout_secs(launch.effort.as_deref()));
@@ -715,10 +606,6 @@ pub fn run(paths: &Paths, cwd: &Path, args: DispatchArgs<'_>) -> Result<i32> {
         warnings.push(note);
     }
     warnings.extend(choice.warning());
-    // S3-8 AC4: a profile whose window reset since it was parked is marked
-    // active once the run row exists (below), so it is not warned about; FC-1:
-    // an antigravity profile parked for another quota group than this
-    // model's is not warned about either.
     if profile.status == "rate_limited" && !recovered && !parked_elsewhere {
         let since = global::list_quota_events(&gconn, &profile.profile_id)?
             .into_iter()
@@ -732,10 +619,6 @@ pub fn run(paths: &Paths, cwd: &Path, args: DispatchArgs<'_>) -> Result<i32> {
             id = profile.profile_id
         ));
     }
-    // M11 (fix round 1): warnings must reach the human even when dispatch goes
-    // on to fail later (worktree ensure, spawn_runner) - the earlier code only
-    // printed them on the success path, so a `rate_limited` warning computed
-    // above could be silently lost if the run never actually started.
     let json_mode = args.json;
     let emit_warnings = |warnings: &[String]| {
         if !json_mode {
@@ -745,13 +628,18 @@ pub fn run(paths: &Paths, cwd: &Path, args: DispatchArgs<'_>) -> Result<i32> {
         }
     };
 
-    // S3-9 AC1: whether this dispatch continues a run that stopped early.
     let handoff_from = if matches!(entry_status, TaskStatus::Interrupted | TaskStatus::Failed) {
         handoff_source(&conn, &task_id, attempt)?
     } else {
         None
     };
 
+    if from_reject {
+        if let Some(why) = crate::triage::of_task(&conn, &task)?.and_then(|t| triage_refusal(&task_id, &t)) {
+            emit_warnings(&warnings);
+            bail!("{why}");
+        }
+    }
     if matches!(entry_status, TaskStatus::Reject | TaskStatus::Unverified) {
         if let Some(reason) = stuck_reason(&conn, &task_id)? {
             let message = reason.message(&task_id);
@@ -759,18 +647,12 @@ pub fn run(paths: &Paths, cwd: &Path, args: DispatchArgs<'_>) -> Result<i32> {
         }
     }
 
-    // brief §9: the rework path. All three refusals happen before a worktree
-    // exists, because each of them means "do not start this run at all".
     let mut rework: Option<crate::spec::ReworkAddendum> = None;
-    // AC3: which of the two rework paths actually happened, for `--json`.
-    // `None` outside a `reject` dispatch entirely.
     let mut folded_by: Option<&'static str> = None;
     let attempt_cap = state::get_task_attempt_cap(&conn, &task_id)?;
     if from_reject {
         let ceiling = args.allow_attempt.unwrap_or(attempt_cap);
         if attempt > ceiling {
-            // M11: a warning computed above (a `rate_limited` profile) must
-            // still reach the human on a path that fails afterwards.
             emit_warnings(&warnings);
             bail!(
                 "task {task_id} would be attempt {attempt}, past its cap of {attempt_cap}. \
@@ -778,15 +660,12 @@ pub fn run(paths: &Paths, cwd: &Path, args: DispatchArgs<'_>) -> Result<i32> {
                  To override this one dispatch, pass --allow-attempt {attempt}"
             );
         }
-        // v6 §6.2 plus trial 20's fix: important/high risk never folds
-        // mechanically, but a Supervisor rewrite newer than the REJECT it
-        // answers is accepted in its place - see `spec_rewritten_since_reject`.
         let spec_rewrite = if AUTO_FOLD_RISKS.contains(&task.risk.as_str()) {
             false
         } else if spec_rewritten_since_reject(&conn, &task_id)? {
             true
         } else {
-            emit_warnings(&warnings); // M11, as above
+            emit_warnings(&warnings);
             bail!(
                 "task {task_id} is risk '{}', so its findings are not folded in automatically \
                  (v6 §6.2). Rewrite the spec first: \
@@ -795,44 +674,27 @@ pub fn run(paths: &Paths, cwd: &Path, args: DispatchArgs<'_>) -> Result<i32> {
             );
         };
         folded_by = Some(if spec_rewrite { "spec_rewrite" } else { "control_plane" });
-        let folded = if spec_rewrite {
-            // Excluded alternative: folding the reviewer's findings on top of
-            // the rewritten spec would put back a finding the Supervisor may
-            // have dropped on purpose.
-            FoldedFindings::default()
-        } else {
-            // The newest REJECT verdict is the one being reworked. An older PASS
-            // or UNVERIFIED review must not supply the findings.
-            let rejected = state::list_reviews_for_task(&conn, &task_id)?
-                .into_iter()
-                .rev()
-                .find(|r| r.verdict == crate::review_json::Verdict::Reject.as_str());
-            let folded = match &rejected {
-                Some(r) => fold_findings(&r.findings, &crate::review_json::sources_to_check(
-                    &crate::commands::review::target_result(&conn, &r.target_run_id)?,
-                )),
-                None => FoldedFindings::default(),
-            };
-            // R3 (fix round 1): a rework with nothing folded in still costs the
-            // task an attempt against its cap, and the worker is told to "fix
-            // exactly these" with nothing listed. It is not worth refusing -
-            // the Supervisor may have rewritten the spec instead - but it must
-            // not happen quietly. AC3: a spec-rewrite rework folds zero
-            // findings by design, so it does not warn here at all. REV-2: a
-            // rework that folds only advisory findings does not warn either.
-            if folded.is_empty() {
-                warnings.push(format!(
-                    "task {task_id} is being reworked as attempt {attempt}, but no reviewer \
-                     findings could be folded into its spec ({}). The worker will get the \
-                     spec and nothing else; check `thoth review show {task_id}`.",
-                    match &rejected {
-                        Some(_) => "the newest REJECT review's findings were empty or unreadable",
-                        None => "no REJECT review is recorded for this task",
-                    }
-                ));
-            }
-            folded
+        let rejected = state::list_reviews_for_task(&conn, &task_id)?
+            .into_iter()
+            .rev()
+            .find(|r| r.verdict == crate::review_json::Verdict::Reject.as_str());
+        let folded = match &rejected {
+            Some(r) => fold_findings(&r.findings, &crate::review_json::sources_to_check(
+                &crate::commands::review::target_result(&conn, &r.target_run_id)?,
+            )),
+            None => FoldedFindings::default(),
         };
+        if !spec_rewrite && folded.is_empty() {
+            warnings.push(format!(
+                "task {task_id} is being reworked as attempt {attempt}, but no reviewer \
+                 findings could be folded into its spec ({}). The worker will get the \
+                 spec and nothing else; check `thoth review show {task_id}`.",
+                match &rejected {
+                    Some(_) => "the newest REJECT review's findings were empty or unreadable",
+                    None => "no REJECT review is recorded for this task",
+                }
+            ));
+        }
         let previous = rework_from.clone();
         rework = Some(crate::spec::ReworkAddendum {
             attempt,
@@ -840,8 +702,6 @@ pub fn run(paths: &Paths, cwd: &Path, args: DispatchArgs<'_>) -> Result<i32> {
                 .as_ref()
                 .map(|r| r.run_id.clone())
                 .unwrap_or_default(),
-            // R2: the attempt the findings and commits really came from, which
-            // is not `attempt - 1` when an attempt in between never completed.
             previous_attempt: previous.as_ref().map(|r| r.attempt).unwrap_or(0),
             previous_candidate: previous
                 .as_ref()
@@ -850,15 +710,12 @@ pub fn run(paths: &Paths, cwd: &Path, args: DispatchArgs<'_>) -> Result<i32> {
             unmet: folded.unmet,
             extra_findings: folded.extra,
             advisory: folded.advisory,
+            spec_rewrite,
         });
     }
 
     let branch = worktree::branch_name(&task_id, attempt);
     let wt = worktree::worktree_path(paths, &repo_id, &task_id, attempt);
-    // brief §9: a rework keeps the work and drops the conversation, so the new
-    // attempt's branch starts at the previous candidate commit rather than at
-    // the task's original base. Everything else still starts from
-    // `task.base_commit` (and, being the same attempt, reuses its worktree).
     let worktree_base = rework
         .as_ref()
         .map(|r| r.previous_candidate.clone())
@@ -893,10 +750,6 @@ pub fn run(paths: &Paths, cwd: &Path, args: DispatchArgs<'_>) -> Result<i32> {
     let run_dir = paths.run_dir(&repo_id, &run_id);
     std::fs::create_dir_all(&run_dir)?;
 
-    // S3-9 AC3: a handoff writes `.agent/handoff.md` (and the run directory's
-    // copy) now, outside the transaction below, because it runs git several
-    // times. Any other dispatch removes a handoff file an earlier one left, so
-    // the new worker cannot read a stale one.
     let mut handoff: Option<(crate::handoff::HandoffRef, crate::handoff::Written, Option<String>)> =
         None;
     if let Some(previous) = &handoff_from {
@@ -911,7 +764,6 @@ pub fn run(paths: &Paths, cwd: &Path, args: DispatchArgs<'_>) -> Result<i32> {
             },
         )
         .and_then(|facts| {
-            // RD-1: the file goes to the new worker, possibly another provider's.
             let masker = crate::redact::Masker::load(Some(&paths.home));
             let (content, counts) = crate::handoff::render_facts(&facts, &masker);
             let mut written = crate::handoff::write(&run_dir, &wt, &content, &masker)?;
@@ -921,7 +773,7 @@ pub fn run(paths: &Paths, cwd: &Path, args: DispatchArgs<'_>) -> Result<i32> {
         let (written, from_harness) = match written {
             Ok(w) => w,
             Err(e) => {
-                emit_warnings(&warnings); // M11
+                emit_warnings(&warnings);
                 return Err(e.context(format!(
                     "could not write the handoff file for task {task_id}; nothing was dispatched"
                 )));
@@ -942,13 +794,10 @@ pub fn run(paths: &Paths, cwd: &Path, args: DispatchArgs<'_>) -> Result<i32> {
     } else if let Err(e) = crate::handoff::remove(&wt) {
         warnings.push(format!("could not remove a stale {}: {e:#}", crate::handoff::PATH));
     }
-    // Disarmed once the transaction commits.
     let mut handoff_cleanup = HandoffCleanup {
         worktree: handoff.is_some().then_some(wt.as_path()),
     };
 
-    // brief §9: only the *run's* copy of the spec carries the addendum. The
-    // task's own spec stays exactly as the Supervisor wrote it.
     let run_spec = match &rework {
         Some(r) => rework_spec(&task.spec, r)?,
         None if entry_status == TaskStatus::Unverified => match reroute_addendum(&conn, &task_id)? {
@@ -959,8 +808,6 @@ pub fn run(paths: &Paths, cwd: &Path, args: DispatchArgs<'_>) -> Result<i32> {
     };
     let run_spec = match &handoff {
         Some((h, _, _)) => {
-            // S3-10 AC10: a handoff keeps the previous run's `rework` and
-            // `reroute`, so the prompt still lists why the attempt was sent back.
             let previous = handoff_from.as_ref().map(|r| r.spec.as_str()).unwrap_or("{}");
             let run_spec = carry_addenda(&run_spec, previous)?;
             spec_with_addendum(&run_spec, "handoff", serde_json::to_value(h)?)?
@@ -977,16 +824,12 @@ pub fn run(paths: &Paths, cwd: &Path, args: DispatchArgs<'_>) -> Result<i32> {
         provider: profile.provider.clone(),
         account: profile.profile_id.clone(),
         model: choice.model.clone(),
-        // Codex names its own thread; the runner records it from
-        // `thread.started`, so there is nothing to pre-generate. The same
-        // goes for any harness that names its session late.
         harness_session_id: if adapter.names_session_late() {
             None
         } else {
             Some(ids::new_session_uuid())
         },
         config_dir: profile.config_dir.clone(),
-        // RES-1a: a research task's worker also gets its harness's web tools.
         allowed_tools: adapter
             .implementer_allowed_tools(args.allowed_tools, crate::spec::is_research_task(&task.spec)),
         worktree: wt.display().to_string(),
@@ -1007,51 +850,10 @@ pub fn run(paths: &Paths, cwd: &Path, args: DispatchArgs<'_>) -> Result<i32> {
         timeout_seconds: timeout_seconds as i64,
         run_dir: run_dir.display().to_string(),
         error_text: None,
-        // final-review Important 3: record the harness this run is actually
-        // launched with, so `cancel` compares against the run's own binary
-        // instead of whatever THOTH_CLAUDE_BIN the cancelling shell has.
         harness_bin: Some(crate::adapter::harness_bin(&profile.harness)),
     };
-    // A dispatch entry state may be wait-terminal: `interrupted`, `in_review`,
-    // `unverified` and `failed` all satisfy `TaskStatus::is_wait_terminal` -
-    // only `queued` does not. If only the runner wrote `running`, a `thoth
-    // wait` issued right after a reroute would return the very status the
-    // reroute exists to escape, because the runner still has to start a
-    // process, open two databases, migrate, create directories and write the
-    // prompt first. So the transition happens here, synchronously, before
-    // dispatch returns.
     let previous_task_status = task.status.clone();
 
-    // Task 11 controller ruling: `insert_run`, the worktree event and the
-    // `running` transition commit as one unit, so a failure partway through
-    // (e.g. a `SQLITE_BUSY` on the second or third write) can never leave a
-    // run row with no worktree event, or a task stuck `running` with no run
-    // row behind it. `spawn_runner` below stays outside this transaction -
-    // launching a process is not something a DB rollback can undo.
-    //
-    // Important 1 (whole-branch review): the gate above (`dispatch_allowed`)
-    // read `task.status` before this transaction opened, so a second
-    // concurrent `dispatch` for the same task could read the same
-    // re-entrant status and pass the same gate. Re-checking the status here,
-    // as part of the same conditional `UPDATE` that writes `running`, closes
-    // that race: only one of two concurrent callers can win the `WHERE
-    // status IN (...)` predicate, and the loser rolls back before it ever
-    // inserts a run row or spawns a runner.
-    //
-    // Important 1/5 (whole-branch review): the status guard alone is not
-    // enough, because `in_review` is a dispatch entry state *and* the status a
-    // task sits at while a reviewer run is in flight. Rerouting a task under
-    // review used to be accepted, leaving an implementer and a reviewer live
-    // at once - two workers, one task, and whichever settled last decided the
-    // task's status. Written generically (any live run, not just a reviewer
-    // one) so it also covers a stale `queued`/`running` row from a runner that
-    // never reported. Inside the transaction, immediately before the write it
-    // protects; `db::write_tx` takes the write lock at `BEGIN` so the read is
-    // authoritative rather than a snapshot another writer can commit past.
-    // M2 (fix round 1): appended after `insert_run`, not before, so this event
-    // never names a `run_id` that does not exist in `runs` yet - a reader
-    // walking `events` right after seeing this one must be able to look the
-    // run up.
     let mut events = vec![NewEvent {
         task_id: Some(task_id.clone()),
         run_id: Some(run_id.clone()),
@@ -1064,13 +866,9 @@ pub fn run(paths: &Paths, cwd: &Path, args: DispatchArgs<'_>) -> Result<i32> {
             "branch": branch,
             "path": wt.display().to_string(),
             "attempt": attempt,
-            // `worktree_base`, not `task.base_commit`: a rework branches
-            // from the previous candidate, and this event is the record of
-            // what the worktree was actually created from.
             "base_commit": worktree_base,
         }),
     }];
-    // SR-1: a skipped spec review is always on the record, needed or not.
     if let Some(skip_reason) = &skip {
         events.push(NewEvent {
             task_id: Some(task_id.clone()),
@@ -1087,7 +885,6 @@ pub fn run(paths: &Paths, cwd: &Path, args: DispatchArgs<'_>) -> Result<i32> {
             }),
         });
     }
-    // S3-9 AC5: committed with the run row, before the status change.
     if let Some((h, written, from_provider)) = &handoff {
         events.push(NewEvent {
             task_id: Some(task_id.clone()),
@@ -1104,8 +901,6 @@ pub fn run(paths: &Paths, cwd: &Path, args: DispatchArgs<'_>) -> Result<i32> {
         });
         events.extend(crate::redact::event(&task_id, Some(&run_id), "handoff", &written.redactions, &[]));
     }
-    // RJ-1: what was launched and why, after the other events and before
-    // the status change `start_run` adds.
     events.push(NewEvent {
         task_id: Some(task_id.clone()),
         run_id: Some(run_id.clone()),
@@ -1121,10 +916,12 @@ pub fn run(paths: &Paths, cwd: &Path, args: DispatchArgs<'_>) -> Result<i32> {
             previous: previous_run.as_ref(),
             reason: reason.as_deref(),
             require_reason,
+            read_first_count: crate::read_first::of_spec(&run.spec).len(),
         }
         .detail(),
     });
 
+    let path_advisory = crate::checks::launch_path::advisory(&conn, &paths.home, &task.spec, &wt);
     let start = RunStart {
         run: &run,
         events,
@@ -1133,17 +930,12 @@ pub fn run(paths: &Paths, cwd: &Path, args: DispatchArgs<'_>) -> Result<i32> {
     };
     #[cfg(debug_assertions)]
     spec_review::test_pause("THOTH_TEST_DISPATCH_PAUSE_FILE");
-    // SR-1 (AC10): set when the check below refuses, so the worktree this
-    // dispatch created goes with the run that was never written.
     let spec_changed = std::cell::Cell::new(false);
     let started = start_run(
         &conn,
         &gconn,
         &root,
         &start,
-        // SR-1 (AC10): the spec review gate judged the spec and risk read
-        // before any transaction opened; an `update-spec` since then would
-        // launch a spec the gate never saw.
         |tx| {
             let unchanged = state::get_task(tx, &task_id)?.is_none_or(|now| {
                 spec_review::spec_unchanged(&sr.spec_sha256, &now.spec) && now.risk == task.risk
@@ -1157,16 +949,6 @@ pub fn run(paths: &Paths, cwd: &Path, args: DispatchArgs<'_>) -> Result<i32> {
                  the spec review gate sees the new spec"
             )))
         },
-        // I1 (fix round 1): the guard is `entry_status`, not the whole entry
-        // set. Phase 1 could pass the set because every entry status was
-        // handled identically; Task 8 made the set non-uniform, so a task that
-        // moved from one entry status to another under this dispatch
-        // (`in_review -> reject` while the worktree was being created is the
-        // case that matters) would still have satisfied a set-membership
-        // guard, and would have committed a run that skipped the attempt bump,
-        // the cap, the risk gate and the findings fold - silently, with no
-        // error and no event. Only the status this dispatch actually planned
-        // against may commit.
         |tx| {
             if state::transition_task_status(
                 tx,
@@ -1177,9 +959,6 @@ pub fn run(paths: &Paths, cwd: &Path, args: DispatchArgs<'_>) -> Result<i32> {
             )? {
                 return Ok(None);
             }
-            // Rolls back on drop: the run row and worktree event just inserted
-            // never commit, so no run is left behind for a task this dispatch
-            // is refusing.
             let now_status = state::get_task(tx, &task_id)?
                 .map(|t| t.status)
                 .unwrap_or_else(|| "unknown".to_string());
@@ -1189,12 +968,6 @@ pub fn run(paths: &Paths, cwd: &Path, args: DispatchArgs<'_>) -> Result<i32> {
                  that status, so nothing was written (state changed underneath). Dispatch again."
             )))
         },
-        // Nothing is going to run, so do not leave the task pinned to
-        // `running` with no live runner: put it back where it was (the
-        // stillborn run is marked failed by `start_run`). M3 (fix round 1):
-        // a best-effort compensating write - if it fails, that must not be
-        // silent, because a task stuck `running` with no runner is exactly
-        // the drift this rollback exists to prevent.
         |_| {
             if let Ok(prev) = TaskStatus::parse(&previous_task_status) {
                 if let Err(rollback_err) =
@@ -1246,6 +1019,7 @@ pub fn run(paths: &Paths, cwd: &Path, args: DispatchArgs<'_>) -> Result<i32> {
         StartOutcome::Started { runner_pid, warnings: more } => {
             handoff_cleanup.worktree = None;
             warnings.extend(more);
+            warnings.extend(path_advisory);
             runner_pid
         }
     };
@@ -1258,8 +1032,6 @@ pub fn run(paths: &Paths, cwd: &Path, args: DispatchArgs<'_>) -> Result<i32> {
         "attempt_cap": attempt_cap,
         "rework": rework.is_some(),
         "base_commit": worktree_base,
-        // REV-2: every line folded in, required and advisory; the advisory
-        // ones alone are `folded_advisory`.
         "folded_findings": rework.as_ref().map(|r| r.unmet.len() + r.extra_findings.len() + r.advisory.len()).unwrap_or(0),
         "folded_advisory": rework.as_ref().map(|r| r.advisory.len()).unwrap_or(0),
         "folded_by": folded_by,
@@ -1280,7 +1052,6 @@ pub fn run(paths: &Paths, cwd: &Path, args: DispatchArgs<'_>) -> Result<i32> {
         "effort_requested": launch.effort_requested,
         "effort": launch.effort,
         "effort_note": launch.effort_note,
-        // S3-9 AC5: null unless this dispatch continued a stopped run.
         "handoff": handoff.as_ref().map(|(h, _, from_provider)| serde_json::json!({
             "previous_run": h.previous_run,
             "reason": h.reason,
@@ -1294,8 +1065,6 @@ pub fn run(paths: &Paths, cwd: &Path, args: DispatchArgs<'_>) -> Result<i32> {
         })),
         "warnings": warnings,
     });
-    // In human mode the warnings go to stderr so they cannot be mistaken for the
-    // run id a script is parsing; in --json mode they travel inside the document.
     emit_warnings(&warnings);
     let labels = plan_label::labels(&gconn);
     let named = plan_label::named(
@@ -1306,11 +1075,16 @@ pub fn run(paths: &Paths, cwd: &Path, args: DispatchArgs<'_>) -> Result<i32> {
     let human = format!(
         "dispatched {run_id} (task {task_id}, attempt {attempt}, profile {named}, runner pid {runner_pid}, timeout {timeout_seconds}s)"
     );
+    let mut v = v;
+    crate::commands::hints::attach(
+        &mut v,
+        &format!("Run {run_id} of task {task_id} (attempt {attempt}) started on {}; the commander waits for it.", profile.profile_id),
+        vec![crate::commands::hints::wait_run(&run_id)],
+    );
     output::emit(args.json, &v, &human);
     Ok(0)
 }
 
-/// The `handoff_written` event's detail.
 pub(crate) fn handoff_written_detail(
     h: &crate::handoff::HandoffRef,
     written: &crate::handoff::Written,
@@ -1337,33 +1111,17 @@ pub(crate) fn handoff_written_detail(
     })
 }
 
-/// A new run for `start_run` to commit and launch.
 pub(crate) struct RunStart<'a> {
     pub run: &'a Run,
-    /// Appended after the run row, in this order, in the same transaction.
     pub events: Vec<NewEvent>,
-    /// The profile's window reset since it was parked (S3-8 AC4, FC-1): it is
-    /// marked active once the run row is committed.
     pub recovered: bool,
-    /// FC-1: the profile was `logged_out` and its auth check passed: it is
-    /// marked active (`login_restored`) once the run row is committed.
     pub logged_in_again: bool,
 }
 
-/// What `start_run` did.
 pub(crate) enum StartOutcome {
-    /// Committed, and the runner is running. `warnings` are things that went
-    /// wrong after the commit and did not stop the run.
     Started { runner_pid: u32, warnings: Vec<String> },
-    /// A live run of the task exists; no new run was inserted.
     LiveRun(Box<Run>),
-    /// A check of the caller's refused inside the transaction, which rolled
-    /// back. The error is the caller's.
     Refused(anyhow::Error),
-    /// Committed, but the runner could not be started; the run row is now
-    /// `failed` (unless another process had settled it already, which is in
-    /// `warnings`). `finish_error` is set when marking it failed itself
-    /// failed.
     SpawnFailed {
         error: anyhow::Error,
         warnings: Vec<String>,
@@ -1371,23 +1129,6 @@ pub(crate) enum StartOutcome {
     },
 }
 
-/// The part of starting a run after every check outside the transaction: in
-/// one `db::write_tx` transaction, the live-run check, the caller's
-/// `before_insert` check, the run row, `start.events` and the caller's
-/// `after_events` step; after the commit, `mark_recovered`, the runner and
-/// its pid.
-///
-/// Task 11 controller ruling: the run row and its events commit as one unit,
-/// so a failure partway through can never leave a run row with no events
-/// behind it. Important 1 (whole-branch review): the live-run check is inside
-/// the transaction, immediately before the write it protects; `write_tx`
-/// takes the write lock at `BEGIN`, so the read is authoritative. Launching a
-/// process is not something a rollback can undo, so the runner starts after
-/// the commit; when it cannot, `on_spawn_failure` runs (the caller's own
-/// compensation) and then the stillborn run is marked `failed`.
-///
-/// `before_insert` / `after_events` return `Some(error)` to refuse; a
-/// refusal, like a live run, rolls the transaction back.
 pub(crate) fn start_run(
     conn: &rusqlite::Connection,
     gconn: &rusqlite::Connection,
@@ -1410,17 +1151,12 @@ pub(crate) fn start_run(
         state::append_event(&tx, event)?;
     }
     if let Some(refusal) = after_events(&tx)? {
-        drop(tx); // rolls back the run row and the events above
+        drop(tx);
         return Ok(StartOutcome::Refused(refusal));
     }
     tx.commit()?;
 
     let mut warnings = Vec::new();
-    // S3-8 AC4: only now - every check passed and the run row exists - does a
-    // recovered profile go back to `active`. Before the runner starts, so a
-    // quota stop the run itself records cannot be overwritten by this. The
-    // run is already committed, so a failure here is a warning, not a failed
-    // start.
     if start.recovered {
         if let Err(e) = crate::commands::auto_pick::mark_recovered(
             gconn,
@@ -1435,8 +1171,6 @@ pub(crate) fn start_run(
             ));
         }
     }
-    // FC-1: a `logged_out` profile whose auth check passed, at the same point
-    // and with the same failure handling.
     if start.logged_in_again {
         if let Err(e) = crate::commands::auto_pick::mark_logged_in_again(
             gconn,
@@ -1457,9 +1191,6 @@ pub(crate) fn start_run(
         Ok(runner) => runner,
         Err(e) => {
             on_spawn_failure(&e);
-            // M3 (fix round 1): a best-effort compensating write; a failure is
-            // reported, never silent, because a run left `queued` forever is
-            // exactly the drift this exists to prevent.
             let mut finish_error = None;
             match state::finish_run(
                 conn,
@@ -1492,14 +1223,6 @@ pub(crate) fn start_run(
         }
     };
 
-    // I2 (fix round 1, controller ruling): the worker is already live at this
-    // point, so a failure to record its pid must not be reported as a failed
-    // start - that would make an operator think no run started at all, and a
-    // second `dispatch` would then race a worker that is, in fact, running.
-    // One retry after a short pause covers a transient lock/busy error; if it
-    // still fails, the start still succeeds, but warns that `cancel`'s
-    // pid-based escalation will not have a pid to use until someone repairs
-    // the row.
     if runner.record(conn, &run.run_id).is_err() {
         std::thread::sleep(std::time::Duration::from_millis(500));
         if let Err(e) = runner.record(conn, &run.run_id) {
@@ -1513,28 +1236,17 @@ pub(crate) fn start_run(
     Ok(StartOutcome::Started { runner_pid: runner.pid, warnings })
 }
 
-/// A runner `spawn_runner` started: its pid and (CANCEL-1) the text of its
-/// start as the operating system reports it, `None` when it could not be
-/// read.
 pub struct SpawnedRunner {
     pub pid: u32,
     pub start: Option<String>,
 }
 
 impl SpawnedRunner {
-    /// Records the runner of `run_id`: its pid and its start in one write, so
-    /// the pid is never stored beside another process's start (a start that
-    /// could not be read is stored as none, clearing an earlier runner's).
     pub fn record(&self, conn: &rusqlite::Connection, run_id: &str) -> Result<()> {
         crate::db::starts::set_runner_pid(conn, run_id, self.pid as i64, self.start.as_deref())
     }
 }
 
-/// Launch `thoth run-worker <run_id>` detached, with cwd = repo root so the
-/// runner can rediscover the repo the same way every other command does.
-/// Every launch of a runner (dispatch, resume, review start, spec review
-/// start, and so everything that launches through them) comes here, and
-/// records what this returns with `SpawnedRunner::record`.
 pub fn spawn_runner(repo_root: &Path, run_id: &str) -> Result<SpawnedRunner> {
     let exe: PathBuf = std::env::current_exe()?;
     let ctrl = process::controller();
@@ -1559,13 +1271,8 @@ mod tests {
         assert_eq!(normalize_finding("x ; 。 ."), "x");
     }
 
-    /// Phase 1 test, widened: Phase 2 adds `reject`, which is the whole point
-    /// of v6 §6.2's rework loop.
     #[test]
     fn dispatch_is_allowed_from_the_six_re_entry_statuses() {
-        // brief §7 gives queued / interrupted / in_review (reroute); Phase 1's
-        // Open question 17 added unverified; the Task 9 controller ruling added
-        // failed; Phase 2 adds reject.
         for ok in [
             "queued",
             "interrupted",
@@ -1576,15 +1283,11 @@ mod tests {
         ] {
             assert!(dispatch_allowed(ok), "{ok} should be dispatchable");
         }
-        // draft has no spec finalised yet; running already has a worker; pass
-        // cancelled and accepted are decisions nobody is reworking
         for no in ["draft", "running", "pass", "cancelled", "accepted"] {
             assert!(!dispatch_allowed(no), "{no} should be refused");
         }
     }
 
-    /// Phase 1 test, extended (Open question 19): a reroute still reuses the
-    /// attempt, and only a dispatch out of `reject` increments it.
     #[test]
     fn attempt_numbering_reuses_the_attempt_except_out_of_reject() {
         assert_eq!(next_attempt(None, false), 1);
@@ -1602,8 +1305,6 @@ mod tests {
 
     #[test]
     fn only_low_and_normal_risk_fold_their_findings_automatically() {
-        // v6 §6.2: low/normal fold mechanically, important/high go back to the
-        // Supervisor to rewrite the spec.
         assert_eq!(AUTO_FOLD_RISKS, ["low", "normal"]);
         assert!(AUTO_FOLD_RISKS.contains(&"low"));
         assert!(AUTO_FOLD_RISKS.contains(&"normal"));
@@ -1639,13 +1340,10 @@ mod tests {
         assert_eq!(extra[1], "finding: a stray TODO");
         assert!(advisory.is_empty(), "no category blocks: {advisory:?}");
 
-        // junk folds to nothing rather than panicking
         assert_eq!(fold_findings("not json", &[]), FoldedFindings::default());
         assert_eq!(fold_findings("{}", &[]), FoldedFindings::default());
     }
 
-    /// REV-2 (AC1): an advisory finding is listed apart, in the same format;
-    /// a blocking or unlabelled one stays required.
     #[test]
     fn fold_findings_lists_advisory_findings_apart() {
         let findings = serde_json::json!({
@@ -1671,7 +1369,6 @@ mod tests {
         assert_eq!(folded.len(), 5);
     }
 
-    /// REV-2 (AC1): a research source check's findings are not split.
     #[test]
     fn fold_findings_keeps_every_source_check_finding_required() {
         let findings = serde_json::json!({"sources":[
@@ -1716,6 +1413,7 @@ mod tests {
             unmet: vec!["AC1: not met".to_string()],
             extra_findings: vec![],
             advisory: vec![],
+            spec_rewrite: false,
         };
         let out = rework_spec(task_spec, &addendum).unwrap();
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
@@ -1726,11 +1424,9 @@ mod tests {
         assert_eq!(v["rework"]["previous_candidate"], "cafebabe");
         assert_eq!(v["rework"]["unmet"], serde_json::json!(["AC1: not met"]));
 
-        // the result is still a valid task spec, and the addendum reads back
         assert!(crate::spec::parse_spec(&out).is_ok());
         assert_eq!(crate::spec::parse_rework(&out).unwrap().attempt, 2);
 
-        // a non-object spec is refused rather than silently replaced
         assert!(rework_spec("[1,2,3]", &addendum).is_err());
         assert!(rework_spec("not json", &addendum).is_err());
     }
@@ -1880,9 +1576,6 @@ mod tests {
         .unwrap();
     }
 
-    /// trial 20: an important/high rework may proceed once the Supervisor's
-    /// `spec_updated` postdates the REJECT `verdict` it answers - not merely
-    /// exists somewhere in the task's history.
     #[test]
     fn spec_rewritten_since_reject_needs_the_update_to_come_after_the_reject() {
         let conn = reroute_db_with_run();
@@ -1903,7 +1596,6 @@ mod tests {
             "the update-spec came after the REJECT"
         );
 
-        // a second REJECT after that update-spec must refuse again
         reject_verdict_event(&conn, "T1");
         assert!(
             !spec_rewritten_since_reject(&conn, "T1").unwrap(),
@@ -1982,9 +1674,6 @@ mod tests {
         reroute_event(conn, event_type::VERDICT, serde_json::json!({"verdict":"REJECT","review_id":review_id,"criteria":[{"id":"AC1","verdict":"unmet"}]}));
     }
 
-    /// REV-2 (AC2): an advisory unmet criterion or extra finding does not
-    /// count towards stuck; one blocking REJECT among three advisory is not
-    /// enough either.
     #[test]
     fn stuck_reason_counts_only_blocking_findings() {
         let conn = repeated_event_db();
@@ -2012,8 +1701,6 @@ mod tests {
         assert_eq!(stuck_reason(&conn, "T1").unwrap(), Some(StuckReason::Criterion("AC1".into())));
     }
 
-    /// REV-2 (AC2): a verdict event whose review record cannot be found
-    /// counts its unmet criterion as blocking.
     #[test]
     fn stuck_reason_counts_a_criterion_blocking_when_its_review_is_missing() {
         let conn = repeated_event_db();
@@ -2066,8 +1753,6 @@ mod tests {
         assert_eq!(stuck_reason(&conn, "T1").unwrap(), Some(StuckReason::Criterion("AC1".into())));
     }
 
-    /// S3-9 AC5: another provider needs both the label and the harness to
-    /// differ; an unknown `from` provider counts as different.
     #[test]
     fn cross_provider_needs_both_the_provider_and_the_harness_to_differ() {
         assert!(is_cross_provider(Some("anthropic"), "claude-code", "openai", "codex"));
@@ -2078,8 +1763,6 @@ mod tests {
         assert!(!is_cross_provider(None, "codex", "openai", "codex"));
     }
 
-    /// S3-10 AC10: a handoff copies the previous run's `rework` and
-    /// `reroute` verbatim, and nothing when it has none.
     #[test]
     fn carry_addenda_copies_rework_and_reroute_only_when_present() {
         let previous = r#"{"goal":"g","rework":{"attempt":2,"unmet":["AC1: x"]},"reroute":{"reason":"r"},"launch":{}}"#;

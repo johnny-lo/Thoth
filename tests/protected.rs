@@ -1,5 +1,3 @@
-//! P7-2: protected files, end to end with the fake worker.
-
 mod common;
 
 use common::Fixture;
@@ -27,7 +25,6 @@ fn list(f: &Fixture) -> Value {
     )
 }
 
-/// The raw `meta` row, or `None` before anything was stored.
 fn stored_patterns(f: &Fixture) -> Option<String> {
     use rusqlite::OptionalExtension;
     f.state_conn()
@@ -36,7 +33,6 @@ fn stored_patterns(f: &Fixture) -> Option<String> {
         .unwrap()
 }
 
-/// `dispatch` of the `hooks` scenario with extra environment for the worker.
 fn dispatch_hooks(f: &Fixture, task_id: &str, env: &[(&str, &str)]) -> Value {
     let mut c = f.cmd();
     c.env("FAKE_SCENARIO", "hooks").env("FAKE_TASK_ID", task_id);
@@ -55,15 +51,12 @@ fn prompt_of(f: &Fixture, run_id: &str) -> String {
     std::fs::read_to_string(std::path::Path::new(&run_dir).join("prompt.txt")).unwrap()
 }
 
-/// LEAN-1: a run's prompt.txt, found through `status TASK --json`'s
-/// `runs[].run_dir`.
 fn prompt_via_status(f: &Fixture, task_id: &str, run_id: &str) -> String {
     let run = f.run_of(task_id, run_id);
     std::fs::read_to_string(std::path::Path::new(run["run_dir"].as_str().unwrap()).join("prompt.txt"))
         .unwrap()
 }
 
-/// LEAN-1: a run's events of one type, from `events --task TASK --json`.
 fn run_events(f: &Fixture, task_id: &str, run_id: &str, ty: &str) -> Vec<Value> {
     f.events_json(task_id)
         .into_iter()
@@ -71,7 +64,6 @@ fn run_events(f: &Fixture, task_id: &str, run_id: &str, ty: &str) -> Vec<Value> 
         .collect()
 }
 
-/// The `protected_changes` of a run's diff evidence.
 fn diff_protected(f: &Fixture, task_id: &str, run_id: &str) -> Value {
     f.evidence_rows(task_id)
         .into_iter()
@@ -80,8 +72,6 @@ fn diff_protected(f: &Fixture, task_id: &str, run_id: &str) -> Value {
         .clone()
 }
 
-/// AC2: protect and unprotect keep a unique, sorted JSON array in `meta`, and
-/// `checks list` shows it in both formats.
 #[test]
 fn protect_and_unprotect_keep_a_sorted_unique_list_that_checks_list_shows() {
     let f = initialised();
@@ -128,11 +118,9 @@ fn protect_and_unprotect_keep_a_sorted_unique_list_that_checks_list_shows() {
     );
     assert_eq!(v["protected_patterns"], json!(["*.snap", "data/expected.json", "fixtures/"]));
     assert_eq!(list(&f)["protected_patterns"], json!(["*.snap", "data/expected.json", "fixtures/"]));
-    // a pattern that is not in the list is an error
     f.cmd().args(["checks", "unprotect", "golden_*"]).assert().code(1);
 }
 
-/// AC2: a pattern outside the three shapes exits 1 and stores nothing.
 #[test]
 fn protect_refuses_a_pattern_outside_the_three_shapes() {
     let f = initialised();
@@ -151,7 +139,6 @@ fn protect_refuses_a_pattern_outside_the_three_shapes() {
     assert_eq!(list(&f)["protected_patterns"], json!([]));
 }
 
-/// AC2: a run may not change the list.
 #[test]
 fn a_run_environment_cannot_protect_or_unprotect() {
     let f = initialised();
@@ -174,8 +161,6 @@ fn a_run_environment_cannot_protect_or_unprotect() {
     assert_eq!(list(&f)["protected_patterns"], json!(["*.snap"]));
 }
 
-/// AC6: the plain `hooks` worker only adds `tests/added_test.rs`, so nothing
-/// is protected, the result is accepted, and the packet says `(none)`.
 #[test]
 fn an_added_test_file_is_not_a_protected_change() {
     let f = initialised();
@@ -197,9 +182,6 @@ fn an_added_test_file_is_not_a_protected_change() {
     assert_eq!(section.matches("- (none)\n").count(), 2, "no changes, no claims:\n{section}");
 }
 
-/// AC2 + AC3: a file matching one of the repo's extra patterns is a
-/// protected test file. LEAN-1: modifying it undeclared is listed, not
-/// refused (rule 6 is retired).
 #[test]
 fn modifying_a_file_under_an_extra_pattern_is_listed_without_a_declaration() {
     let f = initialised();
@@ -219,9 +201,6 @@ fn modifying_a_file_under_an_extra_pattern_is_listed_without_a_declaration() {
     assert_eq!(run_events(&f, &task_id, &run_id, "result_ingested").len(), 1);
 }
 
-/// AC9, AC5, AC6 end to end. The catalogue holds `cargo test`; the worker adds
-/// `cargo.bat` and (optionally, LEAN-1) declares it; the delivery is
-/// accepted; the packet and the Claude reviewer's prompt both list the file.
 #[test]
 fn an_added_file_named_like_a_check_word_is_listed_and_approved() {
     let f = initialised();
@@ -233,7 +212,6 @@ fn an_added_file_named_like_a_check_word_is_listed_and_approved() {
         .success();
     let (task_id, _) = f.create_task(Fixture::SPEC_TWO_AC);
 
-    // --- the run: cargo.bat added, with an optional declaration ---------------
     let d = dispatch_hooks(
         &f,
         &task_id,
@@ -253,13 +231,11 @@ fn an_added_file_named_like_a_check_word_is_listed_and_approved() {
     );
     assert!(run_events(&f, &task_id, &first_run, "result_invalid").is_empty());
 
-    // AC5: the prompt told the worker about protected files and the words
     let first_prompt = prompt_via_status(&f, &task_id, &first_run);
     let section = &first_prompt[first_prompt.find("\n## Protected files\n").expect("section")..];
     assert!(section.contains("Check words: cargo, test\n"), "{section}");
     assert!(!first_prompt.contains("was not accepted"));
 
-    // --- AC6: the packet ------------------------------------------------------
     let md = String::from_utf8(
         f.cmd().args(["review", "packet", &task_id]).assert().success().get_output().stdout.clone(),
     )
@@ -268,7 +244,6 @@ fn an_added_file_named_like_a_check_word_is_listed_and_approved() {
     let diffs_at = md.find("## Diffs").unwrap();
     assert!(at < diffs_at, "before the diffs:\n{md}");
     let section = &md[at..diffs_at];
-    // Keep the assertions scoped to protected files when later packet sections are added.
     let section = section.split("\n## ").next().unwrap();
     assert!(section.contains("cargo.bat (added, check_word)"), "{section}");
     assert!(section.contains("- cargo.bat: a wrapper the task asked for\n"), "{section}");
@@ -296,8 +271,6 @@ fn an_added_file_named_like_a_check_word_is_listed_and_approved() {
         assert!(entry["code"].as_str().unwrap().starts_with('E'));
     }
 
-    // --- AC6: the Claude reviewer's prompt -------------------------------------
-    // LESS-5: review start waits until the run's check-word file is approved.
     f.cmd()
         .args(["checks", "approve", "--run", &first_run, "--reason", "test approval", "--json"])
         .assert()
@@ -316,12 +289,9 @@ fn an_added_file_named_like_a_check_word_is_listed_and_approved() {
     assert!(review_prompt.contains("decide whether the change weakened a check"));
     assert!(list_at > review_prompt.find("1. Read the candidate diff").unwrap());
     assert!(list_at < review_prompt.find("2. Judge every acceptance criterion").unwrap());
-    // the reviewer's verdict is not automated: this one passes the task
     assert_eq!(f.wait_for_task_status(&task_id, &["pass", "unverified", "rejected"], 60), "pass");
 }
 
-/// AC11 (d): the worker prompt lists the inputs of every check, approved or
-/// not, the same set the diff evidence's protected_changes is built from.
 #[test]
 fn the_prompt_lists_the_inputs_of_an_unapproved_check() {
     let f = initialised();
@@ -340,7 +310,6 @@ fn the_prompt_lists_the_inputs_of_an_unapproved_check() {
     assert!(prompt.contains("data/unapproved.json"), "{prompt}");
 }
 
-/// SMALL-4: the whole `detail` of a run's diff evidence.
 fn diff_detail(f: &Fixture, task_id: &str, run_id: &str) -> Value {
     f.evidence_rows(task_id)
         .into_iter()
@@ -349,13 +318,10 @@ fn diff_detail(f: &Fixture, task_id: &str, run_id: &str) -> Value {
         .clone()
 }
 
-/// SMALL-4: commits everything staged in `dir` with a throwaway identity.
 fn commit_in(dir: &std::path::Path, msg: &str) {
     common::git(dir, &["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-m", msg]);
 }
 
-/// SMALL-4 AC5 (t1): attempt 1 adds tests/added_test.rs; the rework rewrites
-/// it. Counted from the task's base it is still an added file.
 #[test]
 fn a_test_file_the_task_added_in_attempt_one_needs_no_claim_in_attempt_two() {
     let f = initialised();
@@ -363,7 +329,6 @@ fn a_test_file_the_task_added_in_attempt_one_needs_no_claim_in_attempt_two() {
     f.add_profile("claude-a");
     let (task, base) = f.create_task(Fixture::SPEC_TWO_AC);
 
-    // attempt 1, rejected
     let d1 = dispatch_hooks(&f, &task, &[]);
     let run1 = d1["run_id"].as_str().unwrap().to_string();
     let (_, status) = f.wait_for(&task, "180s");
@@ -378,7 +343,6 @@ fn a_test_file_the_task_added_in_attempt_one_needs_no_claim_in_attempt_two() {
         .query_row("SELECT candidate_commit FROM runs WHERE run_id = ?1", [&run1], |r| r.get(0))
         .unwrap();
 
-    // attempt 2 rewrites the test file attempt 1 added
     let d2 = dispatch_hooks(&f, &task, &[("FAKE_WRITE_FILE", "tests/added_test.rs")]);
     let run2 = d2["run_id"].as_str().unwrap().to_string();
     assert_eq!(d2["attempt"], 2);
@@ -402,8 +366,6 @@ fn a_test_file_the_task_added_in_attempt_one_needs_no_claim_in_attempt_two() {
     assert_eq!(invalid, 0);
 }
 
-/// SMALL-4 AC5 (t2): the worktree fast-forwards to main, which changed a
-/// pre-existing test; that change is not the task's.
 #[test]
 fn a_change_a_merge_of_main_brought_in_needs_no_claim() {
     let f = initialised();
@@ -442,7 +404,6 @@ fn a_change_a_merge_of_main_brought_in_needs_no_claim() {
         .map(|v| v.as_str().unwrap().to_string())
         .collect();
     files.sort();
-    // SMALL-9c: the test main changed is left out of the diff itself too.
     assert_eq!(files, ["src/added.rs", "tests/added_test.rs"]);
     assert_eq!(detail["integrated_files"], json!(["tests/pre_test.rs"]));
     assert_eq!(detail["diff_from_rule"], "merge_base");
@@ -459,9 +420,6 @@ fn a_change_a_merge_of_main_brought_in_needs_no_claim() {
     assert_eq!(section.matches("- (none)\n").count(), 2, "{section}");
 }
 
-/// SMALL-4 AC5 (t3): after a merge commit of main, the task edits a
-/// pre-existing test itself; that one is still listed, the test main changed
-/// is not. LEAN-1: listed, and accepted without a claim.
 #[test]
 fn a_pre_existing_test_the_task_edits_after_merging_main_is_still_listed() {
     let f = initialised();

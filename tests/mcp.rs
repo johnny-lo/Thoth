@@ -52,8 +52,6 @@ impl Server {
             output,
         }
     }
-    /// AGY-1: a server whose agy launches go to fake-agy with `data` as
-    /// agy's data directory, logging argv to `log`.
     fn start_agy(f: &common::Fixture, scenario: &str, task: &str, data: &std::path::Path, log: &std::path::Path) -> Self {
         let mut c = common::scrubbed(Command::new(env!("CARGO_BIN_EXE_thoth")));
         c.arg("mcp")
@@ -128,13 +126,9 @@ fn old_and_new_protocols_and_bad_input() {
     assert_eq!(discover["result"]["resultType"], "complete");
     let list = s.send(&json!({"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}));
     let tools = list["result"]["tools"].as_array().unwrap();
-    // AUTO-1a: no hard-coded total (the pipeline tools were added); every
-    // tool is listed once and thoth_guide stays last.
     let unique: std::collections::BTreeSet<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(unique.len(), tools.len());
     assert_eq!(tools.last().unwrap()["name"], "thoth_guide");
-    // Only the tool names are checked: thoth_checks_approve is the one that
-    // approves, and none offers protect or unprotect.
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     for name in &names {
         assert_eq!(name.contains("approve"), *name == "thoth_checks_approve", "{name}");
@@ -146,12 +140,6 @@ fn old_and_new_protocols_and_bad_input() {
             assert!(!key.contains("protect"), "{key}");
         }
     }
-    // Each confirm tool sits right after its start tool:
-    // thoth_review_confirm after thoth_review_start, thoth_spec_review_confirm
-    // after thoth_spec_review_start.
-    // AUTO-1a: found by name and compared in order, so a tool added in
-    // between (thoth_pipeline_start, _show, _stop before thoth_guide) does
-    // not move every expected position.
     let order = [
         "thoth_cancel",
         "thoth_verify_start",
@@ -682,14 +670,9 @@ fn dispatch_and_review_start_accept_an_effort_parameter() {
         "high",
         "{dispatched}"
     );
-    // let the run finish before the temporary state directory goes away
     assert_eq!(f.wait_for(&task, "120s").1, "in_review");
 }
 
-// AGY-1 (AC2, AC4): the three launch tools and `thoth_wait` with an agy
-// profile, through the server's plain CLI forwarding. ------------------------
-
-/// A fixture with an agy profile; returns (fixture, agy data dir, argv log).
 fn agy_fixture() -> (common::Fixture, std::path::PathBuf, std::path::PathBuf) {
     let f = common::fixture();
     f.cmd().arg("init").assert().success();
@@ -704,7 +687,6 @@ fn agy_fixture() -> (common::Fixture, std::path::PathBuf, std::path::PathBuf) {
     (f, cfg, log)
 }
 
-/// Every `-p` launch fake-agy logged, oldest first.
 fn agy_launches(log: &std::path::Path) -> Vec<Vec<String>> {
     std::fs::read_to_string(log)
         .unwrap_or_default()
@@ -720,7 +702,6 @@ fn has_run(args: &[String], seq: &[&str]) -> bool {
     args.windows(seq.len()).any(|w| w.iter().zip(seq).all(|(a, b)| a == b))
 }
 
-/// `thoth_wait` on a run until it is no longer timing out.
 fn wait_run(s: &mut Server, id: &mut u64, run: &str) -> Value {
     for _ in 0..12 {
         let waited = s.call(*id, "thoth_wait", json!({"run": run, "timeout_seconds": 15}));
@@ -736,7 +717,6 @@ fn wait_run(s: &mut Server, id: &mut u64, run: &str) -> Value {
 #[test]
 fn mcp_dispatch_passes_agy_effort_by_the_model_name_rule_and_wait_lists_unknown_tools() {
     let (f, cfg, log) = agy_fixture();
-    // a carried level, left out: recorded, no flag; the run's unknown tool reaches thoth_wait
     let (task, _) = f.create_task(common::Fixture::SPEC);
     let mut s = Server::start_agy(&f, "unknown_tool", &task, &cfg, &log);
     let d = s.call(1, "thoth_dispatch", json!({"task": task, "profile": "agy-a", "model": "gemini-3.8-flash-high"}));
@@ -756,7 +736,6 @@ fn mcp_dispatch_passes_agy_effort_by_the_model_name_rule_and_wait_lists_unknown_
     assert!(!all[0].iter().any(|a| a == "--effort"), "{:?}", all[0]);
     drop(s);
 
-    // a bare name needs effort: left out is a tool error and no run; given, the flag is sent
     let (task2, _) = f.create_task(common::Fixture::SPEC);
     let mut s = Server::start_agy(&f, "ok", &task2, &cfg, &log);
     let refused = s.call(1, "thoth_dispatch", json!({"task": task2, "profile": "agy-a", "model": "claude-sonnet-4-6"}));
@@ -781,7 +760,6 @@ fn mcp_dispatch_passes_agy_effort_by_the_model_name_rule_and_wait_lists_unknown_
 fn mcp_review_start_and_spec_review_start_follow_the_agy_effort_rule() {
     let (f, cfg, log) = agy_fixture();
     f.add_profile("claude-b");
-    // a candidate from a Claude implementer, reviewed by agy with a carried level
     let (task, _) = f.create_task(common::Fixture::SPEC_TWO_AC);
     f.dispatch(&task, "claude-b", "hooks", &[]);
     assert_eq!(f.wait_for(&task, "180s").1, "in_review");
@@ -802,7 +780,6 @@ fn mcp_review_start_and_spec_review_start_follow_the_agy_effort_rule() {
     assert!(!all[0].iter().any(|a| a == "--effort"), "{:?}", all[0]);
     drop(s);
 
-    // a spec review on a bare name: refused without effort, sent with it
     let (task2, _) = f.create_task(common::Fixture::SPEC);
     let mut s = Server::start_agy(&f, "spec_review_approve", &task2, &cfg, &log);
     let refused = s.call(1, "thoth_spec_review_start", json!({"task": task2, "profile": "agy-a", "model": "claude-sonnet-4-6"}));
@@ -836,7 +813,6 @@ fn checks_add_takes_exe_pin_and_list_reports_it() {
     let checks = list["result"]["structuredContent"]["checks"].as_array().unwrap().clone();
     assert_eq!(checks.len(), 1, "{list}");
     assert_eq!(checks[0]["exe_pin"], "path", "{list}");
-    // deliberately wrong: an unknown value, and a program that does not resolve
     let bad = s.call(3, "thoth_checks_add", json!({"id":"bad","cmd":"git --version","exe_pin":"bytes"}));
     assert_eq!(bad["result"]["isError"], true, "{bad}");
     assert!(
@@ -850,9 +826,6 @@ fn checks_add_takes_exe_pin_and_list_reports_it() {
     assert_eq!(list["result"]["structuredContent"]["checks"].as_array().unwrap().len(), 1, "{list}");
 }
 
-// DT-2 (T8), RJ-1: `reason` on the two launch tools, and the require-reason
-// gate, which asks for a reason on every launch.
-
 fn require_reason_on(f: &common::Fixture) {
     f.cmd()
         .args(["config", "set", "require-reason", "on", "--json"])
@@ -860,7 +833,6 @@ fn require_reason_on(f: &common::Fixture) {
         .success();
 }
 
-/// The detail of the run's `launch_choice` event.
 fn launch_choice_detail(f: &common::Fixture, run_id: &str) -> Value {
     let text: String = f
         .state_conn()
@@ -910,12 +882,9 @@ fn reason_is_a_launch_tool_parameter_and_require_reason_refuses_without_it() {
     let run_id = dispatched["result"]["structuredContent"]["run_id"].as_str().unwrap().to_string();
     let detail = launch_choice_detail(&f, &run_id);
     assert_eq!(detail["reason"], "via mcp", "{detail}");
-    // let the run finish before the temporary state directory goes away
     assert_eq!(f.wait_for(&task, "120s").1, "in_review");
 }
 
-/// BASE-1 AC3: `thoth_task_create` takes `base`; without it the task starts at
-/// the HEAD of the worktree the server runs the command in.
 #[test]
 fn task_create_starts_at_base_or_at_the_head_of_the_repo_worktree() {
     let f = common::fixture();
@@ -970,21 +939,16 @@ fn task_create_starts_at_base_or_at_the_head_of_the_repo_worktree() {
     assert_eq!(count(&mut s, 8), before);
 }
 
-/// The inherited variables whose names hold KEY, TOKEN, SECRET or PASSWORD
-/// (names only); SMALL-9a's case drops them from every thoth it starts.
 fn secret_like_vars() -> Vec<std::ffi::OsString> {
     std::env::vars_os()
         .map(|(name, _)| name)
         .filter(|name| {
             let upper = name.to_string_lossy().to_uppercase();
-            // GITENV-1: with GIT_CONFIG_KEY_n the count and values go too, so git never sees a count without its keys
             ["KEY", "TOKEN", "SECRET", "PASSWORD"].iter().any(|w| upper.contains(w)) || upper == "GIT_CONFIG_COUNT" || upper.starts_with("GIT_CONFIG_VALUE_")
         })
         .collect()
 }
 
-/// SMALL-9a AC5 (h): thoth_dispatch on an account past the quota reserve is
-/// a tool error with the refusal, and starts no run.
 #[test]
 fn dispatch_past_the_quota_reserve_is_a_tool_error() {
     let f = common::fixture();
@@ -1047,8 +1011,6 @@ fn dispatch_past_the_quota_reserve_is_a_tool_error() {
     assert_eq!(status["result"]["structuredContent"]["runs"], json!([]), "{status}");
 }
 
-/// SMALL-9b AC1: thoth_dispatch without `timeout` passes no flag, so the run
-/// gets the default for its effort: three hours at high.
 #[test]
 fn dispatch_without_a_timeout_gets_the_default_for_its_effort() {
     let f = common::fixture();
@@ -1103,7 +1065,6 @@ fn dispatch_without_a_timeout_gets_the_default_for_its_effort() {
     let d = &dispatched["result"]["structuredContent"];
     assert_eq!(d["timeout_seconds"], 10800, "{dispatched}");
     let run = d["run_id"].as_str().unwrap().to_owned();
-    // let the run finish before the temporary state directory goes away
     let mut id = 2;
     wait_run(&mut s, &mut id, &run);
 }

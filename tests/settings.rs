@@ -27,8 +27,6 @@ fn config_list_and_get_have_contract_and_are_read_only() {
     let before: Vec<_> = fs::read_dir(home.path()).unwrap().collect();
     let list = json_output(command(&home).args(["config", "list", "--json"]).assert());
     let settings = list["settings"].as_array().unwrap();
-    // AUTO-1a: no hard-coded total (verify-slots was added last); every key
-    // is listed once.
     let keys: std::collections::BTreeSet<&str> = settings.iter().map(|s| s["key"].as_str().unwrap()).collect();
     assert_eq!(keys.len(), settings.len());
     assert_eq!(settings[0]["key"], "live-quota");
@@ -40,7 +38,10 @@ fn config_list_and_get_have_contract_and_are_read_only() {
         assert!(setting["description"].is_string());
     }
     let get = json_output(command(&home).args(["config", "get", "live-quota", "--json"]).assert());
-    assert_eq!(get, serde_json::json!({"key":"live-quota","value":"off"}));
+    assert_eq!(
+        get,
+        serde_json::json!({"key":"live-quota","value":"off","headline":get["headline"],"next_commands":[]})
+    );
     command(&home)
         .args(["config", "list"])
         .assert()

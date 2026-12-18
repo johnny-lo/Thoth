@@ -1,9 +1,3 @@
-//! SMALL-9a: the quota reserve (`quota-reserve-percent`). Every case runs the
-//! CLI with a temporary THOTH_HOME and the fake CLIs; quota readings are
-//! seeded only as a codex profile's `sessions/` rollout file (as
-//! tests/extra_buckets.rs does), and everything is read back through
-//! `--json`, events, evidence and the worktrees folder.
-
 mod common;
 
 use common::Fixture;
@@ -12,23 +6,18 @@ use std::fs;
 use std::path::PathBuf;
 
 const CODEX_MODEL: &str = "gpt-5.6-luna";
-const FUTURE: u64 = 4_102_444_800; // 2100-01-01T00:00:00Z
-const PAST: u64 = 1_000_000_000; // 2001-09-09T01:46:40Z
+const FUTURE: u64 = 4_102_444_800;
+const PAST: u64 = 1_000_000_000;
 const OBSERVED: &str = "2026-10-29T00:00:00Z";
 const BLOCKED: &str = "codex-q";
 
-/// Two acceptance criteria, for the review flows.
 const SPEC: &str = r#"{"goal":"keep the greeting right","acceptance_criteria":["AC1: greets the user","AC2: exits zero"],"constraints":[],"non_goals":[],"excluded_alternatives":[],"risk":"normal"}"#;
-/// The spec fake-claude's `spec_review_edit` proposes edits to.
 const EDITABLE: &str = r#"{"goal":"guard the ledger","acceptance_criteria":["AC1: rejects a double spend","AC2: logs the rejection"],"constraints":["no new crate"],"non_goals":["rewriting the transport","changing the log format"],"excluded_alternatives":[],"risk":"important"}"#;
 
-/// `f.cmd()` without any inherited variable whose name holds KEY, TOKEN,
-/// SECRET or PASSWORD (names are read, never values).
 fn cmd(f: &Fixture) -> assert_cmd::Command {
     let mut c = f.cmd();
     for (name, _) in std::env::vars_os() {
         let upper = name.to_string_lossy().to_uppercase();
-        // GITENV-1: with GIT_CONFIG_KEY_n the count and values go too, so git never sees a count without its keys
         if ["KEY", "TOKEN", "SECRET", "PASSWORD"].iter().any(|w| upper.contains(w)) || upper == "GIT_CONFIG_COUNT" || upper.starts_with("GIT_CONFIG_VALUE_") {
             c.env_remove(&name);
         }
@@ -41,8 +30,6 @@ fn json_of(bytes: &[u8]) -> Value {
         .unwrap_or_else(|e| panic!("not JSON ({e}): {}", String::from_utf8_lossy(bytes)))
 }
 
-/// Runs `c`; panics with its exit code, stdout and stderr unless it exits 0;
-/// its stdout.
 fn run_ok(mut c: assert_cmd::Command, what: &str) -> Vec<u8> {
     let out = c.output().expect("spawn thoth");
     if !out.status.success() {
@@ -56,12 +43,10 @@ fn run_ok(mut c: assert_cmd::Command, what: &str) -> Vec<u8> {
     out.stdout
 }
 
-/// Runs `c`; panics unless it exits 0; its stdout as JSON.
 fn ok_json(c: assert_cmd::Command, what: &str) -> Value {
     json_of(&run_ok(c, what))
 }
 
-/// `thoth ARGS --json` (the caller gives `--json`), exit 0, as JSON.
 fn cli(f: &Fixture, args: &[&str]) -> Value {
     let mut c = cmd(f);
     c.args(args);
@@ -72,7 +57,6 @@ fn s(v: &Value) -> String {
     v.as_str().unwrap_or_else(|| panic!("not a string: {v}")).to_string()
 }
 
-/// `profile add ID --provider P --harness H` for a fresh folder; the folder.
 fn add_profile(f: &Fixture, provider: &str, harness: &str, id: &str) -> PathBuf {
     let dir = f.home_path().join("profiles").join(id);
     fs::create_dir_all(&dir).unwrap();
@@ -89,7 +73,6 @@ fn create_task(f: &Fixture, spec: &str) -> (String, String) {
     (s(&v["task_id"]), s(&v["base_commit"]))
 }
 
-/// `wait TASK` until a wait-terminal status: (0, status).
 fn wait_for(f: &Fixture, task: &str, timeout: &str) -> (i32, String) {
     (0, s(&cli(f, &["wait", task, "--timeout", timeout, "--json"])["status"]))
 }
@@ -111,7 +94,6 @@ fn evidence_rows(f: &Fixture, task: &str) -> Vec<Value> {
     cli(f, &["evidence", "list", task, "--json"])["evidence"].as_array().unwrap().clone()
 }
 
-/// For a panic message: the task's runs and event types.
 fn explain(f: &Fixture, task: &str) -> String {
     let status = cli(f, &["status", task, "--json"]);
     let types: Vec<String> = events_json(f, task).iter().map(|e| s(&e["type"])).collect();
@@ -127,9 +109,6 @@ fn set_reserve(f: &Fixture, n: &str) {
     assert_eq!(v["value"], n, "{v}");
 }
 
-/// The codex profile's only rollout file: a general bucket whose five-hour
-/// window is `used` percent resetting at `resets_at` (no reset time when
-/// `None`), and a weekly window at 1% resetting at `weekly_resets_at`.
 fn seed_reading(cfg: &std::path::Path, used: f64, resets_at: Option<u64>, weekly_resets_at: u64) {
     let sessions = cfg.join("sessions");
     fs::create_dir_all(&sessions).unwrap();
@@ -141,7 +120,6 @@ fn seed_reading(cfg: &std::path::Path, used: f64, resets_at: Option<u64>, weekly
     fs::write(sessions.join("rollout.jsonl"), format!("{line}\n")).unwrap();
 }
 
-/// A reading of `used` on the five-hour window resetting in 2100.
 fn seed(cfg: &std::path::Path, used: f64) {
     seed_reading(cfg, used, Some(FUTURE), FUTURE);
 }
@@ -152,7 +130,6 @@ fn init() -> Fixture {
     f
 }
 
-/// Everything a refused launch must leave as it was.
 #[derive(Debug, PartialEq)]
 struct Written {
     task_status: String,
@@ -196,37 +173,26 @@ fn written(f: &Fixture, task: &str) -> Written {
     Written { task_status: s(&status["status"]), runs, events, evidence, worktrees }
 }
 
-/// The codex launch flags.
 fn codex_launch() -> [&'static str; 4] {
     ["--model", CODEX_MODEL, "--effort", "medium"]
 }
 
-/// The window a refusal must name.
 struct Held<'a> {
     profile: &'a str,
-    /// The window name, with the quota group for antigravity.
     window: &'a str,
     used: &'a str,
     observed_at: &'a str,
-    /// `resets_at` as the refusal prints it (`unknown` when there is none).
     resets_at: &'a str,
 }
 
-/// codex-q's five-hour window at `used`, read at OBSERVED, resetting in 2100.
 fn five_hour(used: &str) -> Held<'_> {
     Held { profile: BLOCKED, window: "five_hour", used, observed_at: OBSERVED, resets_at: "2100-01-01T00:00:00Z" }
 }
 
-/// Invokes a launch that must be refused by the reserve at `n` for codex-q's
-/// five-hour window at `used`; see `assert_held`.
 fn assert_refused(f: &Fixture, task: &str, args: &[&str], n: u64, used: &str, role: &str) -> String {
     assert_held(f, task, args, n, &five_hour(used), role)
 }
 
-/// Invokes a launch that must be refused by the reserve at `n` for `held`:
-/// exit 1, the `{"ok":false,"error":...}` on stderr with every part of the
-/// refusal, nothing written, and the account's CLI never started (neither
-/// fake-codex nor fake-agy logged a call). Returns the error text.
 fn assert_held(f: &Fixture, task: &str, args: &[&str], n: u64, held: &Held<'_>, role: &str) -> String {
     let before = written(f, task);
     let log = f.home_path().join("refused-codex-args.jsonl");
@@ -263,14 +229,12 @@ fn assert_held(f: &Fixture, task: &str, args: &[&str], n: u64, held: &Held<'_>, 
         assert!(text.contains(&part), "{args:?}: missing {part:?} in {text}");
     }
     assert_eq!(written(f, task), before, "{args:?} wrote something");
-    // Before the login check: the account's CLI was never started.
     for log in [log, agy_log] {
         assert!(!log.exists(), "{args:?} started the CLI: {}", fs::read_to_string(&log).unwrap_or_default());
     }
     text
 }
 
-/// A codex dispatch that must go ahead; its `--json`, after the run ended.
 fn dispatch_ok(f: &Fixture, task: &str) -> Value {
     let mut c = cmd(f);
     c.env("FAKE_SCENARIO", "ok")
@@ -295,7 +259,6 @@ fn reserve_notes(v: &Value) -> Vec<String> {
     warnings(v).into_iter().filter(|w| w.contains("quota-reserve-percent")).collect()
 }
 
-/// AC4: the one note of a launch that went ahead without a reading.
 fn assert_note(v: &Value, n: u64) {
     let notes = reserve_notes(v);
     assert_eq!(notes.len(), 1, "{v}");
@@ -309,8 +272,6 @@ fn dispatch_args(task: &str) -> Vec<&str> {
     a.extend(codex_launch());
     a
 }
-
-// (a), (b), (c), (d), (e): dispatch ------------------------------------------------
 
 #[test]
 fn a_dispatch_on_an_account_past_the_reserve_is_refused_and_writes_nothing() {
@@ -343,7 +304,6 @@ fn a_full_window_whose_reset_has_passed_does_not_hold_back() {
     let cfg = add_profile(&f, "openai", "codex", BLOCKED);
     let (task, _) = create_task(&f, Fixture::SPEC);
     set_reserve(&f, "5");
-    // The weekly window still counts, so there is a current reading.
     seed_reading(&cfg, 97.0, Some(PAST), FUTURE);
     let d = dispatch_ok(&f, &task);
     assert!(reserve_notes(&d).is_empty(), "{d}");
@@ -368,7 +328,6 @@ fn no_reading_dispatches_with_the_note() {
     set_reserve(&f, "5");
     let d = dispatch_ok(&f, &task);
     assert_note(&d, 5);
-    // No new event kind, and the launch_choice detail keeps its keys.
     let events = events_json(&f, &task);
     let types: Vec<String> = events.iter().map(|e| s(&e["type"])).collect();
     assert!(!types.iter().any(|t| t.contains("reserve")), "{types:?}");
@@ -381,13 +340,11 @@ fn no_reading_dispatches_with_the_note() {
     keys.sort_unstable();
     assert_eq!(
         keys,
-        ["actual", "difficulty", "inherited", "previous_run", "reason", "require_reason", "risk", "role", "source", "task_type"],
+        ["actual", "difficulty", "inherited", "previous_run", "read_first_count", "reason", "require_reason", "risk", "role", "source", "task_type"],
         "{choice}"
     );
 }
 
-/// AC4: every window already reset counts as no reading, in --json and on
-/// stderr in human mode.
 #[test]
 fn every_window_reset_dispatches_with_the_note_in_json_and_in_human_mode() {
     let f = init();
@@ -415,9 +372,6 @@ fn every_window_reset_dispatches_with_the_note_in_json_and_in_human_mode() {
     assert_eq!(wait_for(&f, &human, "180s").1, "in_review", "{}", explain(&f, &human));
 }
 
-/// A full window with no reset time counts as not reset, as it does for
-/// `exhausted`: recommend marks it and the dispatch is refused with `resets
-/// at unknown`.
 #[test]
 fn an_unknown_reset_time_counts_as_not_reset() {
     let f = init();
@@ -432,9 +386,6 @@ fn an_unknown_reset_time_counts_as_not_reset() {
     assert_eq!(task_status(&f, &task), "queued");
 }
 
-/// An antigravity account is held back only by the quota group its model
-/// uses, and the refusal names the window with its group. The reading comes
-/// from fake-agy's `/usage` answer through `profile usage --refresh`.
 #[test]
 fn an_antigravity_account_is_held_back_by_the_group_of_its_model() {
     const AGY: &str = "agy-q";
@@ -455,7 +406,6 @@ fn an_antigravity_account_is_held_back_by_the_group_of_its_model() {
     let mut c = cmd(&f);
     c.env("FAKE_AGY_USAGE_FILE", &file).args(["profile", "usage", "--refresh", "--json"]);
     let usage = ok_json(c, "profile usage --refresh");
-    // Off again, so nothing below reads agy's built-in answer instead.
     cli(&f, &["config", "set", "live-quota", "off", "--json"]);
     let profile = usage["profiles"].as_array().unwrap().iter().find(|p| p["profile_id"] == AGY).cloned().unwrap();
     let gemini = profile["windows"]
@@ -478,7 +428,6 @@ fn an_antigravity_account_is_held_back_by_the_group_of_its_model() {
     for part in ["gemini-weekly (Gemini Models)", "97%", &observed_at, "95%"] {
         assert!(reason.contains(part), "missing {part:?} in {reason}");
     }
-    // The other group decides for a model in it; Gemini's 97% does not count.
     let mut c = cmd(&f);
     c.args(["recommend", "--role", "implementer", "--model", OTHER_MODEL, "--json"]);
     let open = candidate(&ok_json(c, "recommend --model"), AGY);
@@ -495,15 +444,10 @@ fn an_antigravity_account_is_held_back_by_the_group_of_its_model() {
     assert_held(&f, &task, &args, 5, &held, "implementer");
 }
 
-// (f): the other launches ----------------------------------------------------------
-
-/// `count` numbered lines, `prefix N`.
 fn lines(prefix: &str, count: usize) -> String {
     (1..=count).map(|i| format!("{prefix} {i}\n")).collect()
 }
 
-/// A task of SPEC at `in_review`, implemented by claude-a, with codex-q
-/// registered; returns (fixture, codex-q's folder, task).
 fn in_review() -> (Fixture, PathBuf, String) {
     let f = common::fixture();
     let repo = f.repo_path();
@@ -542,8 +486,6 @@ fn review_start_with_and_without_edit_is_refused_before_the_evidence() {
 #[test]
 fn review_confirm_of_a_pending_fix_is_refused() {
     let (f, cfg, task) = in_review();
-    // RFIX-1, as tests/review_fix.rs does it: an applied fix of AC1, verified
-    // by an approved green check.
     cmd(&f).args(["checks", "add", "green", "--cmd", "git --version", "--shell", "argv", "--json"]).assert().success();
     cmd(&f).args(["checks", "approve", "--reason", "test approval", "--json"]).assert().success();
     let code = s(&evidence_rows(&f, &task)[0]["code"]);
@@ -599,7 +541,6 @@ fn spec_review_confirm_of_pending_edits_is_refused() {
     add_profile(&f, "anthropic", "claude-code", "claude-a");
     let cfg = add_profile(&f, "openai", "codex", BLOCKED);
     let (task, _) = create_task(&f, EDITABLE);
-    // SR-3, as tests/spec_review_edit.rs does it: claude-a's edit review.
     let mut c = cmd(&f);
     c.env("FAKE_SCENARIO", "spec_review_edit")
         .env("FAKE_TASK_ID", &task)
@@ -619,8 +560,6 @@ fn spec_review_confirm_of_pending_edits_is_refused() {
     assert_refused(&f, &task, &args, 5, "97", "reviewer");
 }
 
-/// The profiles `status TASK --json` lists as still having quota, for the
-/// run that stopped on quota.
 fn profiles_with_quota(f: &Fixture, task: &str, run: &str) -> Vec<String> {
     run_of(f, task, run)["profiles_with_quota"]
         .as_array()
@@ -645,8 +584,6 @@ fn resume_is_refused_past_the_reserve_and_goes_ahead_with_the_note_after_the_res
     assert!(run_of(&f, &task, &run)["harness_session_id"].is_string());
     cmd(&f).args(["profile", "check", BLOCKED]).assert().success();
 
-    // AC2: status follows `eligible` (it lists the accounts other than the
-    // run's own).
     let other = add_profile(&f, "openai", "codex", "codex-other");
     seed(&other, 92.0);
     set_reserve(&f, "0");
@@ -666,8 +603,6 @@ fn resume_is_refused_past_the_reserve_and_goes_ahead_with_the_note_after_the_res
     assert_note(&v, 5);
     assert_eq!(wait_for(&f, &task, "180s").1, "in_review", "{}", explain(&f, &task));
 }
-
-// (g): recommend --------------------------------------------------------------------
 
 fn recommend(f: &Fixture, role: &str) -> Value {
     let mut c = cmd(f);
@@ -708,7 +643,6 @@ fn recommend_marks_a_blocked_account_and_says_why() {
         for part in ["five_hour", "92%", OBSERVED, "90%"] {
             assert!(reason.contains(part), "missing {part:?} in {reason}");
         }
-        // No reading is not a block.
         assert_eq!(candidate(&v, "claude-a")["reserve_blocked"], false, "{v}");
     }
     let human = String::from_utf8(run_ok({
@@ -737,8 +671,6 @@ fn recommend_marks_a_blocked_account_and_says_why() {
     }
     assert_eq!(candidate(&v, BLOCKED)["eligible"], true, "{v}");
 }
-
-// (i): the setting ------------------------------------------------------------------
 
 fn config(f: &Fixture, args: &[&str]) -> std::process::Output {
     cmd(f).arg("config").args(args).output().unwrap()
@@ -779,7 +711,11 @@ fn the_setting_is_listed_validated_and_a_bad_file_reads_as_off() {
     let out = config(&f, &["set", "quota-reserve-percent", "5", "--json"]);
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(json_of(&out.stdout)["value"], "5");
-    assert_eq!(get(&f), json!({"key": "quota-reserve-percent", "value": "5"}));
+    let got = get(&f);
+    assert_eq!(
+        got,
+        json!({"key": "quota-reserve-percent", "value": "5", "headline": got["headline"], "next_commands": []})
+    );
     assert_eq!(listed(&f)["source"], "file");
 
     let config_file = f.home_path().join("config.json");
@@ -814,7 +750,6 @@ fn the_setting_is_listed_validated_and_a_bad_file_reads_as_off() {
         assert_eq!(listed(&f)["source"], "default", "{stored}");
     }
 
-    // live-quota-timeout-ms keeps its own rule.
     let out = config(&f, &["set", "live-quota-timeout-ms", "0", "--json"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(s(&json_of(&out.stderr)["error"]).contains("at least 1"));
@@ -822,7 +757,6 @@ fn the_setting_is_listed_validated_and_a_bad_file_reads_as_off() {
     assert_eq!(out.status.code(), Some(0));
 }
 
-/// A setting stored as a number outside 0 to 99 never refuses a launch.
 #[test]
 fn a_bad_stored_reserve_never_refuses() {
     let f = init();

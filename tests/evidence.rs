@@ -1,9 +1,5 @@
 mod common;
 
-/// brief §13's first integration scenario, minus the claim linkage (that is
-/// Task 5): the `hooks` fake drives the real `thoth hook` receiver for three
-/// shell commands, and the runner turns the inbox into `evidence` rows, blobs
-/// and a published index.
 #[test]
 fn the_hooks_scenario_captures_three_commands_and_publishes_the_index() {
     let f = common::fixture();
@@ -18,7 +14,6 @@ fn the_hooks_scenario_captures_three_commands_and_publishes_the_index() {
     assert_eq!(code, 0);
     assert_eq!(status, "in_review");
 
-    // --- the rows -------------------------------------------------------
     let rows = f.evidence_rows(&task_id);
     let cmds: Vec<&serde_json::Value> =
         rows.iter().filter(|r| r["kind"] == "command").collect();
@@ -27,7 +22,6 @@ fn the_hooks_scenario_captures_three_commands_and_publishes_the_index() {
     assert_eq!(cmds[1]["code"], "E002");
     assert_eq!(cmds[2]["code"], "E003");
     for c in &cmds {
-        // v6 §2.2: the control plane collected these, not the claimant
         assert_eq!(c["collected_by"], "control_plane");
         assert_eq!(c["run_id"], serde_json::json!(run_id.clone()));
     }
@@ -72,7 +66,6 @@ fn the_hooks_scenario_captures_three_commands_and_publishes_the_index() {
     assert_eq!(cmds[2]["detail"]["blob_source"], "persisted");
     assert_eq!(cmds[2]["detail"]["duration_ms"], 83);
 
-    // --- the blobs ------------------------------------------------------
     let big = std::path::PathBuf::from(cmds[2]["blob_path"].as_str().unwrap());
     assert!(big.is_file(), "the blob must be promoted into the repo store");
     assert_eq!(std::fs::metadata(&big).unwrap().len(), 108_894);
@@ -92,7 +85,6 @@ fn the_hooks_scenario_captures_three_commands_and_publishes_the_index() {
         "content addressing: the file name is the digest"
     );
 
-    // --- the inbox ------------------------------------------------------
     let inbox = f
         .home_path()
         .join("repos")
@@ -119,7 +111,6 @@ fn the_hooks_scenario_captures_three_commands_and_publishes_the_index() {
         std::fs::read_to_string(inbox.join("hook-errors.log")).ok()
     );
 
-    // --- the published index -------------------------------------------
     let index_text =
         std::fs::read_to_string(worktree.join(".agent").join("evidence-index.json")).unwrap();
     let index: Vec<serde_json::Value> = serde_json::from_str(&index_text).unwrap();
@@ -134,7 +125,6 @@ fn the_hooks_scenario_captures_three_commands_and_publishes_the_index() {
     assert_eq!(first["exit_code"], 0);
     assert_eq!(index[1]["exit_code"], 3);
 
-    // --- the events -----------------------------------------------------
     let kinds = f.events_of(&task_id);
     assert_eq!(
         kinds.iter().filter(|k| *k == "evidence_added").count(),
@@ -163,14 +153,6 @@ fn the_hooks_scenario_captures_three_commands_and_publishes_the_index() {
     assert_eq!(detail["inbox_unpaired"], 0);
 }
 
-/// Fix round 1 / I1: `resume` reuses the same run row, the same `run_dir`,
-/// and therefore the same inbox - but a fresh runner process means a fresh
-/// `InboxTailer`. Before the offset-persistence fix, that fresh tailer
-/// started at byte 0 and replayed every line the interrupted attempt already
-/// turned into evidence, duplicating rows, `evidence_added` events, and index
-/// entries. This drives the fake through two captured commands, a quota
-/// interruption, and a resume with no hooks at all, and asserts the count
-/// stayed at 2 all the way through.
 #[test]
 fn resuming_after_a_quota_interruption_does_not_duplicate_evidence() {
     let f = common::fixture();
@@ -190,9 +172,6 @@ fn resuming_after_a_quota_interruption_does_not_duplicate_evidence() {
 
     assert_eq!(f.wait_for(&task_id, "120s").1, "interrupted");
 
-    // two commands captured before the interruption, nothing more - and,
-    // since the interrupted attempt never reached a clean exit, no diff or
-    // commit row either (Task 4 only records those on `clean_success`).
     let rows = f.evidence_rows(&task_id);
     assert_eq!(rows.len(), 2, "got {rows:#?}");
     assert_eq!(rows[0]["code"], "E001");
@@ -215,10 +194,8 @@ fn resuming_after_a_quota_interruption_does_not_duplicate_evidence() {
     .unwrap();
     assert_eq!(index_before.len(), 2);
 
-    // the operator decides the window has reset, same as the plain quota test
     f.cmd().args(["profile", "check", "claude-b"]).assert().success();
 
-    // resume: no hooks fire this time (FAKE_SCENARIO=resume never calls them)
     f.cmd()
         .env("FAKE_SCENARIO", "resume")
         .env("FAKE_TASK_ID", &task_id)
@@ -230,15 +207,6 @@ fn resuming_after_a_quota_interruption_does_not_duplicate_evidence() {
     assert_eq!(code, 0);
     assert_eq!(status, "in_review");
 
-    // Task 4 records diff+commit rows on every clean exit (controller ruling
-    // 2026-09-21); this test counts by kind so it still proves resume does
-    // not duplicate command evidence.
-    //
-    // command rows stay at exactly 2: the resumed run's fresh InboxTailer
-    // must not have replayed the two lines the interrupted attempt already
-    // drained. The resumed run's own clean exit adds exactly one diff row
-    // and one commit row (candidate == base here, since the `resume` fake
-    // makes no commit - an honest "the worker produced nothing" pair).
     let rows = f.evidence_rows(&task_id);
     assert_eq!(rows.len(), 4, "duplicated evidence after resume, got {rows:#?}");
     assert_eq!(
@@ -278,10 +246,6 @@ fn resuming_after_a_quota_interruption_does_not_duplicate_evidence() {
     );
 }
 
-/// brief §2: once the child exits cleanly the control plane adds its own two
-/// rows — the candidate diff and the candidate commit — and republishes the
-/// index. The `hooks` fake commits a `src/` file and a `tests/` file, so
-/// `touches_tests` has something real to find.
 #[test]
 fn a_clean_run_adds_diff_and_commit_evidence_with_touches_tests_set() {
     let f = common::fixture();
@@ -339,7 +303,6 @@ fn a_clean_run_adds_diff_and_commit_evidence_with_touches_tests_set() {
     assert_eq!(commit["detail"]["subject"], "phase2 fake worker commit");
     assert!(commit["detail"]["author_date"].as_str().unwrap().contains('T'));
 
-    // the republished index carries all five
     let index: Vec<serde_json::Value> = serde_json::from_str(
         &std::fs::read_to_string(worktree.join(".agent").join("evidence-index.json")).unwrap(),
     )
@@ -350,8 +313,6 @@ fn a_clean_run_adds_diff_and_commit_evidence_with_touches_tests_set() {
     assert_eq!(index[4]["kind"], "commit");
 }
 
-/// brief §13: the whole chain - hook → inbox → evidence → index → the worker
-/// citing a code → `claim_evidence` - with the task landing `in_review`.
 #[test]
 fn a_cited_code_becomes_a_claim_evidence_link_and_the_task_reaches_in_review() {
     let f = common::fixture();
@@ -366,7 +327,6 @@ fn a_cited_code_becomes_a_claim_evidence_link_and_the_task_reaches_in_review() {
     assert_eq!(status, "in_review");
 
     let conn = f.state_conn();
-    // two claims: the cited test_result and the uncited completion
     let claims: Vec<(String, String, String)> = conn
         .prepare("SELECT claim_id, kind, text FROM claims WHERE run_id = ?1 ORDER BY kind")
         .unwrap()
@@ -378,7 +338,6 @@ fn a_cited_code_becomes_a_claim_evidence_link_and_the_task_reaches_in_review() {
     assert_eq!(claims[0].1, "completion");
     assert_eq!(claims[1].1, "test_result");
 
-    // the test_result claim links to E001 through claim_evidence
     let linked: Vec<String> = conn
         .prepare(
             "SELECT e.code FROM claim_evidence ce
@@ -392,7 +351,6 @@ fn a_cited_code_becomes_a_claim_evidence_link_and_the_task_reaches_in_review() {
         .unwrap();
     assert_eq!(linked, vec!["E001".to_string()]);
 
-    // and the completion claim links to nothing
     let none: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM claim_evidence WHERE claim_id = ?1",
@@ -402,7 +360,6 @@ fn a_cited_code_becomes_a_claim_evidence_link_and_the_task_reaches_in_review() {
         .unwrap();
     assert_eq!(none, 0);
 
-    // brief §7: the ingest event names the codes each claim cited
     let detail: String = conn
         .query_row(
             "SELECT detail FROM events WHERE run_id = ?1 AND type = 'result_ingested'",
@@ -419,9 +376,6 @@ fn a_cited_code_becomes_a_claim_evidence_link_and_the_task_reaches_in_review() {
     assert!(!kinds.contains(&"result_invalid".to_string()), "{kinds:?}");
 }
 
-/// v6 §2.5 rule 3, end to end: the worker cites a code the control plane never
-/// allocated, so the run is `completed` but the task is `unverified` and no
-/// claim survives.
 #[test]
 fn citing_a_code_that_does_not_exist_lands_the_task_in_unverified() {
     let f = common::fixture();
@@ -446,7 +400,6 @@ fn citing_a_code_that_does_not_exist_lands_the_task_in_unverified() {
         .unwrap();
     assert_eq!(claims, 0, "a rejected document must write no claims");
 
-    // the evidence itself is still there: capture is independent of the claim
     let rows = f.evidence_rows(&task_id);
     assert_eq!(rows.len(), 5, "hook capture does not depend on the claims");
 
@@ -463,9 +416,6 @@ fn citing_a_code_that_does_not_exist_lands_the_task_in_unverified() {
     assert!(detail["reason"].as_str().unwrap().contains("E999"));
 }
 
-/// v6 §2.3 and §10.3: the reviewer's read path. `evidence list` is the index,
-/// `evidence show` is the raw bytes, and every open is recorded - with the run
-/// id when the caller is a worker, without one when it is a human.
 #[test]
 fn evidence_list_and_show_report_the_rows_and_record_every_open() {
     let f = common::fixture();
@@ -478,7 +428,6 @@ fn evidence_list_and_show_report_the_rows_and_record_every_open() {
     let (code, _status) = f.wait_for(&task_id, "180s");
     assert_eq!(code, 0);
 
-    // --- list -----------------------------------------------------------
     let out = f
         .cmd()
         .args(["evidence", "list", &task_id, "--json"])
@@ -496,7 +445,6 @@ fn evidence_list_and_show_report_the_rows_and_record_every_open() {
     assert_eq!(listed[3]["kind"], "diff");
     assert_eq!(listed[4]["kind"], "commit");
 
-    // human mode prints one line per row
     let out = f
         .cmd()
         .args(["evidence", "list", &task_id])
@@ -509,7 +457,6 @@ fn evidence_list_and_show_report_the_rows_and_record_every_open() {
     assert_eq!(text.trim().lines().count(), 5, "got {text}");
     assert!(text.contains("seq 1 20000"), "got {text}");
 
-    // --- show, truncated, no run id -------------------------------------
     let out = f
         .cmd()
         .args(["evidence", "show", "E003", "--task", &task_id, "--json"])
@@ -527,7 +474,6 @@ fn evidence_list_and_show_report_the_rows_and_record_every_open() {
     assert!(v["content"].as_str().unwrap().starts_with("1\n2\n3\n"));
     assert_eq!(v["opened_by_run"], serde_json::Value::Null);
 
-    // --bytes raises the cap
     let out = f
         .cmd()
         .args([
@@ -542,10 +488,6 @@ fn evidence_list_and_show_report_the_rows_and_record_every_open() {
     assert_eq!(v["content_truncated"], false);
     assert_eq!(v["content"].as_str().unwrap().len(), 108_894);
 
-    // --- show, attributed to a run, from inside the worktree -------------
-    // Open questions 5 and 14 together: a worker runs thoth from its own
-    // worktree with THOTH_RUN_ID set, and needs neither --task nor a
-    // Supervisor's cwd.
     let out = f
         .cmd_in(&worktree)
         .env("THOTH_RUN_ID", &run_id)
@@ -561,7 +503,6 @@ fn evidence_list_and_show_report_the_rows_and_record_every_open() {
     assert_eq!(v["content"], "hello-stdout");
     assert_eq!(v["opened_by_run"], serde_json::json!(run_id.clone()));
 
-    // --- the evidence_opened events -------------------------------------
     let conn = f.state_conn();
     let opened: Vec<(String, Option<String>)> = conn
         .prepare("SELECT detail, run_id FROM events WHERE type = 'evidence_opened' ORDER BY seq")
@@ -576,7 +517,6 @@ fn evidence_list_and_show_report_the_rows_and_record_every_open() {
     assert_eq!(opened[2].1.as_deref(), Some(run_id.as_str()));
     assert!(opened[2].0.contains("\"blob_verified\":true"));
 
-    // --- failure modes ---------------------------------------------------
     f.cmd()
         .args(["evidence", "show", "E999", "--task", &task_id])
         .assert()

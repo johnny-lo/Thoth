@@ -1,23 +1,9 @@
-//! Windows harness executable resolution.
-//!
-//! `npm i -g @openai/codex` (or claude) leaves a `codex.cmd` shim on PATH and
-//! no `codex.exe`, and Rust's `Command::new` only appends `.exe`: it never
-//! consults PATHEXT. So the shim is read here, and its JS entry point is
-//! launched directly as `node.exe <entry.js> ...`.
-//!
-//! A `.cmd`/`.bat` is never executed. Running one goes through `cmd.exe`,
-//! which expands `%VAR%` and drops newlines in arguments (BatBadBut), and the
-//! prompt is an argument. Reading the shim is all this module does: no
-//! subprocess, only the file system and environment.
-
 use anyhow::{anyhow, bail, Result};
 use std::path::{Path, PathBuf};
 
 const HINT: &str = "set THOTH_CODEX_BIN or THOTH_CLAUDE_BIN to the real executable";
 const DP0_PREFIX: &str = "%dp0%\\node_modules\\";
 
-/// Resolves `program` + `args` to what should actually be launched. See
-/// `process::resolve_harness_command` for the contract.
 pub fn resolve(program: &str, args: &[String]) -> Result<(String, Vec<String>)> {
     let dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect())
@@ -77,14 +63,11 @@ fn resolve_in(program: &str, args: &[String], dirs: &[PathBuf]) -> Result<(Strin
     expand_shim(&shim, args, dirs).map_err(|e| anyhow!("{program}: {e}"))
 }
 
-/// The first double-quoted `%dp0%\node_modules\...` path ending in a JS
-/// extension - the npm cmd-shim layout.
 fn shim_entry(content: &str) -> Option<&str> {
     content.split('"').skip(1).step_by(2).find(|s| {
         let l = s.to_lowercase();
         l.starts_with(DP0_PREFIX)
             && [".js", ".cjs", ".mjs"].iter().any(|e| l.ends_with(e))
-            // another variable in the path means it is not a plain file name
             && !s[DP0_PREFIX.len()..].contains('%')
     })
 }
@@ -130,7 +113,6 @@ mod tests {
 SETLOCAL\r\nCALL :find_dp0\r\n\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  \
 SET \"_prog=node\"\r\n)\r\n\r\n\"%_prog%\"  \"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n";
 
-    /// A dir holding `name` (shim text) and the JS entry it points at.
     fn shim_dir(name: &str, content: &str, with_js: bool) -> tempfile::TempDir {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join(name), content).unwrap();
@@ -174,7 +156,6 @@ SET \"_prog=node\"\r\n)\r\n\r\n\"%_prog%\"  \"%dp0%\\node_modules\\@openai\\code
         assert_eq!(args[0], expected_js(d.path()));
         assert_eq!(args[1], "x");
 
-        // and with no node anywhere it is an error, not a guess
         let e = resolve_in(shim.to_str().unwrap(), &[], &[]).unwrap_err().to_string();
         assert!(e.contains("codex.cmd") && e.contains("THOTH_CODEX_BIN"), "{e}");
     }
@@ -273,7 +254,6 @@ SET \"_prog=node\"\r\n)\r\n\r\n\"%_prog%\"  \"%dp0%\\node_modules\\@openai\\code
         let (prog, args) = resolve_in(shim.to_str().unwrap(), &a(&["q"]), &[]).unwrap();
         assert_eq!(Path::new(&prog), d.path().join("node.exe"));
         assert_eq!(args, vec![expected_js(d.path()), "q".to_string()]);
-        // and found through PATH when named bare
         let (prog, _) = resolve_in("codex", &[], &[d.path().to_path_buf()]).unwrap();
         assert_eq!(Path::new(&prog), d.path().join("node.exe"));
     }

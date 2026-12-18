@@ -15,41 +15,32 @@ import type {
 import { hasKey, t } from './i18n'
 import type { Lang } from './i18n'
 
-/** Statuses that wait on the commander. */
 export const WAITING_ON_COMMANDER = ['in_review', 'unverified', 'interrupted', 'failed', 'reject']
-/** Statuses with a worker queued or at work. */
 export const IN_PROGRESS = ['queued', 'running']
-/** Statuses of the commander's tasks the panel can close or dispatch again. */
 export const CLOSABLE = ['failed', 'interrupted', 'unverified', 'reject']
-/** Task statuses a `status_change` event is announced for. */
 export const TOAST_STATUSES = ['in_review', 'pass', 'reject', 'unverified', 'failed', 'interrupted']
 
 export const FAST_MS = 10_000
 export const IDLE_MS = 60_000
 
-/** What `$.process.run` answered, or `null` when it rejected (no executable, timed out). */
 export type Ran = { exitCode: number; stdout: string; stderr: string; isStdoutTruncated: boolean } | null
 
 export function cursorKey(project: string): string {
   return `events_cursor:${project}`
 }
 
-/** The git common dir as the repository's root: forward slashes, no trailing `/.git`. */
 export function projectRoot(gitCommonDir: string): string {
   return gitCommonDir.trim().replace(/\\/g, '/').replace(/\/\.git\/?$/, '')
 }
 
-/** The last part of a path; `/` and `\` both separate. */
 export function repoName(project: string): string {
   return project.split(/[\\/]/).filter(Boolean).pop() ?? ''
 }
 
-/** Whether a run of the task is queued or running, whatever the task's status (a review, a spec review). */
 export function hasLiveRun(task: ThothTask): boolean {
   return task.live_run !== null && task.live_run !== undefined
 }
 
-/** A task with a live run is in progress; only a waiting status without one is the commander's. */
 export function groupTasks(tasks: readonly ThothTask[]): { waitingOnCommander: ThothTask[]; inProgress: ThothTask[] } {
   return {
     waitingOnCommander: tasks.filter(task => WAITING_ON_COMMANDER.includes(task.status) && !hasLiveRun(task)),
@@ -73,7 +64,6 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-/** Why `thoth status --json` gave no task list, or null when it did. */
 export function statusProblem(ran: Ran): { problem: ThothProblem; text: string } | null {
   if (ran === null) return { problem: 'not_found', text: '' }
   if (ran.exitCode !== 0) {
@@ -118,7 +108,6 @@ export function parseTasks(stdout: string): ThothTask[] {
   return parsed.tasks.map(asTask).filter((task): task is ThothTask => task !== null)
 }
 
-/** Whether `thoth status --json` ran outside a git repository and listed every registered one. */
 export function parseOutsideRepo(stdout: string): boolean {
   const parsed = parseJson(stdout)
   return isObject(parsed) && parsed.outside_repo === true
@@ -133,7 +122,6 @@ function asWindow(value: unknown): ThothWindow | null {
   }
 }
 
-/** The profiles of `thoth profile usage --json`, or null when it failed. */
 export function parseProfiles(ran: Ran): ThothProfile[] | null {
   if (ran === null || ran.exitCode !== 0) return null
   const parsed = parseJson(ran.stdout)
@@ -151,17 +139,12 @@ export function parseProfiles(ran: Ran): ThothProfile[] | null {
   })
 }
 
-/**
- * The account as a person reads it: `id (login, Label)`, `id（login，Label）` in Traditional Chinese; either
- * part is left out when there is none, and the id stands alone without both.
- */
 export function named(id: string, label: string | null | undefined, lang: Lang, login?: string | null): string {
   const parts = [login, label].filter((part): part is string => typeof part === 'string' && part !== '')
   if (parts.length === 0) return id
   return lang === 'zh-TW' ? `${id}（${parts.join('，')}）` : `${id} (${parts.join(', ')})`
 }
 
-/** The login names of `thoth profile list --json`, or null when it failed. */
 export function parseLogins(ran: Ran): ThothLogin[] | null {
   if (ran === null || ran.exitCode !== 0) return null
   const parsed = parseJson(ran.stdout)
@@ -173,21 +156,18 @@ export function parseLogins(ran: Ran): ThothLogin[] | null {
   )
 }
 
-/** Each profile's login name by profile_id; a Map, so an id like `constructor` finds nothing. */
 export function loginNames(logins: readonly ThothLogin[] | undefined): ReadonlyMap<string, string> {
   const names = new Map<string, string>()
   for (const login of logins ?? []) names.set(login.profile_id, login.login_name)
   return names
 }
 
-/** How the snapshot names an account: its login name and label, as `named` writes them. */
 export function accountOf(snapshot: ThothSnapshot | null, lang: Lang): (id: string) => string {
   const labels = snapshot === null ? new Map<string, string>() : planLabels(snapshot.profiles)
   const logins = snapshot === null ? new Map<string, string>() : loginNames(snapshot.logins)
   return id => named(id, labels.get(id), lang, logins.get(id))
 }
 
-/** Each profile's non-blank plan_label by profile_id; a Map, so an id like `constructor` finds nothing. */
 export function planLabels(profiles: readonly ThothProfile[]): ReadonlyMap<string, string> {
   const labels = new Map<string, string>()
   for (const profile of profiles) {
@@ -197,7 +177,6 @@ export function planLabels(profiles: readonly ThothProfile[]): ReadonlyMap<strin
   return labels
 }
 
-/** The checks of `thoth checks list --json` that wait for approval, or null when it failed. */
 export function parseChecks(ran: Ran): ThothCheck[] | null {
   if (ran === null || ran.exitCode !== 0) return null
   const parsed = parseJson(ran.stdout)
@@ -209,7 +188,6 @@ export function parseChecks(ran: Ran): ThothCheck[] | null {
   )
 }
 
-/** The decision table's summary of `thoth models --json`, or null when it failed or had none. */
 export function parseTable(ran: Ran): ThothTable | null {
   if (ran === null || ran.exitCode !== 0) return null
   const parsed = parseJson(ran.stdout)
@@ -233,7 +211,6 @@ export function parseTable(ran: Ran): ThothTable | null {
   }
 }
 
-/** The panel's one line about the decision table. */
 export function tableLine(table: ThothTable | null, lang: Lang): string {
   if (table === null) return t(lang, 'tableUnavailable')
   return t(lang, 'tableLine', {
@@ -245,29 +222,24 @@ export function tableLine(table: ThothTable | null, lang: Lang): string {
   })
 }
 
-/** The text of one waiting check's row. */
 export function checkLine(check: ThothCheck, lang: Lang): string {
   return `● ${check.check_id} ${t(lang, check.status === 'stale' ? 'checkStale' : 'checkPending')}`
 }
 
-/** How many rows the "needs you" section has: one for the decision cards. */
 export function needsYouCount(cards: number): number {
   return cards > 0 ? 1 : 0
 }
 
-/** How many rows the commander's section has: each task waiting on it, and each check it has to approve. */
 export function commanderCount(snapshot: ThothSnapshot): number {
   return groupTasks(snapshot.tasks).waitingOnCommander.length + snapshot.checks.length
 }
 
-/** The largest `"seq":N` in the text, for output too long or broken to parse; 0 when none. */
 export function maxSeq(text: string): number {
   let max = 0
   for (const match of text.matchAll(/"seq"\s*:\s*(\d+)/g)) max = Math.max(max, Number(match[1]))
   return max
 }
 
-/** The events and the cursor to store after them, from `thoth events --since N --json`. */
 export function parseEvents(ran: Ran): { events: ThothEvent[]; lastSeq: number } | null {
   if (ran === null || ran.exitCode !== 0) return null
   const parsed = ran.isStdoutTruncated ? undefined : parseJson(ran.stdout)
@@ -286,7 +258,6 @@ export function parseEvents(ran: Ran): { events: ThothEvent[]; lastSeq: number }
   }
 }
 
-/** The toast for one event, or null when it is not announced. */
 export function toastFor(
   event: ThothEvent,
   tasks: readonly ThothTask[],
@@ -312,7 +283,6 @@ export function toastFor(
   return null
 }
 
-/** The toasts for the events newer than `cursor`, one per announced event, in order. */
 export function toastsFor(
   events: readonly ThothEvent[],
   cursor: number,
@@ -342,7 +312,6 @@ export function percentLeft(window: ThothWindow): number {
   return Math.round(100 - window.used_percent)
 }
 
-/** `HH:MM` in the local time zone, or empty when the time is unknown or unreadable. */
 export function localTime(iso: string | null): string {
   if (!iso) return ''
   const at = new Date(iso)
@@ -351,7 +320,6 @@ export function localTime(iso: string | null): string {
   return `${two(at.getHours())}:${two(at.getMinutes())}`
 }
 
-/** One profile's quota line: each window's share left and reset time, joined by ` · `. */
 export function quotaText(profile: ThothProfile, lang: Lang, logins: ReadonlyMap<string, string> = new Map()): string {
   const parts = profile.windows.map(window => {
     const left = t(lang, 'left', { label: windowLabel(window.name, lang), n: percentLeft(window) })
@@ -363,22 +331,16 @@ export function quotaText(profile: ThothProfile, lang: Lang, logins: ReadonlyMap
   return `${named(profile.profile_id, profile.plan_label, lang, logins.get(profile.profile_id))}  ${body}${tail}`
 }
 
-/** What a person calls the task: its title, or a plain word when it has none. */
 export function taskName(title: string, lang: Lang): string {
   return title.trim() || t(lang, 'aTask')
 }
 
-/** The titles known so far, with the non-blank titles of `tasks` laid over them. */
 export function rememberTitles(known: Readonly<Record<string, string>>, tasks: readonly ThothTask[]): Record<string, string> {
   const next: Record<string, string> = { ...known }
   for (const task of tasks) if (task.title.trim()) next[task.task_id] = task.title
   return next
 }
 
-/**
- * The task's line: its title and status, or, while a review or spec review runs, `under review` with the
- * reviewer's account (as `account` writes it) and model.
- */
 export function taskLine(task: ThothTask, lang: Lang, account: (id: string) => string = id => id): string {
   const live = task.live_run
   const review = live && (live.role === 'reviewer' || live.role === 'spec_reviewer') ? live : null
@@ -390,7 +352,6 @@ export function taskLine(task: ThothTask, lang: Lang, account: (id: string) => s
   return parts.join(' ')
 }
 
-/** The task's line; outside a repository, the name of the task's repository after it. */
 export function taskLineIn(
   task: ThothTask,
   outsideRepo: boolean,
@@ -401,7 +362,6 @@ export function taskLineIn(
   return outsideRepo ? `${line} · ${repoName(task.repo)}` : line
 }
 
-/** The window with the least left across every profile, or null with no readings. */
 export function lowestWindow(profiles: readonly ThothProfile[]): { profile: string; window: ThothWindow } | null {
   let lowest: { profile: string; window: ThothWindow } | null = null
   for (const profile of profiles) {
@@ -412,7 +372,6 @@ export function lowestWindow(profiles: readonly ThothProfile[]): { profile: stri
   return lowest
 }
 
-/** The band's text, or null when the band should leave its place to the engine. */
 export function bandText(snapshot: ThothSnapshot | null, lang: Lang, cards = 0): string | null {
   if (snapshot === null || snapshot.problem !== null) return null
   const { inProgress } = groupTasks(snapshot.tasks)
@@ -431,7 +390,6 @@ export function bandText(snapshot: ThothSnapshot | null, lang: Lang, cards = 0):
   return parts.join(' · ')
 }
 
-/** The pane's single line when thoth could not be read, or null when it could. */
 export function problemHint(snapshot: ThothSnapshot, lang: Lang): string | null {
   switch (snapshot.problem) {
     case 'not_initialised':
@@ -445,12 +403,10 @@ export function problemHint(snapshot: ThothSnapshot, lang: Lang): string | null 
   }
 }
 
-/** How long until the next refresh: soon while any task is in progress (a review counts). */
 export function nextDelay(snapshot: ThothSnapshot | null): number {
   return snapshot !== null && groupTasks(snapshot.tasks).inProgress.length > 0 ? FAST_MS : IDLE_MS
 }
 
-/** Cells a character takes on a terminal: two for wide East Asian characters. */
 function cellWidth(char: string): number {
   const code = char.codePointAt(0) ?? 0
   return (code >= 0x1100 && code <= 0x115f) ||
@@ -470,7 +426,6 @@ export function textWidth(text: string): number {
   return width
 }
 
-/** The text cut to `columns` cells, an ellipsis marking the cut. */
 export function fit(text: string, columns: number): string {
   if (textWidth(text) <= columns) return text
   if (columns <= 0) return ''
@@ -485,10 +440,8 @@ export function fit(text: string, columns: number): string {
   return `${out}…`
 }
 
-/** How many steps of a worker the panel keeps; earlier ones are counted, not shown. */
 export const STEPS_KEPT = 200
 
-/** One run of `thoth status TASK --json`'s `runs[]`, as far as the run pane needs it. */
 export type ThothRunRow = {
   run_id: string
   role: string
@@ -502,7 +455,6 @@ export type ThothRunRow = {
   next_step: string | null
 }
 
-/** The runs of `thoth status TASK --json`, or null when it failed. */
 export function parseRuns(ran: Ran): ThothRunRow[] | null {
   if (ran === null || ran.exitCode !== 0) return null
   const parsed = parseJson(ran.stdout)
@@ -527,12 +479,10 @@ export function parseRuns(ran: Ran): ThothRunRow[] | null {
   )
 }
 
-/** The newest implementer run, the one Dispatch again repeats; null when the task has none. */
 export function newestImplementerRun(runs: readonly ThothRunRow[]): ThothRunRow | null {
   return newestRun(runs.filter(run => run.role === 'implementer'))
 }
 
-/** What thoth said went wrong: `error` of the `--json` error line on stderr, else stderr's first line. */
 export function errorText(ran: { stdout: string; stderr: string }): string {
   for (const line of ran.stderr.split(/\r?\n/)) {
     const parsed = parseJson(line.trim())
@@ -541,10 +491,6 @@ export function errorText(ran: { stdout: string; stderr: string }): string {
   return firstLine(ran.stderr) || firstLine(ran.stdout)
 }
 
-/**
- * Whether a waiting action still fits the task as the snapshot shows it: a Cancel while the same run is live,
- * a Close task or Dispatch again while the task waits on the commander in a status that allows it.
- */
 export function confirmStillFits(confirm: ThothConfirm, snapshot: ThothSnapshot | null): boolean {
   if (snapshot === null || snapshot.problem !== null) return false
   const { waitingOnCommander, inProgress } = groupTasks(snapshot.tasks)
@@ -556,7 +502,6 @@ export function confirmStillFits(confirm: ThothConfirm, snapshot: ThothSnapshot 
   return task !== undefined && CLOSABLE.includes(task.status)
 }
 
-/** The sentence a waiting action asks to confirm. */
 export function confirmText(confirm: ThothConfirm, lang: Lang, account: (id: string) => string = id => id): string {
   const title = taskName(confirm.title, lang)
   switch (confirm.kind) {
@@ -578,7 +523,6 @@ export function confirmText(confirm: ThothConfirm, lang: Lang, account: (id: str
   }
 }
 
-/** The thoth arguments a confirmed action runs. */
 export function actionArgs(confirm: ThothConfirm): string[] {
   switch (confirm.kind) {
     case 'cancel':
@@ -593,7 +537,6 @@ export function actionArgs(confirm: ThothConfirm): string[] {
   }
 }
 
-/** The newest run: ULIDs sort by time, so the largest id. */
 export function newestRun(runs: readonly ThothRunRow[]): ThothRunRow | null {
   let newest: ThothRunRow | null = null
   for (const run of runs) if (newest === null || run.run_id > newest.run_id) newest = run
@@ -619,7 +562,6 @@ function asStep(value: unknown): ThothStep | null {
   }
 }
 
-/** What `thoth transcript RUN --offset N --json` returned, or null when it failed. */
 export function parseTranscript(
   ran: Ran,
 ): { exists: boolean; harness: string | null; reset: boolean; nextOffset: number; steps: ThothStep[] } | null {
@@ -635,7 +577,6 @@ export function parseTranscript(
   }
 }
 
-/** `path` without the worktree's directory in front of it; either kind of slash counts. */
 export function relativeTo(path: string, worktree: string): string {
   const slashed = path.replace(/\\/g, '/')
   const root = worktree.replace(/\\/g, '/').replace(/\/+$/, '')
@@ -643,13 +584,11 @@ export function relativeTo(path: string, worktree: string): string {
   return path
 }
 
-/** The label of a run's role: the person's word for it, else thoth's own. */
 export function roleLabel(role: string, lang: Lang): string {
   const key = `role.${role}`
   return hasKey(key) ? t(lang, key) : role
 }
 
-/** The text of one step's line; the first half of a template when `text` has nothing to say. */
 export function stepLine(step: ThothStep, worktree: string, lang: Lang): string {
   const indent = step.nested ? '  ' : ''
   const withText = (key: 'finished' | 'endedWithError') => {
@@ -684,7 +623,6 @@ export function stepLine(step: ThothStep, worktree: string, lang: Lang): string 
   }
 }
 
-/** The Text props of a step's line: dim for talk, red for errors, green for a clean finish. */
 export function stepProps(step: ThothStep): Record<string, unknown> {
   switch (step.kind) {
     case 'message':

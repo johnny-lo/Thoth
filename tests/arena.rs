@@ -1,11 +1,3 @@
-//! RJ-2: the Agent Arena source (AC1) and its place in `thoth models` (AC9).
-//! The Hugging Face Hub is a `file://` tree the test writes itself: the
-//! dataset index at `api/datasets/lmarena-ai/leaderboard-dataset` and one
-//! parquet file per board under `datasets/.../resolve/SHA/BOARD/`. The
-//! parquet files are produced with the same crate Thoth reads them with
-//! (SNAPPY, dictionary encoding), never copied from the real dataset.
-//! Nothing here reaches the network or a real harness.
-
 mod common;
 
 use common::Fixture;
@@ -43,11 +35,8 @@ fn ago(hours: i64) -> String {
         .unwrap()
 }
 
-/// One board row: (model_name, organization, score, rank).
 type RowSpec<'a> = (&'a str, &'a str, f64, i64);
 
-/// Writes a board as the dataset encodes it, plus a `license` column Thoth
-/// must ignore.
 fn write_board(path: &Path, rows: &[RowSpec]) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let schema = Arc::new(
@@ -122,8 +111,6 @@ fn write_board(path: &Path, rows: &[RowSpec]) {
     writer.close().unwrap();
 }
 
-/// A fake Hugging Face Hub serving one version (`sha`) of the dataset with
-/// the main board and the given subsets.
 struct Hub {
     dir: TempDir,
     url: String,
@@ -152,8 +139,6 @@ impl Hub {
             .join(BOARD_FILE)
     }
 
-    /// Writes the index for `sha` naming `agent` and `subsets` (plus a text
-    /// board and a `full` file Thoth must ignore) and the parquet files.
     fn publish(&self, sha: &str, subsets: &[&str]) {
         let mut siblings = vec![
             json!({"rfilename": "README.md"}),
@@ -213,15 +198,12 @@ fn switch_on(f: &Fixture) {
     f.cmd().args(["config", "set", "scores-auto-refresh", "on"]).assert().success();
 }
 
-// --- AC1 (a), AC9 ------------------------------------------------------------------------
-
 #[test]
 fn a_the_first_fetch_writes_the_cache_with_every_board_and_models_shows_it() {
     let f = setup();
     let hub = Hub::new();
     hub.publish("sha-one", &["agent_bash_reliability", "agent_a"]);
 
-    // before: no cache, the stale line names no key
     let (v, _, code) = models_json(&f, &hub, false);
     assert_eq!(code, 0);
     let arena = &v["external"]["agent_arena"];
@@ -238,7 +220,6 @@ fn a_the_first_fetch_writes_the_cache_with_every_board_and_models_shows_it() {
     assert!(stale[0].contains("thoth models --refresh") && stale[0].contains("scores-auto-refresh on"), "{plain}");
     assert!(!stale[0].contains("API_KEY"), "{plain}");
 
-    // --refresh without any key: exit 0, Agent Arena fetched
     let (v, stderr, code) = models_json(&f, &hub, true);
     assert_eq!(code, 0, "{stderr}");
     assert!(stderr.contains("AISTUPIDLEVEL_API_KEY") && stderr.contains("skipped"), "{stderr}");
@@ -285,8 +266,6 @@ fn a_the_first_fetch_writes_the_cache_with_every_board_and_models_shows_it() {
     );
     assert!(!plain.lines().any(|l| l.starts_with("stale: no Agent Arena")), "{plain}");
 
-    // a second --refresh with the same sha: no download (the files are gone),
-    // the cache is touched
     fs::remove_dir_all(hub.dir.path().join("datasets")).unwrap();
     let mut cache = read_cache(&f);
     cache["fetched_at"] = json!(ago(30));
@@ -300,8 +279,6 @@ fn a_the_first_fetch_writes_the_cache_with_every_board_and_models_shows_it() {
     assert_eq!(touched["sha"], "sha-one");
     assert_eq!(touched["boards"]["agent"]["rows"].as_array().unwrap().len(), 3);
 }
-
-// --- AC1 (b): the automatic refresh and an unchanged sha -----------------------------
 
 #[test]
 fn b_the_automatic_refresh_touches_an_unchanged_sha_and_downloads_a_new_one() {
@@ -319,7 +296,6 @@ fn b_the_automatic_refresh_touches_an_unchanged_sha_and_downloads_a_new_one() {
     let plain = String::from_utf8(f.cmd().env("THOTH_ARENA_URL", &hub.url).arg("models").assert().success().get_output().stdout.clone()).unwrap();
     assert!(!plain.contains("auto-refresh:"), "fresh now, nothing to refresh: {plain}");
 
-    // a day later, the same sha: the parquet files are gone, yet it succeeds
     fs::remove_dir_all(hub.dir.path().join("datasets")).unwrap();
     let mut cache = read_cache(&f);
     let old_at = ago(25);
@@ -335,11 +311,9 @@ fn b_the_automatic_refresh_touches_an_unchanged_sha_and_downloads_a_new_one() {
     assert_eq!(touched["sha"], "sha-one");
     assert_eq!(v["external"]["agent_arena"]["cache"]["age_hours"], 0, "{v}");
 
-    // not due: nothing attempted
     let (v, _, _) = models_json(&f, &hub, false);
     assert_eq!(v["auto_refresh"]["attempted"], json!([]), "{v}");
 
-    // a new sha a day later: downloaded whole, boards follow the new index
     hub.publish("sha-two", &["agent_b", "agent_a"]);
     let mut cache = read_cache(&f);
     cache["fetched_at"] = json!(ago(25));
@@ -350,12 +324,8 @@ fn b_the_automatic_refresh_touches_an_unchanged_sha_and_downloads_a_new_one() {
     assert_eq!(v["external"]["agent_arena"]["boards"], json!(["agent", "agent_a", "agent_b"]), "{v}");
 }
 
-// --- SMALL-16 (DT-6): the refresh lock of a process that is gone ------------------------
-
 const LOCK_FILE: &str = ".model-scores.refresh.lock";
 
-/// A fresh lock file with `content`, as the refresh of another process would
-/// have written it a moment ago.
 fn write_lock(f: &Fixture, content: &str) -> PathBuf {
     let lock = f.home_path().join(LOCK_FILE);
     fs::write(&lock, content).unwrap();
@@ -368,7 +338,6 @@ fn a_score_refresh_lock_of_a_dead_process_is_reclaimed_at_once() {
     let hub = Hub::new();
     hub.publish("sha-one", &["agent_a"]);
     switch_on(&f);
-    // fresh (just written), but its process id belongs to nothing
     let lock = write_lock(&f, &format!("2147483000 {}", ago(0)));
     let (v, stderr, code) = models_json(&f, &hub, false);
     assert_eq!(code, 0, "{stderr}");
@@ -384,26 +353,21 @@ fn a_fresh_lock_of_a_live_process_or_an_empty_one_skips_the_refresh_as_busy() {
     let hub = Hub::new();
     hub.publish("sha-one", &["agent_a"]);
     switch_on(&f);
-    // this very process is alive: its lock is held
     let live = write_lock(&f, &format!("{} {}", std::process::id(), ago(0)));
     let (v, stderr, code) = models_json(&f, &hub, false);
     assert_eq!(code, 0, "{stderr}");
     assert_eq!(v["auto_refresh"]["skipped"], "busy", "{v}");
     assert_eq!(v["auto_refresh"]["attempted"], json!([]), "{v}");
     assert!(live.exists(), "a lock that is held stays");
-    // an empty lock (the moment between creating the file and writing it) is held too
     write_lock(&f, "");
     let (v, _, _) = models_json(&f, &hub, false);
     assert_eq!(v["auto_refresh"]["skipped"], "busy", "{v}");
     assert_eq!(v["auto_refresh"]["attempted"], json!([]), "{v}");
-    // and so is one with a time only, the content older versions wrote
     write_lock(&f, &ago(0));
     let (v, _, _) = models_json(&f, &hub, false);
     assert_eq!(v["auto_refresh"]["skipped"], "busy", "{v}");
     assert_eq!(v["auto_refresh"]["attempted"], json!([]), "{v}");
 }
-
-// --- AC1 (c): failures leave the old cache alone -------------------------------------
 
 #[test]
 fn c_a_broken_or_missing_board_keeps_the_old_cache_and_only_warns() {
@@ -414,7 +378,6 @@ fn c_a_broken_or_missing_board_keeps_the_old_cache_and_only_warns() {
     assert_eq!(code, 0);
     let good = fs::read(arena_path(&f)).unwrap();
 
-    // a new version whose subset board is garbage
     hub.publish("sha-two", &["agent_a"]);
     fs::write(hub.board_path("sha-two", "agent_a"), b"not a parquet file at all").unwrap();
     let mut cache = read_cache(&f);
@@ -439,21 +402,18 @@ fn c_a_broken_or_missing_board_keeps_the_old_cache_and_only_warns() {
         assert_ne!(name, ".model-scores.refresh.lock");
     }
 
-    // the same through --refresh: exit 0, one warning
     let (v, stderr, code) = models_json(&f, &hub, true);
     assert_eq!(code, 0, "{stderr}");
     assert!(stderr.contains("warning: Agent Arena refresh failed"), "{stderr}");
     assert_eq!(fs::read(arena_path(&f)).unwrap(), aged);
     assert_eq!(v["external"]["agent_arena"]["cache"]["refreshed"], false, "{v}");
 
-    // a missing board file (the index names it, the file is not there)
     fs::remove_file(hub.board_path("sha-two", "agent_a")).unwrap();
     let (_, stderr, code) = models_json(&f, &hub, true);
     assert_eq!(code, 0, "{stderr}");
     assert!(stderr.contains("warning: Agent Arena refresh failed"), "{stderr}");
     assert_eq!(fs::read(arena_path(&f)).unwrap(), aged);
 
-    // a keyed source failing in the same call still exits 1
     let out = f
         .cmd()
         .env("THOTH_ARENA_URL", &hub.url)
@@ -470,8 +430,6 @@ fn c_a_broken_or_missing_board_keeps_the_old_cache_and_only_warns() {
     assert_eq!(fs::read(arena_path(&f)).unwrap(), aged);
     let _ = good;
 }
-
-// --- AC1 (d): no fetch inside a worker or with the switch off ----------------------------
 
 #[test]
 fn d_a_worker_or_the_switch_off_never_fetches_agent_arena() {
@@ -493,12 +451,9 @@ fn d_a_worker_or_the_switch_off_never_fetches_agent_arena() {
     assert_eq!(v["auto_refresh"]["attempted"], json!([]), "{v}");
     assert!(!arena_path(&f).exists());
 
-    // and `report` shares the refresh: with the switch on it fetches
     f.cmd().env("THOTH_ARENA_URL", &hub.url).args(["report", "--json"]).assert().success();
     assert!(arena_path(&f).exists());
 }
-
-// --- AC1 (1): the setting ----------------------------------------------------------------
 
 #[test]
 fn e_arena_url_is_a_text_setting_after_aa_url() {
@@ -506,8 +461,6 @@ fn e_arena_url_is_a_text_setting_after_aa_url() {
     let out = f.cmd().env_remove("THOTH_ARENA_URL").args(["config", "list", "--json"]).assert().success().get_output().stdout.clone();
     let v: Value = serde_json::from_slice(&out).unwrap();
     let settings = v["settings"].as_array().unwrap();
-    // AUTO-1a: no hard-coded total (verify-slots was added last); every key
-    // is listed once.
     let keys: std::collections::BTreeSet<&str> = settings.iter().map(|s| s["key"].as_str().unwrap()).collect();
     assert_eq!(keys.len(), settings.len(), "{v}");
     let at = settings.iter().position(|s| s["key"] == "arena-url").unwrap();
@@ -527,12 +480,8 @@ fn e_arena_url_is_a_text_setting_after_aa_url() {
     f.cmd().args(["config", "set", "arena-url", " ", "--json"]).assert().failure();
 }
 
-// --- AC1 (2): which fetch follows redirects, through the real fetch entry -----------------
-
 const AA_KEY: &str = "aa-fake-key-1";
 
-/// A `file://` URL of a path under the package root (the tests' working
-/// directory), as tests/models.rs builds its fixture URLs.
 fn fixture_url(relative: &str) -> String {
     let p = fs::canonicalize(relative).unwrap();
     let shown = p.to_string_lossy();
@@ -540,24 +489,11 @@ fn fixture_url(relative: &str) -> String {
     format!("file:///{}", shown.trim_start_matches('/'))
 }
 
-/// Review of attempt 2: checked through `thoth models --refresh` itself, not
-/// on `curl_args`. A `curl` stand-in (src/bin/fake-curl.rs) alone on PATH
-/// records every argument list the real fetch code starts it with and
-/// serves the file:// trees, so the whole refresh (AI Stupid Level, both
-/// Artificial Analysis pages, the Agent Arena index and both boards)
-/// succeeds. Only the three Agent Arena requests follow redirects (`-L`),
-/// and they carry no header; the three keyed requests read their header from
-/// stdin (`-H @-`), never follow a redirect, and never show a key in an
-/// argument.
 #[test]
 fn f_only_the_agent_arena_requests_of_the_real_fetch_follow_redirects() {
     let f = setup();
     let hub = Hub::new();
     hub.publish("sha-one", &["agent_a"]);
-    // The stand-in is `curl` in a directory of its own. Linux finds it
-    // through PATH; Windows looks in the running program's own directory
-    // (and the system directories, where a real curl.exe lives) before PATH,
-    // so thoth runs from a copy placed next to the stand-in.
     let bin = tempfile::tempdir().unwrap();
     let exe = std::env::consts::EXE_SUFFIX;
     fs::copy(env!("CARGO_BIN_EXE_fake-curl"), bin.path().join(format!("curl{exe}"))).unwrap();

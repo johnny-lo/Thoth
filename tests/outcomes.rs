@@ -44,8 +44,6 @@ fn bad_result_json_lands_the_task_in_unverified_with_the_run_completed() {
     assert!(kinds.contains(&"result_invalid".to_string()), "{kinds:?}");
     assert!(!kinds.contains(&"result_ingested".to_string()), "{kinds:?}");
 
-    // Open question 17's ruling, on the realistic path: re-dispatch straight out
-    // of `unverified`, same attempt, same worktree, and a good result this time.
     let second = f.dispatch(&task_id, "claude-b", "ok", &[]);
     assert_eq!(second["attempt"].as_i64(), Some(1));
     assert_eq!(second["worktree_reused"].as_bool(), Some(true));
@@ -63,9 +61,6 @@ fn bad_result_json_lands_the_task_in_unverified_with_the_run_completed() {
     assert_eq!(claims, 1, "the second run's claims did get ingested");
 }
 
-/// A dispatch out of `unverified` after a `result_invalid` tells the new worker
-/// why: the run's own spec carries the reason, the task's spec does not, and
-/// prompt.txt has the section.
 #[test]
 fn a_reroute_from_unverified_tells_the_worker_why_the_result_was_rejected() {
     let f = common::fixture();
@@ -119,7 +114,6 @@ fn a_reroute_from_unverified_tells_the_worker_why_the_result_was_rejected() {
     assert!(prompt.contains("was not accepted"), "{prompt}");
     assert!(prompt.contains(&reason), "{prompt}");
 
-    // the first run's prompt (a plain dispatch) has no such section
     let first_dir: String = conn
         .query_row("SELECT run_dir FROM runs WHERE run_id = ?1", [&first_run], |r| r.get(0))
         .unwrap();
@@ -147,7 +141,6 @@ fn a_quota_error_interrupts_the_run_and_parks_the_profile() {
     assert_eq!(exit, Some(1));
     assert!(err.unwrap().to_lowercase().contains("usage limit"));
 
-    // the session id must be captured so resume has something to use
     let conn = f.state_conn();
     let sess: Option<String> = conn
         .query_row(
@@ -202,17 +195,12 @@ fn a_crash_with_no_result_event_interrupts_with_reason_crash() {
     assert_eq!(reason.as_deref(), Some("crash"));
     assert_eq!(exit, Some(137));
 
-    // a crash is not a quota event, so the profile stays usable
     let g = f.global_conn();
     let pstatus: String = g
         .query_row("SELECT status FROM profiles WHERE profile_id='claude-b'", [], |r| r.get(0))
         .unwrap();
     assert_eq!(pstatus, "active");
 
-    // M2: a crash IS an interruption (`run_status == Interrupted`), so
-    // `settle_terminal` must have written the `run_interrupted` event - and
-    // it must not have written any `quota_events` row, since this was never
-    // classified as a quota interruption.
     let conn = f.state_conn();
     let kinds: Vec<String> = conn
         .prepare("SELECT type FROM events WHERE task_id = ?1 ORDER BY seq")
@@ -222,9 +210,6 @@ fn a_crash_with_no_result_event_interrupts_with_reason_crash() {
         .collect::<rusqlite::Result<Vec<String>>>()
         .unwrap();
     assert!(kinds.contains(&"run_interrupted".to_string()), "{kinds:?}");
-    // `profile add` itself writes a `kind='note'` audit row, so filter to the
-    // kind a real quota interruption would write (matches the assertion in
-    // `a_quota_error_interrupts_the_run_and_parks_the_profile`).
     let qcount: i64 = g
         .query_row(
             "SELECT COUNT(*) FROM quota_events WHERE kind='rate_limited'",
@@ -253,22 +238,16 @@ fn a_wall_clock_timeout_fails_the_run_and_kills_the_child() {
     assert_eq!(reason.as_deref(), Some("timeout"));
     assert!(err.unwrap().contains("timeout"));
 
-    // the worker pid must be gone
     let conn = f.state_conn();
     let wpid: Option<i64> = conn
         .query_row("SELECT worker_pid FROM runs WHERE run_id = ?1", [&run_id], |r| r.get(0))
         .unwrap();
     let wpid = wpid.expect("worker_pid must have been recorded") as u32;
-    // Matched by image too (`common::pid_alive`), not the bare pid: the
-    // assertion must not trip on an unrelated process that got the number.
     assert!(
         !common::pid_alive(wpid, env!("CARGO_BIN_EXE_fake-claude")),
         "worker {wpid} survived the timeout kill"
     );
 
-    // Controller pointer 3 / design §2: a wall-clock timeout is `failed`, not
-    // `interrupted`, so `settle_terminal` must not have written a
-    // `run_interrupted` event for it.
     let kinds: Vec<String> = conn
         .prepare("SELECT type FROM events WHERE task_id = ?1 ORDER BY seq")
         .unwrap()

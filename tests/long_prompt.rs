@@ -1,17 +1,8 @@
-//! W3: claude and codex take the prompt on stdin, so a prompt longer than
-//! Windows' command-line limit still launches; agy keeps it on argv unless
-//! it would push the command line past thoth's cap (SMALL-16: then the prompt
-//! goes into a file and the command line names it), and any other command
-//! line over the cap fails the run with a clear error before anything is
-//! spawned. Always the fakes, in a temporary THOTH_HOME.
-
 mod common;
 
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-/// `Fixture::add_agy_profile`: registers an antigravity profile (copied from
-/// tests/antigravity.rs, where the helper lives).
 trait AgyFixture {
     fn add_agy_profile(&self, id: &str) -> std::path::PathBuf;
 }
@@ -26,11 +17,6 @@ impl AgyFixture for common::Fixture {
     }
 }
 
-/// `common::Fixture::SPEC`'s shape, with one 40,000-character constraint:
-/// past the 32,767-character command line, under spec lint's 40,960-byte limit.
-/// LEAN-1: important risk, where a spec over 20,480 bytes is only warned about
-/// (at low and normal it is refused); the dispatches skip the spec review that
-/// risk asks for, with `SKIP`.
 fn long_spec() -> String {
     serde_json::json!({
         "goal": "say hello",
@@ -43,8 +29,6 @@ fn long_spec() -> String {
     .to_string()
 }
 
-/// The same, with the 40,000 characters in the one criterion instead: the
-/// reviewer's prompt holds the goal and the criteria, not the constraints.
 fn long_criterion_spec() -> String {
     serde_json::json!({
         "goal": "say hello",
@@ -57,10 +41,8 @@ fn long_criterion_spec() -> String {
     .to_string()
 }
 
-/// The `--skip-spec-review` reason of the long-spec dispatches.
 const SKIP: &str = "long prompt fixture: the spec review gate is covered by tests/spec_review.rs";
 
-/// The argv of every launch a fake logged, oldest first.
 fn launches(log: &Path) -> Vec<Vec<String>> {
     std::fs::read_to_string(log)
         .unwrap_or_default()
@@ -82,8 +64,6 @@ fn prompt_copy(f: &common::Fixture) -> PathBuf {
     f.home_path().join("prompt-copy.txt")
 }
 
-/// What the fake received is byte for byte what thoth wrote to prompt.txt,
-/// and that is the long prompt.
 fn copy_matches(f: &common::Fixture, run_dir: &Path) {
     let sent = std::fs::read(run_dir.join("prompt.txt")).unwrap();
     let got = std::fs::read(prompt_copy(f)).expect("the fake wrote the prompt it received");
@@ -175,12 +155,9 @@ fn codex_prompt_goes_through_stdin() {
     }
 }
 
-/// SMALL-16: the `-p` value agy got instead of the long prompt.
 const FILE_PROMPT_HEAD: &str = "Your full instructions are in the file ";
 const FILE_PROMPT_TAIL: &str = ". Read that whole file with your file tool before anything else, then do what it says. It is your complete task.";
 
-/// What the fake agy got as its `-p` value is the one short sentence naming
-/// `relative`, and the file there holds the bytes of the run's prompt.txt.
 fn file_prompt_matches(f: &common::Fixture, run_dir: &Path, worktree: &Path, relative: &str) {
     let got = std::fs::read_to_string(prompt_copy(f)).expect("the fake wrote the -p value it received");
     assert!(got.len() < 1_000, "the -p value is {} characters", got.len());
@@ -219,14 +196,12 @@ fn agy_long_implementer_prompt_goes_through_a_file() {
         &PathBuf::from(d["worktree"].as_str().unwrap()),
         ".agent/prompt.md",
     );
-    // the file is Thoth's own: it is not in the delivered commit
     let candidate = f.run_of(&task_id, run_id)["candidate_commit"].as_str().unwrap().to_string();
     let names = common::git(&f.repo_path(), &["show", "--name-only", "--format=", &candidate]);
     assert!(!names.trim().is_empty(), "the worker committed something");
     for line in names.lines() {
         assert!(!line.starts_with(".agent/"), "{line} is in the candidate commit");
     }
-    // one `-p` launch, and it carried the short sentence
     let workers: Vec<Vec<String>> =
         launches(&log).into_iter().filter(|a| a.first().map(String::as_str) == Some("-p")).collect();
     assert_eq!(workers.len(), 1, "{workers:?}");
@@ -269,7 +244,6 @@ fn agy_long_review_prompt_goes_through_a_file() {
         &PathBuf::from(r["worktree"].as_str().unwrap()),
         ".agent/review-input/prompt.md",
     );
-    // the reviewer found the criterion ids in the file and passed the task
     assert_eq!(f.wait_for_task_status(&task_id, &["pass", "reject", "unverified"], 30), "pass");
 }
 
@@ -314,9 +288,6 @@ fn an_overlong_argv_fails_the_run_before_spawn() {
     assert!(!log.exists(), "the worker must never have been launched");
 }
 
-/// `long_spec`'s shape with the 40,000 characters in the goal: a spec
-/// reviewer's prompt carries the goal and the criterion ids, and reads the
-/// constraints from the spec file, so only a long goal makes it long.
 fn long_goal_spec() -> String {
     serde_json::json!({
         "goal": format!("say hello {}", "x".repeat(40_000)),
@@ -329,9 +300,6 @@ fn long_goal_spec() -> String {
     .to_string()
 }
 
-/// SMALL-17 (f): an agy spec reviewer's long prompt goes through the same
-/// file as a code reviewer's, `.agent/review-input/prompt.md`, and the fake
-/// spec reviewer follows it there (the criterion ids are in the file only).
 #[test]
 fn agy_long_spec_review_prompt_goes_through_a_file() {
     let f = common::fixture();

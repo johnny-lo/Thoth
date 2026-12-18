@@ -2,12 +2,8 @@ mod common;
 
 use common::Fixture;
 
-/// The `summary` the `hooks` fake worker writes into result.json
-/// (src/bin/fake-claude.rs). The packet must never show it.
 const WORKER_SUMMARY: &str = "fake worker completed the task with captured evidence";
 
-/// Runs the `hooks` implementer scenario to completion and returns
-/// `(task_id, implementer_run_id)` with the task sitting at `in_review`.
 fn candidate_ready(f: &Fixture, spec: &str) -> (String, String) {
     f.cmd().arg("init").assert().success();
     f.add_profile("claude-b");
@@ -64,13 +60,11 @@ fn count(f: &Fixture, table: &str) -> i64 {
         .unwrap()
 }
 
-/// Byte offset of `needle` in `hay`, panicking with the packet attached.
 fn pos(hay: &str, needle: &str) -> usize {
     hay.find(needle)
         .unwrap_or_else(|| panic!("`{needle}` not found in:\n{hay}"))
 }
 
-/// AC2: the six sections, in order, with the content the brief lists.
 #[test]
 fn markdown_packet_has_the_six_sections_in_order() {
     let f = common::fixture();
@@ -79,7 +73,6 @@ fn markdown_packet_has_the_six_sections_in_order() {
 
     let md = packet_md(&f, &task_id);
 
-    // (1) header, (2) spec verbatim, (3) evidence index, (4) diffs, (5) claims, (6) reviews
     let p1 = pos(&md, &task_id);
     let p2 = pos(&md, "say hello twice");
     let p2b = pos(&md, "AC2: exits zero");
@@ -91,18 +84,13 @@ fn markdown_packet_has_the_six_sections_in_order() {
 
     assert!(md.contains("in_review") || md.contains("pass"), "status missing:\n{md}");
     assert!(md.contains("normal"), "risk missing:\n{md}");
-    // the run the claims came from, and the run each diff belongs to
     assert!(md.contains(&run_id), "run id missing:\n{md}");
-    // the evidence index shows the exit code of the failing command
     assert!(md.contains("hello-stdout"), "command output tail missing:\n{md}");
-    // the omission is announced, without the summary itself
     assert!(md.to_lowercase().contains("summary"), "omission note missing:\n{md}");
     assert!(md.to_lowercase().contains("on purpose"), "omission note missing:\n{md}");
-    // the recorded review is marked external
     assert!(md.to_lowercase().contains("external"), "external marker missing:\n{md}");
 }
 
-/// AC3: the exact top-level keys and item shapes.
 #[test]
 fn json_packet_has_the_specified_keys_and_shapes() {
     let f = common::fixture();
@@ -115,14 +103,12 @@ fn json_packet_has_the_specified_keys_and_shapes() {
     assert_eq!(
         keys,
         vec![
-            "approvals", "checks_not_run", "claims", "claims_run_id", "diffs", "evidence", "protected_changes",
-            "reviews", "risk", "runs", "spec", "spec_tests", "spec_tests_commit", "status", "task_id",
-            "test_scope", "title", "verification_requests"
+            "approvals", "base_comparison", "checks_not_run", "claims", "claims_run_id", "diffs", "evidence", "headline",
+            "next_commands", "protected_changes", "reviews", "risk", "runs", "spec", "spec_tests",
+            "spec_tests_commit", "status", "task_id", "test_scope", "title", "verification_requests"
         ]
     );
-    // REV-3 (AC4): the spec lists no checks, so nothing is required
     assert_eq!(v["checks_not_run"], serde_json::json!([]));
-    // P7-2: the hooks worker only adds files, so nothing protected changed
     assert_eq!(v["protected_changes"], serde_json::json!([]));
     assert_eq!(v["task_id"], task_id);
     assert_eq!(v["risk"], "normal");
@@ -137,9 +123,6 @@ fn json_packet_has_the_specified_keys_and_shapes() {
     for e in evidence {
         let mut ek: Vec<&str> = e.as_object().unwrap().keys().map(|s| s.as_str()).collect();
         ek.sort();
-        // RVI-1 (AC3): `execution_error` is additive; it is set only on a
-        // verify row whose check did not complete cleanly, and this task
-        // has none. SMALL-11 (2): `output_stream` is additive too.
         assert_eq!(
             ek,
             vec!["code", "execution_error", "exit_code", "kind", "label", "output_stream", "output_tail", "run_id"],
@@ -161,8 +144,6 @@ fn json_packet_has_the_specified_keys_and_shapes() {
     assert_eq!(diffs.len(), 1, "{diffs:?}");
     let mut dk: Vec<&str> = diffs[0].as_object().unwrap().keys().map(|s| s.as_str()).collect();
     dk.sort();
-    // SMALL-9c (AC3): `from_commit`, `to_commit`, `diff_from_rule` and
-    // `integrated_files` are additive
     assert_eq!(
         dk,
         vec![
@@ -189,14 +170,9 @@ fn json_packet_has_the_specified_keys_and_shapes() {
     assert!(reviews[0]["findings"]["criteria"].is_array());
 }
 
-/// SMALL-16 (AC4): the verification requests the worker declared, for
-/// reference: the `--json` key `verification_requests` and the Markdown
-/// lines under "Worker claims", masked like the claims.
 const REQUESTS_LINE: &str =
     "Verification requests the worker declared (for reference only; the control plane runs the approved checks):";
 
-/// A `hooks` dispatch whose delivered result.json has `patch`'s keys set
-/// (`FAKE_RESULT_PATCH`); returns the task at `in_review`.
 fn candidate_with_patch(f: &Fixture, patch: serde_json::Value) -> String {
     f.cmd().arg("init").assert().success();
     f.add_profile("claude-b");
@@ -215,7 +191,6 @@ fn candidate_with_patch(f: &Fixture, patch: serde_json::Value) -> String {
 
 #[test]
 fn the_packet_lists_the_workers_verification_requests() {
-    // the worker's own two requests, in its order, one with a token-shaped string
     let token = ["ghp_", "Zx9Yw8Vu7Ts6Rq5Po4Nm3Lk2Jh1Gf0EdCbA9"].concat();
     let f = common::fixture();
     let task_id = candidate_with_patch(
@@ -249,14 +224,12 @@ fn the_packet_lists_the_workers_verification_requests() {
     );
     assert!(tail.starts_with(&want), "{tail}");
 
-    // a worker that declared none: an empty list and one `- (none)` line
     let f2 = common::fixture();
     let none = candidate_with_patch(&f2, serde_json::json!({"verification_requests": []}));
     assert_eq!(packet_json(&f2, &none)["verification_requests"], serde_json::json!([]));
     let md = packet_md(&f2, &none);
     assert!(md.contains(&format!("{REQUESTS_LINE}\n- (none)\n")), "{md}");
 
-    // no result ingested: no list and no such line
     let f3 = common::fixture();
     f3.cmd().arg("init").assert().success();
     let (bare, _) = f3.create_task(Fixture::SPEC);
@@ -264,13 +237,11 @@ fn the_packet_lists_the_workers_verification_requests() {
     assert!(!packet_md(&f3, &bare).contains("Verification requests the worker declared"));
 }
 
-/// AC2 + AC3 + AC6: the worker's own summary is in neither format.
 #[test]
 fn the_workers_summary_appears_in_neither_format() {
     let f = common::fixture();
     let (task_id, _run) = candidate_ready(&f, Fixture::SPEC_TWO_AC);
 
-    // Sanity: the summary really is stored, so its absence is the packet's doing.
     let events = f
         .cmd()
         .args(["events", "--task", &task_id, "--json"])
@@ -290,8 +261,6 @@ fn the_workers_summary_appears_in_neither_format() {
     assert!(!text.contains("\"summary\""), "a summary key exists: {text}");
 }
 
-/// AC2 (4): a diff is shown whole, and a blob that no longer matches its hash
-/// is shown anyway with `blob_verified` false.
 #[test]
 fn diffs_are_never_truncated_and_report_blob_verified() {
     let f = common::fixture();
@@ -304,7 +273,6 @@ fn diffs_are_never_truncated_and_report_blob_verified() {
         .expect("a diff row");
     let blob = diff_row["blob_path"].as_str().unwrap().to_string();
     let mut bytes = std::fs::read(&blob).unwrap();
-    // Well past the 4000-byte `evidence show` default, with a marker at the very end.
     for i in 0..600 {
         bytes.extend_from_slice(format!("+padding line {i:04}\n").as_bytes());
     }
@@ -324,7 +292,6 @@ fn diffs_are_never_truncated_and_report_blob_verified() {
     assert!(md.contains("blob_verified"), "markdown must show blob_verified");
 }
 
-/// AC2 (3): a command row's tail is at most its last 15 lines.
 #[test]
 fn command_output_tail_is_the_last_fifteen_lines() {
     let f = common::fixture();
@@ -357,9 +324,6 @@ fn command_output_tail_is_the_last_fifteen_lines() {
     assert_eq!(lines[14], "line 40");
 }
 
-/// A failed command has an empty blob (PostToolUseFailure carries no
-/// tool_response); its output lives in `detail.error`, which the packet falls
-/// back to, keeping the last fifteen lines.
 #[test]
 fn a_failed_command_with_an_empty_blob_shows_detail_error() {
     let f = common::fixture();
@@ -400,7 +364,6 @@ fn a_failed_command_with_an_empty_blob_shows_detail_error() {
     assert!(md.contains("err 30"), "{md}");
 }
 
-/// AC4: `--out` writes exactly the stdout bytes, no BOM, stdout empty.
 #[test]
 fn out_writes_the_same_bytes_as_stdout_without_a_bom() {
     let f = common::fixture();
@@ -435,7 +398,6 @@ fn out_writes_the_same_bytes_as_stdout_without_a_bom() {
     }
 }
 
-/// AC1: the command only reads.
 #[test]
 fn packet_writes_nothing_to_the_database() {
     let f = common::fixture();
@@ -450,7 +412,6 @@ fn packet_writes_nothing_to_the_database() {
     assert_eq!(status_before, f.task_status(&task_id));
 }
 
-/// AC5: nothing to show is still a packet, exit 0.
 #[test]
 fn a_task_with_nothing_recorded_still_produces_a_packet() {
     let f = common::fixture();
@@ -472,7 +433,6 @@ fn a_task_with_nothing_recorded_still_produces_a_packet() {
     assert_eq!(v["reviews"], serde_json::json!([]));
 }
 
-/// AC5: an unknown id fails and the error names it.
 #[test]
 fn an_unknown_task_id_fails_naming_the_id() {
     let f = common::fixture();
@@ -489,7 +449,6 @@ fn an_unknown_task_id_fails_naming_the_id() {
     assert!(String::from_utf8(out.stderr).unwrap().contains(unknown));
     assert!(out.stdout.is_empty());
 
-    // a too-short id is refused too, and still named
     let out = f
         .cmd()
         .args(["review", "packet", "nope"])
@@ -500,7 +459,6 @@ fn an_unknown_task_id_fails_naming_the_id() {
     assert!(String::from_utf8(out.stderr).unwrap().contains("nope"));
 }
 
-/// Like `candidate_ready`, but the fake worker reports `subagents` spawned.
 fn candidate_ready_with_subagents(f: &Fixture, spec: &str, subagents: &str) -> (String, String) {
     f.cmd().arg("init").assert().success();
     f.add_profile("claude-b");
@@ -524,8 +482,6 @@ fn candidate_ready_with_subagents(f: &Fixture, spec: &str, subagents: &str) -> (
     (task_id, run_id)
 }
 
-/// AC4: the packet says, per run, which models ran (with output tokens) and
-/// how many subagents were spawned; no warning when there were none.
 #[test]
 fn the_packet_lists_models_and_subagents_per_run() {
     let f = common::fixture();
@@ -548,7 +504,6 @@ fn the_packet_lists_models_and_subagents_per_run() {
     assert!(!md.contains("WARNING"), "no subagents, no warning:\n{md}");
 }
 
-/// AC4: spawned subagents produce a clearly marked warning line.
 #[test]
 fn the_packet_warns_when_subagents_were_spawned() {
     let f = common::fixture();
@@ -565,8 +520,6 @@ fn the_packet_warns_when_subagents_were_spawned() {
     assert!(warn.contains(&run_id) && warn.contains("2 subagent"), "{warn}");
 }
 
-/// A diff touching a non-UTF-8 file is stored as git's raw bytes; showing it
-/// (evidence show, review packet) still works, decoding lossily.
 #[test]
 fn a_non_utf8_diff_is_stored_raw_and_still_displays() {
     let f = common::fixture();
@@ -613,9 +566,6 @@ fn a_non_utf8_diff_is_stored_raw_and_still_displays() {
     packet_md(&f, &task_id);
 }
 
-/// RVI-1 (AC3): a check that was refused has its error shown as its output
-/// and as its execution error, but the packet prints it once, so the
-/// masking of it is counted once.
 #[test]
 fn a_check_error_shown_once_is_counted_once() {
     const VALUE: &str = "dummy-packet-secret-5151";
@@ -623,8 +573,6 @@ fn a_check_error_shown_once_is_counted_once() {
     std::fs::write(f.home_path().join("secrets.json"), format!("{{\"made_up_value\": \"{VALUE}\"}}\n")).unwrap();
     let (task_id, run_id) = candidate_ready(&f, Fixture::SPEC_TWO_AC);
 
-    // a check that was never approved: verify refuses it, naming its id,
-    // which holds the made-up value
     let check = format!("chk-{VALUE}");
     f.cmd().args(["checks", "add", &check, "--cmd", "git --version", "--shell", "argv", "--json"]).assert().success();
     let out = f.cmd().args(["verify", &run_id, "--json"]).output().unwrap();
@@ -648,12 +596,6 @@ fn a_check_error_shown_once_is_counted_once() {
     assert_eq!(packet["detail"]["kinds"]["thoth:secrets.json"], markers, "{packet}\n{md}");
 }
 
-/// SMALL-17 (AC2): the test names the spec writes, looked up in the code
-/// files of the candidate and of the run's base, in order of first mention:
-/// a function the worker wrote (found), one nobody wrote (missing), one the
-/// worker deleted (removed), and the filter of each `cargo test` command,
-/// one found in its target's files, one not, and one with `::` that is not
-/// checked. A report only: the task still reaches in_review.
 #[test]
 fn the_packet_reports_the_test_names_the_spec_writes() {
     let f = common::fixture();
@@ -747,7 +689,6 @@ fn the_packet_reports_the_test_names_the_spec_writes() {
         assert!(section.contains(line), "{line:?} not in:\n{section}");
     }
 
-    // no result ingested: no commit, no names, and `(none)` in the section
     let f2 = common::fixture();
     f2.cmd().arg("init").assert().success();
     let (bare, _) = f2.create_task(&spec);

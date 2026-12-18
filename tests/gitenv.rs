@@ -1,17 +1,3 @@
-//! GITENV-1: git's configuration-by-environment group (GIT_CONFIG_COUNT=N,
-//! then GIT_CONFIG_KEY_n and GIT_CONFIG_VALUE_n for every n below N) is one
-//! unit. A worker, reviewer or spec reviewer gets all of it, or none of it
-//! when one of its values is a known secret value; a git setting name in
-//! GIT_CONFIG_KEY_n is not a secret value.
-//!
-//! Every thoth process goes through `clean`, which drops the test process's
-//! variables whose names hold KEY, TOKEN, SECRET or PASSWORD and the whole
-//! inherited git group (names only are read), then sets the five variables
-//! Claude Code's Linux shells set. State is read only through thoth's CLI and
-//! what the fakes record: `FAKE_ENV_LOG` (names only) and `FAKE_GIT_ENV_LOG`
-//! (only the GIT_CONFIG_ variables, with their values). The stored secret is
-//! joined from pieces, so no whole secret is in this file.
-
 mod common;
 
 use common::{git, Fixture};
@@ -20,7 +6,6 @@ use std::path::{Path, PathBuf};
 
 const MODEL: &str = "gemini-3.8-flash-low";
 
-/// The group Claude Code on Linux starts its shells with.
 const FIVE: [(&str, &str); 5] = [
     ("GIT_CONFIG_COUNT", "2"),
     ("GIT_CONFIG_KEY_0", "credential.interactive"),
@@ -29,19 +14,12 @@ const FIVE: [(&str, &str); 5] = [
     ("GIT_CONFIG_VALUE_1", "false"),
 ];
 
-/// A secret-named dummy set next to the group in one run.
 const EXTRA: (&str, &str) = ("GITENV_TEST_TOKEN", "dummy-gitenv-extra-1");
 
-/// The value stored with `config set-secret`, joined from pieces.
 fn stored_value() -> String {
     ["dummy", "Gitenv", "Stored", "Value", "1"].concat()
 }
 
-/// `f.cmd()` without any inherited variable whose name holds KEY, TOKEN,
-/// SECRET or PASSWORD, and without any inherited GIT_CONFIG_COUNT,
-/// GIT_CONFIG_KEY_n or GIT_CONFIG_VALUE_n: the whole group goes, never a KEY
-/// alone (names only are read). The fixture already clears the two benchmark
-/// keys.
 fn clean(f: &Fixture) -> assert_cmd::Command {
     let mut c = f.cmd();
     for (name, _) in std::env::vars_os() {
@@ -57,7 +35,6 @@ fn clean(f: &Fixture) -> assert_cmd::Command {
     c
 }
 
-/// `clean` with the five variables of the group set.
 fn with_five(f: &Fixture) -> assert_cmd::Command {
     let mut c = clean(f);
     for (k, v) in FIVE {
@@ -79,9 +56,6 @@ fn run_json(mut c: assert_cmd::Command, what: &str) -> Value {
         .unwrap_or_else(|e| panic!("thoth {what} printed no JSON ({e}): {}", String::from_utf8_lossy(&out.stdout)))
 }
 
-/// A fixture after `thoth init` (run with the five set), with an agy
-/// implementer profile and a claude reviewer profile. Returns the agy
-/// profile's config dir, the fake's data dir.
 fn setup() -> (Fixture, PathBuf) {
     let f = common::fixture();
     let mut c = with_five(&f);
@@ -92,7 +66,6 @@ fn setup() -> (Fixture, PathBuf) {
     (f, cfg)
 }
 
-/// `init` prints no JSON; only its success matters.
 fn run_json_or_ok(mut c: assert_cmd::Command, what: &str) {
     let out = c.output().expect("spawn thoth");
     assert!(
@@ -104,7 +77,6 @@ fn run_json_or_ok(mut c: assert_cmd::Command, what: &str) {
     );
 }
 
-/// `task create --file SPEC --json` run with the five set: the whole output.
 fn create(f: &Fixture, spec: &Value) -> std::process::Output {
     let path = f.home_path().join(format!("spec-{}.json", spec_counter()));
     std::fs::write(&path, spec.to_string()).unwrap();
@@ -124,7 +96,6 @@ fn spec(goal: &str) -> Value {
         "non_goals": [], "excluded_alternatives": [], "risk": "low"})
 }
 
-/// `task create` of a plain spec; returns the task id.
 fn plain_task(f: &Fixture) -> String {
     let out = create(f, &spec("say hello"));
     assert!(out.status.success(), "task create: {}", String::from_utf8_lossy(&out.stderr));
@@ -132,14 +103,12 @@ fn plain_task(f: &Fixture) -> String {
     v["task_id"].as_str().unwrap().to_string()
 }
 
-/// `config set-secret aistupidlevel-api-key`, the value fed on stdin.
 fn store_secret(f: &Fixture) {
     let mut c = clean(f);
     c.args(["config", "set-secret", "aistupidlevel-api-key"]).write_stdin(format!("{}\n", stored_value()));
     run_json_or_ok(c, "config set-secret");
 }
 
-/// Every line a fake appended to `path`, parsed.
 fn log_lines(path: &Path) -> Vec<Value> {
     std::fs::read_to_string(path)
         .unwrap_or_default()
@@ -149,8 +118,6 @@ fn log_lines(path: &Path) -> Vec<Value> {
         .collect()
 }
 
-/// Each launch's GIT_CONFIG_COUNT, GIT_CONFIG_KEY_n and GIT_CONFIG_VALUE_n
-/// from a `FAKE_GIT_ENV_LOG` file, with their values.
 fn git_groups(path: &Path) -> Vec<Value> {
     log_lines(path)
         .into_iter()
@@ -165,7 +132,6 @@ fn git_groups(path: &Path) -> Vec<Value> {
         .collect()
 }
 
-/// Each launch's variable names from a `FAKE_ENV_LOG` file.
 fn env_names(path: &Path) -> Vec<Vec<String>> {
     log_lines(path)
         .into_iter()
@@ -177,7 +143,6 @@ fn five_json() -> Value {
     Value::Object(FIVE.iter().map(|(k, v)| (k.to_string(), json!(v))).collect())
 }
 
-/// `dispatch TASK --profile agy-a` of fake-agy's `ok`, from `c`.
 fn agy_dispatch(mut c: assert_cmd::Command, cfg: &Path, task: &str, logs: (&Path, &Path)) -> Value {
     c.env("FAKE_SCENARIO", "ok")
         .env("FAKE_TASK_ID", task)
@@ -188,10 +153,6 @@ fn agy_dispatch(mut c: assert_cmd::Command, cfg: &Path, task: &str, logs: (&Path
     run_json(c, "dispatch")
 }
 
-/// AC6, AC4: an agy implementer and a claude reviewer started from thoth
-/// commands given the five variables get all five with their values; git
-/// works in the implementer (its commit is recorded and its worktree is
-/// clean); a secret-named variable set beside the group still stays out.
 #[test]
 fn the_git_config_group_reaches_an_implementer_and_a_reviewer_whole() {
     let (f, cfg) = setup();
@@ -218,8 +179,6 @@ fn the_git_config_group_reaches_an_implementer_and_a_reviewer_whole() {
         }
     }
 
-    // git worked inside the worker: nothing left uncommitted, and the commit
-    // evidence holds the file the fake added
     let wt = PathBuf::from(d["worktree"].as_str().unwrap());
     assert_eq!(git(&wt, &["status", "--porcelain"]), "", "the worktree is not clean");
     let commits: Vec<Value> = f.evidence_rows(&task).into_iter().filter(|r| r["kind"] == "commit").collect();
@@ -236,7 +195,6 @@ fn the_git_config_group_reaches_an_implementer_and_a_reviewer_whole() {
         .collect();
     assert!(shown.iter().any(|s| s.contains("agy_added.txt")), "the commit evidence: {shown:?}");
 
-    // the reviewer
     let git_log = f.home_path().join("review-git.jsonl");
     let mut c = with_five(&f);
     c.env("FAKE_SCENARIO", "review_pass")
@@ -254,8 +212,6 @@ fn the_git_config_group_reaches_an_implementer_and_a_reviewer_whole() {
     }
 }
 
-/// AC7, AC2: when GIT_CONFIG_VALUE_0 equals a value stored with `config
-/// set-secret`, the worker gets none of the five, and the run still settles.
 #[test]
 fn a_group_holding_a_stored_secret_reaches_the_worker_not_at_all() {
     let (f, cfg) = setup();
@@ -281,9 +237,6 @@ fn a_group_holding_a_stored_secret_reaches_the_worker_not_at_all() {
     }
 }
 
-/// AC8, AC3: with the five set, a spec mentioning credential.interactive is
-/// created and shown unmasked; a spec holding the stored secret is still
-/// refused under the secret's own kind.
 #[test]
 fn a_git_setting_name_is_not_a_secret_value() {
     let (f, _) = setup();
@@ -310,53 +263,98 @@ fn a_git_setting_name_is_not_a_secret_value() {
     assert!(!said.contains(&stored_value()), "the refusal printed the secret");
 }
 
-// --- TESTGAP-1 (GITENV-1 gaps) ---------------------------------------------------------------
-
-/// A count git reads but Thoth does not loses its keys today. git reads
-/// GIT_CONFIG_COUNT with strtoul, so ` 2` and `+2` both mean 2 to it; Thoth's
-/// rule is digits only (docs/adapter-usage.md: a decimal number N), so such a
-/// count is not a group and its KEY variables are removed like any variable
-/// named KEY. This test asserts today's behaviour of that documented
-/// limitation, not a wish: when Thoth learns to read such counts, the
-/// commander updates it to expect the whole group.
 #[test]
-fn a_count_git_reads_but_thoth_does_not_loses_its_keys_today() {
+fn a_count_git_reads_with_a_blank_a_sign_or_a_zero_keeps_the_whole_group() {
     let (f, cfg) = setup();
-    for count in [" 2", "+2"] {
+    for (i, count) in [" 2", "+2", "02"].into_iter().enumerate() {
         let task = plain_task(&f);
-        let names_log = f.home_path().join(format!("names-{}.jsonl", count.trim().replace('+', "plus")));
-        let git_log = f.home_path().join(format!("git-{}.jsonl", count.trim().replace('+', "plus")));
+        let names_log = f.home_path().join(format!("count-{i}-names.jsonl"));
+        let git_log = f.home_path().join(format!("count-{i}-git.jsonl"));
         let mut c = with_five(&f);
         c.env("GIT_CONFIG_COUNT", count);
         agy_dispatch(c, &cfg, &task, (&names_log, &git_log));
         f.wait_for(&task, "120s");
 
+        let mut want = five_json();
+        want["GIT_CONFIG_COUNT"] = json!(count);
         let groups = git_groups(&git_log);
         assert!(!groups.is_empty(), "[{count:?}] the worker logged no launch");
         for g in &groups {
-            assert_eq!(
-                *g,
-                json!({"GIT_CONFIG_COUNT": count, "GIT_CONFIG_VALUE_0": "false", "GIT_CONFIG_VALUE_1": "false"}),
-                "[{count:?}] the worker's git group"
-            );
+            assert_eq!(*g, want, "[{count:?}] the worker's git group");
         }
         let launches = env_names(&names_log);
         assert!(!launches.is_empty(), "[{count:?}] the worker logged no names");
         for seen in &launches {
             for key in ["GIT_CONFIG_KEY_0", "GIT_CONFIG_KEY_1"] {
-                assert!(!seen.iter().any(|n| n == key), "[{count:?}] {key} reached the worker");
+                assert!(seen.iter().any(|n| n == key), "[{count:?}] {key} did not reach the worker");
             }
         }
     }
 }
 
-/// A KEY outside any group never reaches the worker, and a stray KEY beside a
-/// whole group does not come with it. No group is inherited (`clean`).
+#[cfg(windows)]
+fn agy_dispatch_names(mut c: assert_cmd::Command, cfg: &Path, task: &str, names_log: &Path) -> Value {
+    c.env("FAKE_SCENARIO", "ok")
+        .env("FAKE_TASK_ID", task)
+        .env("FAKE_AGY_DATA_DIR", cfg)
+        .env("FAKE_ENV_LOG", names_log)
+        .env_remove("FAKE_GIT_ENV_LOG")
+        .args(["dispatch", task, "--profile", "agy-a", "--model", MODEL, "--effort", "medium", "--json"]);
+    run_json(c, "dispatch")
+}
+
+#[cfg(windows)]
+#[test]
+fn a_group_spelled_in_any_case_is_one_group_on_windows() {
+    let (f, cfg) = setup();
+    let spelled = [
+        ("git_config_count", "2"),
+        ("Git_Config_Key_0", "credential.interactive"),
+        ("git_config_value_0", "false"),
+        ("git_config_key_1", "credential.guiPrompt"),
+        ("Git_Config_Value_1", "false"),
+    ];
+    let with_spelled = |value_0: &str| {
+        let mut c = clean(&f);
+        for (k, v) in spelled {
+            c.env(k, if k == "git_config_value_0" { value_0 } else { v });
+        }
+        c
+    };
+
+    let task = plain_task(&f);
+    let names_log = f.home_path().join("cased-names.jsonl");
+    agy_dispatch_names(with_spelled("false"), &cfg, &task, &names_log);
+    f.wait_for(&task, "120s");
+    let launches = env_names(&names_log);
+    assert!(!launches.is_empty(), "the worker logged no names");
+    for seen in &launches {
+        for (k, _) in spelled {
+            assert!(seen.iter().any(|n| n == k), "{k} did not reach the worker as spelled: {seen:?}");
+        }
+    }
+
+    store_secret(&f);
+    let task = plain_task(&f);
+    let names_log = f.home_path().join("cased-secret-names.jsonl");
+    agy_dispatch_names(with_spelled(&stored_value()), &cfg, &task, &names_log);
+    f.wait_for(&task, "120s");
+    let launches = env_names(&names_log);
+    assert!(!launches.is_empty(), "the worker logged no names");
+    for seen in &launches {
+        for (k, _) in spelled {
+            assert!(
+                !seen.iter().any(|n| n.eq_ignore_ascii_case(k)),
+                "{k} reached the worker in some case"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_git_config_key_outside_a_group_does_not_reach_the_worker() {
     let (f, cfg) = setup();
 
-    // (a) GIT_CONFIG_KEY_0 alone, set to a setting name
     let task = plain_task(&f);
     let names_log = f.home_path().join("stray-a-names.jsonl");
     let git_log = f.home_path().join("stray-a-git.jsonl");
@@ -375,7 +373,6 @@ fn a_git_config_key_outside_a_group_does_not_reach_the_worker() {
         assert_eq!(g, json!({}), "(a) a group member reached the worker");
     }
 
-    // (b) a group of one, and a stray KEY_1 beside it
     let task = plain_task(&f);
     let names_log = f.home_path().join("stray-b-names.jsonl");
     let git_log = f.home_path().join("stray-b-git.jsonl");
@@ -405,8 +402,6 @@ fn a_git_config_key_outside_a_group_does_not_reach_the_worker() {
     }
 }
 
-/// A spec reviewer started from thoth commands given the five variables gets
-/// all five with their values.
 #[test]
 fn the_git_config_group_reaches_a_spec_reviewer_whole() {
     let (f, _cfg) = setup();
@@ -431,8 +426,6 @@ fn the_git_config_group_reaches_a_spec_reviewer_whole() {
     }
 }
 
-/// A run interrupted by quota and resumed from thoth commands given the five
-/// variables gets all five with their values in the resumed launch.
 #[test]
 fn the_git_config_group_reaches_a_resumed_run_whole() {
     let (f, _cfg) = setup();
@@ -464,9 +457,6 @@ fn the_git_config_group_reaches_a_resumed_run_whole() {
     }
 }
 
-/// A run started by a pipeline from a `pipeline start` given the five
-/// variables gets all five with their values (the pipeline's child commands
-/// inherit them).
 #[test]
 fn the_git_config_group_reaches_a_pipeline_started_run_whole() {
     let (f, _cfg) = setup();

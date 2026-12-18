@@ -1,9 +1,3 @@
-//! RD-3 (RD-1b): every other readout - the stdout of each command, the
-//! transcript, MCP results, the report page and the shared records file -
-//! leaves masked, while what is stored stays as it was and no
-//! `secret_redacted` is written. Every fake secret is built by
-//! concatenation, so no full key format appears in this file.
-
 mod common;
 
 use common::Fixture;
@@ -24,20 +18,15 @@ fn openai_key() -> String {
     format!("{}{}", ["s", "k-"].concat(), "dummyproj0123456789dummy")
 }
 
-/// The password as it appears inside a JSON string.
 fn password_json() -> String {
     let quoted = serde_json::to_string(RD_PASSWORD).unwrap();
     quoted[1..quoted.len() - 1].to_string()
 }
 
-/// `f.cmd()` without any variable of the test process whose name holds KEY,
-/// TOKEN, SECRET or PASSWORD (only the names are read), so the host's own
-/// values never take part.
 fn clean(f: &Fixture) -> assert_cmd::Command {
     let mut c = f.cmd();
     for (name, _) in std::env::vars_os() {
         let upper = name.to_string_lossy().to_ascii_uppercase();
-        // GITENV-1: with GIT_CONFIG_KEY_n the count and values go too, so git never sees a count without its keys
         if ["KEY", "TOKEN", "SECRET", "PASSWORD"].iter().any(|w| upper.contains(w)) || upper == "GIT_CONFIG_COUNT" || upper.starts_with("GIT_CONFIG_VALUE_") {
             c.env_remove(&name);
         }
@@ -45,23 +34,18 @@ fn clean(f: &Fixture) -> assert_cmd::Command {
     c
 }
 
-/// `clean` with the two test secrets set.
 fn with_env(f: &Fixture) -> assert_cmd::Command {
     let mut c = clean(f);
     c.env("RD_TEST_TOKEN", RD_TOKEN).env("RD_TEST_PASSWORD", RD_PASSWORD);
     c
 }
 
-/// stdout of a command that must exit 0.
 fn stdout_of(mut c: assert_cmd::Command, what: &str) -> String {
     let out = c.output().unwrap();
     assert!(out.status.success(), "{what} exited {:?}: {}", out.status.code(), String::from_utf8_lossy(&out.stderr));
     String::from_utf8(out.stdout).unwrap()
 }
 
-/// init, a claude profile, a two-criterion task whose goal is `goal`, and the
-/// `hooks` fake worker's candidate at in_review. Returns (task_id,
-/// implementer run_id).
 fn candidate(f: &Fixture, goal: &str, extra: &[&str]) -> (String, String) {
     clean(f).arg("init").assert().success();
     f.add_profile("claude-b");
@@ -74,7 +58,6 @@ fn candidate(f: &Fixture, goal: &str, extra: &[&str]) -> (String, String) {
     (task, run)
 }
 
-/// The first command row with a stored blob.
 fn command_row(f: &Fixture, task: &str) -> Value {
     f.evidence_rows(task)
         .into_iter()
@@ -86,8 +69,6 @@ fn redactions(f: &Fixture, task: &str) -> usize {
     f.events_of(task).iter().filter(|t| *t == "secret_redacted").count()
 }
 
-/// `text` holds neither `secret` nor any 8 consecutive characters of it
-/// from `prefix_len` on.
 fn no_secret(text: &str, secret: &str, prefix_len: usize) {
     assert!(!text.contains(secret), "the whole secret is in the output");
     let tail = &secret[prefix_len..];
@@ -97,7 +78,6 @@ fn no_secret(text: &str, secret: &str, prefix_len: usize) {
     }
 }
 
-/// `no_secret` for every secret these tests plant.
 fn no_secrets(text: &str) {
     no_secret(text, &github_token(), 4);
     no_secret(text, &openai_key(), 3);
@@ -110,8 +90,6 @@ fn run_dir(f: &Fixture, task: &str, run: &str) -> PathBuf {
     PathBuf::from(f.run_of(task, run)["run_dir"].as_str().unwrap())
 }
 
-/// AC11 (t1): status, events and transcript, JSON and human, carry no
-/// secret; the stream and the events are unchanged; stored values are not.
 #[test]
 fn redact_status_events_and_transcript_outputs_carry_no_secret() {
     let f = common::fixture();
@@ -157,7 +135,6 @@ fn redact_status_events_and_transcript_outputs_carry_no_secret() {
     assert!(v["title"].as_str().unwrap().contains(RD_PASSWORD), "the stored title changed");
 }
 
-/// AC11 (t2): the report page and the records file carry no secret.
 #[test]
 fn redact_report_and_records_carry_no_secret() {
     let f = common::fixture();
@@ -195,8 +172,6 @@ fn redact_report_and_records_carry_no_secret() {
     assert!(written.contains("[redacted:openai-key]"), "the records file has no openai-key marker");
 }
 
-/// A `thoth mcp` server over stdio, as in tests/config_registry.rs, with
-/// extra arguments.
 struct Server {
     child: Child,
     input: ChildStdin,
@@ -220,7 +195,6 @@ impl Server {
             .stderr(Stdio::piped());
         for (name, _) in std::env::vars_os() {
             let upper = name.to_string_lossy().to_ascii_uppercase();
-            // GITENV-1: with GIT_CONFIG_KEY_n the count and values go too, so git never sees a count without its keys
             if ["KEY", "TOKEN", "SECRET", "PASSWORD"].iter().any(|w| upper.contains(w)) || upper == "GIT_CONFIG_COUNT" || upper.starts_with("GIT_CONFIG_VALUE_") {
                 c.env_remove(&name);
             }
@@ -261,8 +235,6 @@ fn mcp_no_secrets(text: &str) {
     no_secret(text, RD_TOKEN, 0);
 }
 
-/// AC11 (t3): MCP results, inline or saved under mcp/out, and the packet
-/// file carry no secret.
 #[test]
 fn redact_mcp_results_and_saved_results_carry_no_secret() {
     let f = common::fixture();
@@ -292,8 +264,6 @@ fn redact_mcp_results_and_saved_results_carry_no_secret() {
     assert!(packet.contains("[redacted:"), "the packet has no marker");
 }
 
-/// Every line of the records file a `records export --json` wrote to a new
-/// directory `name` under the state directory.
 fn export_to(f: &Fixture, name: &str) -> String {
     let dir: PathBuf = f.home_path().join(name);
     std::fs::create_dir_all(&dir).unwrap();
@@ -306,8 +276,6 @@ fn export_to(f: &Fixture, name: &str) -> String {
     std::fs::read_to_string(v["path"].as_str().unwrap()).unwrap()
 }
 
-/// AC11 (t4): with nothing to mask, no readout carries a marker, no event is
-/// written, and the records file keeps `Line`'s field order.
 #[test]
 fn redact_a_clean_task_shows_no_marker_and_records_no_event() {
     let f = common::fixture();

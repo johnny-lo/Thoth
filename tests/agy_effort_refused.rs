@@ -1,11 +1,3 @@
-//! AGY-1 (second part): agy refuses `--effort` for some models it lists
-//! (`claude-sonnet-4-6` on agy 1.5.14). The runner relaunches such a launch
-//! at once without the effort, records the refusal on the profile, and every
-//! later launch of that model on that profile sends no effort and needs none;
-//! `thoth models` and `thoth recommend` show it, `profile forget-model` clears
-//! it. Everything runs on fake-agy and a temporary THOTH_HOME, and is read
-//! through the thoth CLI with --json.
-
 mod common;
 
 use common::Fixture;
@@ -42,14 +34,12 @@ fn attempts(f: &Fixture) -> PathBuf {
     f.home_path().join("fake-agy-attempts.txt")
 }
 
-/// The text fake-agy (and agy 1.5.14) answers a refused `--effort` with.
 fn refusal_text(model: &str, effort: &str) -> String {
     format!(
         "invalid model selection (--model \"{model}\" --effort \"{effort}\"): --effort is not supported for model \"{model}\""
     )
 }
 
-/// A thoth command with fake-agy's environment for `profile`'s data dir.
 fn agy_cmd(f: &Fixture, cfg: &Path, task: &str) -> assert_cmd::Command {
     let mut c = f.cmd();
     c.env("FAKE_TASK_ID", task)
@@ -70,8 +60,6 @@ fn dispatch(f: &Fixture, cfg: &Path, task: &str, args: &[&str], env: &[(&str, &s
     serde_json::from_slice(&f.run_ok(c, "dispatch")).unwrap()
 }
 
-/// Every stream-json launch fake-agy logged, as its argument list, in order
-/// (`agy models` and `-p /usage` are left out).
 fn launches(f: &Fixture) -> Vec<Vec<String>> {
     let Ok(text) = std::fs::read_to_string(args_log(f)) else { return Vec::new() };
     text.lines()
@@ -92,7 +80,6 @@ fn has(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
 }
 
-/// The details of the run's events of `ty`, in order, from `events --json`.
 fn run_events(f: &Fixture, task: &str, run: &str, ty: &str) -> Vec<Value> {
     f.events_json(task)
         .into_iter()
@@ -107,15 +94,12 @@ fn models_json(f: &Fixture) -> Value {
     serde_json::from_slice(&f.run_ok(c, "models --json")).unwrap()
 }
 
-/// `thoth models --json`'s entry for one model of `agy-a`.
 fn model_entry(v: &Value, model: &str) -> Value {
     let profile = v["profiles"].as_array().unwrap().iter().find(|p| p["profile_id"] == "agy-a").unwrap();
     profile["models"].as_array().unwrap().iter().find(|m| m["model"] == model).cloned()
         .unwrap_or_else(|| panic!("agy-a has no model {model} in models --json: {profile}"))
 }
 
-/// The refusal run every test starts from: a dispatch of the refusing model
-/// with `--effort medium`, waited on. Returns (task, run).
 fn refuse_once(f: &Fixture, cfg: &Path) -> (String, String) {
     let (task, _) = f.create_task(Fixture::SPEC);
     let d = dispatch(f, cfg, &task, &["--model", REFUSING, "--effort", "medium"], &[]);
@@ -130,7 +114,6 @@ fn a_refused_effort_is_relaunched_without_it_and_the_run_completes() {
     let cfg = add_agy_profile(&f, "agy-a");
     let (task, _) = f.create_task(Fixture::SPEC);
     let d = dispatch(&f, &cfg, &task, &["--model", REFUSING, "--effort", "medium"], &[]);
-    // printed before agy answered
     assert_eq!(d["effort"], "medium", "{d}");
     assert_eq!(d["effort_requested"], "medium", "{d}");
     let run = d["run_id"].as_str().unwrap().to_string();
@@ -181,7 +164,6 @@ fn a_later_launch_of_a_refused_model_needs_no_effort_and_sends_none() {
     let seen_at = model_entry(&models_json(&f), REFUSING)["no_effort"]["seen_at"].as_str().unwrap().to_string();
     let note = format!("{REFUSING} takes no effort on profile agy-a: agy refused --effort at {seen_at} (run {run1})");
 
-    // no --effort at all: accepted, nothing sent
     let before = launches(&f).len();
     let (task2, _) = f.create_task(Fixture::SPEC);
     let d = dispatch(&f, &cfg, &task2, &["--model", REFUSING], &[]);
@@ -201,7 +183,6 @@ fn a_later_launch_of_a_refused_model_needs_no_effort_and_sends_none() {
     let choice = run_events(&f, &task2, &run2, "launch_choice");
     assert!(choice[0]["actual"]["effort"].is_null(), "{choice:?}");
 
-    // --effort high: recorded as asked, not sent; the no-effort time limit
     let (task3, _) = f.create_task(Fixture::SPEC);
     let d = dispatch(&f, &cfg, &task3, &["--model", REFUSING, "--effort", "high"], &[]);
     assert_eq!(d["effort_requested"], "high", "{d}");
@@ -285,7 +266,6 @@ fn an_agy_model_that_accepts_an_effort_still_gets_it() {
     assert!(run_events(&f, &task, &run, "effort_refused").is_empty());
     assert_eq!(f.run_of(&task, &run)["effort"], "high");
 
-    // still needs --effort on its first launch
     let (task2, _) = f.create_task(Fixture::SPEC);
     let mut c = agy_cmd(&f, &cfg, &task2);
     c.args(["dispatch", &task2, "--profile", "agy-a", "--model", ACCEPTING, "--json"]);
@@ -295,7 +275,6 @@ fn an_agy_model_that_accepts_an_effort_still_gets_it() {
     assert!(err.contains("--effort"), "{err}");
     assert_eq!(launches(&f).len(), 1);
 
-    // a name that carries its level: no flag, the carried level recorded
     let (task3, _) = f.create_task(Fixture::SPEC);
     let d = dispatch(&f, &cfg, &task3, &["--model", CARRIED], &[]);
     assert_eq!(d["effort"], "high", "{d}");
@@ -304,8 +283,6 @@ fn an_agy_model_that_accepts_an_effort_still_gets_it() {
     assert_eq!(l.len(), 2, "{l:?}");
     assert!(!has(&l[1], "--effort"), "{:?}", l[1]);
 
-    // an unknown model: fails at once, no relaunch, no record (a fresh home,
-    // so no stored model list refuses it before the launch)
     let g = setup();
     let gcfg = add_agy_profile(&g, "agy-a");
     let (task4, _) = g.create_task(Fixture::SPEC);
@@ -319,7 +296,6 @@ fn an_agy_model_that_accepts_an_effort_still_gets_it() {
     assert!(e.as_ref().is_none_or(|e| e["no_effort"].is_null()), "{e:?}");
 }
 
-/// The agy-a entry for `model` in `models --json`, when it is listed at all.
 fn model_entry_any(f: &Fixture, model: &str) -> Option<Value> {
     let v = models_json(f);
     let profile = v["profiles"].as_array()?.iter().find(|p| p["profile_id"] == "agy-a")?.clone();
@@ -335,7 +311,6 @@ fn the_record_is_per_profile_and_another_agy_profile_still_sends_the_effort() {
     let before = launches(&f).len();
     let (task, _) = f.create_task(Fixture::SPEC);
     let mut c = agy_cmd(&f, &cfg_b, &task);
-    // agy-b's agy accepts the effort for this model
     c.env_remove("FAKE_AGY_NO_EFFORT_MODELS").args([
         "dispatch", &task, "--profile", "agy-b", "--model", REFUSING, "--effort", "low", "--json",
     ]);
@@ -358,7 +333,10 @@ fn forget_model_clears_the_no_effort_record() {
     let mut c = f.cmd();
     c.args(["profile", "forget-model", "agy-a", REFUSING, "--json"]);
     let v: Value = serde_json::from_slice(&f.run_ok(c, "forget-model")).unwrap();
-    assert_eq!(v, serde_json::json!({"ok": true, "profile_id": "agy-a", "model": REFUSING}));
+    assert_eq!(
+        v,
+        serde_json::json!({"ok": true, "profile_id": "agy-a", "model": REFUSING, "headline": v["headline"], "next_commands": []})
+    );
 
     assert!(model_entry(&models_json(&f), REFUSING)["no_effort"].is_null());
     let (task, _) = f.create_task(Fixture::SPEC);
@@ -375,7 +353,6 @@ fn a_failure_after_the_relaunch_is_not_relaunched_for_the_effort_and_resume_send
     let f = setup();
     let cfg = add_agy_profile(&f, "agy-a");
     let (task, _) = f.create_task(Fixture::SPEC);
-    // the refused launch takes no entry: the relaunch is launch 1 and crashes
     let d = dispatch(
         &f,
         &cfg,
@@ -403,14 +380,9 @@ fn a_failure_after_the_relaunch_is_not_relaunched_for_the_effort_and_resume_send
     assert_eq!(run_events(&f, &task, &run, "effort_refused").len(), 1);
 }
 
-// ---- SMALL-18 T3: the other launch commands and the pipeline defaults ----
-
 const REASON: &str = "SMALL-18 test: fake workers in a temporary repo";
-/// An `important` spec, as tests/effort.rs's EDITABLE (fake spec reviewers
-/// propose edits to it).
 const EDITABLE: &str = r#"{"goal":"guard the ledger","acceptance_criteria":["AC1: rejects a double spend","AC2: logs the rejection"],"constraints":["no new crate"],"non_goals":["rewriting the transport","changing the log format"],"excluded_alternatives":[],"risk":"important"}"#;
 
-/// `thoth ARGS` with fake-agy's environment and `scenario`; its output.
 fn run_agy(f: &Fixture, cfg: &Path, task: &str, scenario: &str, args: &[&str]) -> std::process::Output {
     let mut c = agy_cmd(f, cfg, task);
     c.env("FAKE_SCENARIO", scenario).args(args);
@@ -442,21 +414,13 @@ fn run_count(f: &Fixture, task: &str) -> usize {
     cli_json(f, &["status", task, "--json"])["runs"].as_array().unwrap().len()
 }
 
-/// The tasks the four launch commands start on, each set up to the point
-/// where only the launch is left.
 struct Ready {
-    /// in_review, implemented by claude-b: for `review start`.
     review: String,
-    /// in_review with a fix claude-a attached and a green verify of it: for
-    /// `review confirm`.
     confirm: String,
-    /// a new task: for `spec review start`.
     spec_new: String,
-    /// edits claude-b proposed, pending: for `spec review confirm`.
     spec_edits: String,
 }
 
-/// A task of SPEC_TWO_AC implemented by claude-b, at in_review.
 fn claude_in_review(f: &Fixture) -> String {
     let (task, _) = f.create_task(Fixture::SPEC_TWO_AC);
     let d = f.dispatch(&task, "claude-b", "ok", &[]);
@@ -465,9 +429,6 @@ fn claude_in_review(f: &Fixture) -> String {
     task
 }
 
-/// claude-a, claude-b, a green approved check and src/greet.rs, then the
-/// four tasks of `Ready`, as tests/review_fix.rs and tests/spec_review_edit.rs
-/// set them up.
 fn ready(f: &Fixture) -> Ready {
     f.add_profile("claude-a");
     f.add_profile("claude-b");
@@ -522,8 +483,6 @@ fn ready(f: &Fixture) -> Ready {
     Ready { review, confirm, spec_new, spec_edits }
 }
 
-/// The four launches of agy-a's refusing model without --effort: (task,
-/// fake-agy scenario, arguments).
 fn no_effort_launches(r: &Ready) -> Vec<(String, &'static str, Vec<String>)> {
     let tail = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     vec![

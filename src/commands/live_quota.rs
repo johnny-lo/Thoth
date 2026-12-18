@@ -1,9 +1,3 @@
-//! Live quota obtained by invoking an official CLI: agy's `/usage`, the
-//! codex app-server's `account/rateLimits/read`, and Claude Code's own
-//! `/usage` command (only on a manual `--refresh`). Thoth never reads login
-//! files or talks to provider endpoints. The agy signed-out marker is based
-//! on `agy models`; real `/usage` signed-out output has not yet been verified.
-
 use crate::{commands::usage::Window, config::Paths, db::{global::Profile, reports}};
 use anyhow::Result;
 use rusqlite::Connection;
@@ -34,11 +28,6 @@ pub(crate) fn refresh(paths: &Paths, profiles: &[Profile]) -> Result<Vec<Refresh
     Ok(results)
 }
 
-/// Refreshes one profile's live reading, waiting at most `limit_ms` for the
-/// answer. The manual `--refresh` and the automatic refresh both go through
-/// here; a harness gains a manual live reading by adding a branch here, and
-/// one that should also be refreshed automatically is added to
-/// `auto_refresh_after` as well.
 fn refresh_profile(paths: &Paths, conn: &Connection, profile: &Profile, repos: &[String], limit_ms: u64) -> RefreshResult {
     match profile.harness.as_str() {
         "antigravity" => refresh_agy(paths, conn, profile, limit_ms),
@@ -48,28 +37,17 @@ fn refresh_profile(paths: &Paths, conn: &Connection, profile: &Profile, repos: &
     }
 }
 
-/// How old the newest reading may get before the automatic refresh asks again.
 const AUTO_REFRESH_AFTER_SECS: i64 = 600;
 
-/// The longest the automatic refresh waits for one profile's answer.
 const AUTO_REFRESH_LIMIT_MS: u64 = 10_000;
 
-/// How old a reading of this harness may get before the automatic refresh
-/// (QR-1) asks again; None when it is never refreshed automatically.
 pub(crate) fn auto_refresh_after(harness: &str) -> Option<Duration> {
     match harness {
         "codex" | "antigravity" => Some(Duration::from_secs(AUTO_REFRESH_AFTER_SECS as u64)),
-        // claude-code lands here on purpose: its usage endpoint answers 429
-        // when asked too often (the limit is unmeasured), each query starts a
-        // whole claude (about 4 s, with the account's hooks and plugins), and
-        // a running claude already records readings from rate_limit_event.
         _ => None,
     }
 }
 
-/// True when a reading observed at `newest` (unix seconds; None for no
-/// reading) is due at `now`: none at all, or strictly older than `after`. A
-/// reading from the future (clock skew) is not due.
 pub(crate) fn is_due(newest: Option<i64>, now: i64, after: Duration) -> bool {
     match newest {
         None => true,
@@ -77,25 +55,20 @@ pub(crate) fn is_due(newest: Option<i64>, now: i64, after: Duration) -> bool {
     }
 }
 
-/// The wait for one profile during the automatic refresh: the effective
-/// live-quota-timeout-ms, capped at 10 seconds.
 pub(crate) fn auto_limit_ms(effective_ms: u64) -> u64 {
     effective_ms.min(AUTO_REFRESH_LIMIT_MS)
 }
 
-/// The warning for a failed automatic refresh of one profile.
 pub(crate) fn refresh_warning(profile_id: &str, error: &str, had_reading: bool) -> String {
     let fallback = if had_reading { "ranking with the previous reading" } else { "ranking without a quota reading" };
     format!("live quota refresh for {profile_id} failed: {error}; {fallback}")
 }
 
-/// What the automatic refresh before ranking did (`live_quota_refresh`).
 #[derive(Debug)]
 pub(crate) struct AutoRefresh {
     pub(crate) enabled: bool,
     pub(crate) skipped: Option<&'static str>,
     pub(crate) results: Vec<RefreshResult>,
-    /// One per failed result, in the same order.
     pub(crate) warnings: Vec<String>,
 }
 
@@ -107,11 +80,6 @@ impl AutoRefresh {
     }
 }
 
-/// QR-1: before `recommend` ranks profiles, refreshes every profile whose
-/// newest reading is due, one after another.
-/// Never fails: a refresh that fails leaves the previous reading in place and
-/// adds a warning. Does nothing when the switch is off or inside a worker,
-/// and opens no write connection when nothing is due.
 pub(crate) fn refresh_for_ranking(paths: &Paths) -> AutoRefresh {
     let enabled = crate::commands::settings::read_flags(&paths.home);
     if !enabled {
@@ -121,13 +89,10 @@ pub(crate) fn refresh_for_ranking(paths: &Paths) -> AutoRefresh {
         return AutoRefresh { enabled: true, skipped: Some("worker"), results: Vec::new(), warnings: Vec::new() };
     }
     let mut out = AutoRefresh { enabled: true, skipped: None, results: Vec::new(), warnings: Vec::new() };
-    // A listing that fails refreshes nothing: an empty repo list would count
-    // codex's live runs as zero and query a profile that is in use.
     let Ok((profiles, repos)) = crate::commands::usage::global_read_only(paths).and_then(|global| {
         Ok((crate::db::global::list_profiles(&global)?, crate::commands::usage::registered_repos(&global)?))
     }) else { return out };
     let now = OffsetDateTime::now_utc().unix_timestamp();
-    // (profile, whether it had a reading before the refresh)
     let mut due: Vec<(Profile, bool)> = Vec::new();
     for profile in profiles {
         let Some(after) = auto_refresh_after(&profile.harness) else { continue };
@@ -196,9 +161,6 @@ fn refresh_agy(paths: &Paths, conn: &Connection, profile: &Profile, limit_ms: u6
         Ok(child) => child, Err(error) => return failed(format!("could not run agy from THOTH_AGY_BIN: {error}")),
     };
     let deadline = Instant::now() + Duration::from_millis(limit_ms);
-    // Both pipes are read on their own threads while agy runs: a pipe that is
-    // not read fills up (a few KB on Windows) and agy would block on its next
-    // write and never exit. The reads share the wait's deadline below.
     let stdout_bytes = drain(child.stdout.take());
     let stderr_bytes = drain(child.stderr.take());
     let status = loop { match child.try_wait() {
@@ -206,16 +168,10 @@ fn refresh_agy(paths: &Paths, conn: &Connection, profile: &Profile, limit_ms: u6
         Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
         Ok(None) => {
             let _ = crate::process::controller().kill_tree(child.id());
-            // Also terminate the root directly if platform tree cleanup was
-            // degraded (notably a restricted Windows sandbox).
             let _ = child.kill(); let _ = child.wait(); return failed("timed out".into())
         }
         Err(error) => { let _ = crate::process::controller().kill_tree(child.id()); let _ = child.kill(); return failed(format!("could not run agy from THOTH_AGY_BIN: {error}")) }
     }};
-    // agy has exited, but a background process it left behind can still hold
-    // a pipe open; the reads are bound by the same deadline, so that case also
-    // ends as `timed out` instead of hanging. The root is already reaped, so
-    // its pid is not killed again here (it may belong to another process now).
     let (Some(stdout), Some(stderr)) = (collected(&stdout_bytes, deadline), collected(&stderr_bytes, deadline)) else {
         return failed("timed out".into())
     };
@@ -238,8 +194,6 @@ fn refresh_agy(paths: &Paths, conn: &Connection, profile: &Profile, limit_ms: u6
     RefreshResult { profile_id: profile.profile_id.clone(), status: "refreshed", error: None }
 }
 
-/// Reads one child pipe to its end on a separate thread; the bytes arrive on
-/// the returned channel once the pipe closes.
 pub(crate) fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver<Vec<u8>> {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
@@ -250,7 +204,6 @@ pub(crate) fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver
     receiver
 }
 
-/// The pipe's bytes, or None when the deadline passes before the pipe closes.
 pub(crate) fn collected(receiver: &mpsc::Receiver<Vec<u8>>, deadline: Instant) -> Option<Vec<u8>> {
     match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(bytes) => Some(bytes),
@@ -282,8 +235,6 @@ pub(crate) fn read_agy_windows(conn: &Connection, profile_id: &str) -> Result<Ve
     Ok(newest.unwrap_or_default())
 }
 
-/// codex's answer to `account/rateLimits/read`, parsed, or a reading stored
-/// from one.
 #[derive(Debug)]
 pub(crate) struct CodexLive {
     pub(crate) windows: Vec<Window>,
@@ -293,13 +244,8 @@ pub(crate) struct CodexLive {
 
 const CODEX_SOURCE: &str = "codex_app_server";
 
-/// The request id of `account/rateLimits/read`.
 const CODEX_RATE_LIMITS_ID: i64 = 1;
 
-/// The line, parsed, when it is the app-server's reply to the rate-limits
-/// request: a JSON object whose id is 1 and that carries no `method` (a line
-/// with a method is a request or notification from the server). Every other
-/// line - not JSON, no id, another id - is None.
 pub(crate) fn codex_reply_line(line: &str) -> Option<Value> {
     let value: Value = serde_json::from_str(line.trim()).ok()?;
     let object = value.as_object()?;
@@ -307,8 +253,6 @@ pub(crate) fn codex_reply_line(line: &str) -> Option<Value> {
         .then_some(value)
 }
 
-/// The general bucket's windows from the rate-limits reply: the `codex`
-/// entry of `rateLimitsByLimitId` when there is one, else `rateLimits`.
 pub(crate) fn parse_codex_reply(reply: &Value, observed_at: &str) -> std::result::Result<CodexLive, String> {
     if let Some(error) = reply.get("error").filter(|v| !v.is_null()) {
         let message = error.get("message").and_then(Value::as_str).unwrap_or("no message");
@@ -341,9 +285,6 @@ fn rfc_or_null(epoch: Option<i64>) -> Option<String> {
     epoch.and_then(|v| OffsetDateTime::from_unix_timestamp(v).ok()).and_then(|v| v.to_offset(UtcOffset::UTC).format(&Rfc3339).ok())
 }
 
-/// The subscription tier in the rate-limits reply (TIER-1): the first
-/// `planType` that is a string, from the `codex` bucket then `rateLimits`,
-/// normalised; None when it is missing or not a valid tier.
 pub(crate) fn codex_plan(reply: &Value) -> Option<String> {
     let result = reply.get("result")?;
     let raw = [result.pointer("/rateLimitsByLimitId/codex/planType"), result.pointer("/rateLimits/planType")]
@@ -353,18 +294,12 @@ pub(crate) fn codex_plan(reply: &Value) -> Option<String> {
     crate::plan_label::normalize(raw)
 }
 
-/// The `live_quota` detail stored for a codex reading: only these fields, so
-/// nothing else from the reply (account id, plan, credits) is kept. The plan
-/// is stored on the profile row instead (TIER-1).
 fn codex_detail(reading: &CodexLive) -> Value {
     serde_json::json!({"source": CODEX_SOURCE, "windows": reading.windows.iter().map(|w| serde_json::json!({
         "name": w.name, "used_percent": w.used, "resets_at": rfc_or_null(w.resets_at),
     })).collect::<Vec<_>>(), "ordinary_usage_allowed": reading.ordinary_usage_allowed})
 }
 
-/// Asks codex's app-server for the account's rate limits. Skipped while the
-/// profile has a queued or running run: the app-server opens its own files
-/// in CODEX_HOME and could clash with the worker's.
 fn refresh_codex(paths: &Paths, conn: &Connection, profile: &Profile, repos: &[String], limit_ms: u64) -> RefreshResult {
     let failed = |error| RefreshResult { profile_id: profile.profile_id.clone(), status: "failed", error: Some(error) };
     match crate::commands::usage::live_runs(paths, &profile.profile_id, repos) {
@@ -385,8 +320,6 @@ fn refresh_codex(paths: &Paths, conn: &Connection, profile: &Profile, repos: &[S
         Ok(child) => child, Err(error) => return failed(format!("could not run codex from THOTH_CODEX_BIN: {error}")),
     };
     let deadline = Instant::now() + Duration::from_millis(limit_ms);
-    // stderr is read on its own thread so a full pipe never blocks codex;
-    // stdout is read line by line on another until the reply shows up.
     let _stderr_bytes = drain(child.stderr.take());
     let replies = reply_reader(child.stdout.take());
     let mut stdin = child.stdin.take();
@@ -415,7 +348,6 @@ fn refresh_codex(paths: &Paths, conn: &Connection, profile: &Profile, repos: &[S
             })
         }
     };
-    // Closing stdin asks the app-server to exit; it gets 5 seconds.
     drop(stdin);
     wait_briefly(&mut child, Duration::from_secs(5));
     end_child(&mut child);
@@ -424,7 +356,6 @@ fn refresh_codex(paths: &Paths, conn: &Connection, profile: &Profile, repos: &[S
     if let Err(error) = crate::db::global::insert_quota_event(conn, &observed_at, &profile.profile_id, "live_quota", &codex_detail(&reading)) {
         return failed(format!("failed to save quota event: {error}"));
     }
-    // TIER-1: the reading is saved, so a failed tier write only warns.
     if let Some(plan) = codex_plan(&reply) {
         crate::plan_label::remember_or_warn(conn, &profile.profile_id, Some(&plan));
     }
@@ -435,8 +366,6 @@ pub(crate) fn timeout_ms() -> u64 {
     crate::commands::settings::effective("live-quota-timeout-ms").parse().unwrap_or(30_000)
 }
 
-/// Reads stdout line by line on its own thread and sends the first line that
-/// is the rate-limits reply; the channel disconnects when stdout closes first.
 fn reply_reader<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver<Value> {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
@@ -457,7 +386,6 @@ fn reply_reader<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver<Val
     receiver
 }
 
-/// Waits up to `limit` for the child to exit; its exit code when it did.
 fn wait_briefly(child: &mut Child, limit: Duration) -> Option<i32> {
     let deadline = Instant::now() + limit;
     loop {
@@ -469,8 +397,6 @@ fn wait_briefly(child: &mut Child, limit: Duration) -> Option<i32> {
     }
 }
 
-/// Ends a child still running, with its process tree, then reaps it. A child
-/// already reaped is left alone: its pid may belong to another process now.
 fn end_child(child: &mut Child) {
     if matches!(child.try_wait(), Ok(Some(_))) { return }
     let _ = crate::process::controller().kill_tree(child.id());
@@ -478,8 +404,6 @@ fn end_child(child: &mut Child) {
     let _ = child.wait();
 }
 
-/// The newest well-formed codex live reading of a profile; rows that are not
-/// JSON or have the wrong shape are skipped.
 pub(crate) fn read_codex_live(conn: &Connection, profile_id: &str) -> Result<Option<CodexLive>> {
     reports::newest_live_quota(conn, profile_id, |observed_at, text| {
         let Ok(detail) = serde_json::from_str::<Value>(&text) else { return None };
@@ -511,17 +435,14 @@ pub(crate) fn read_codex_live(conn: &Connection, profile_id: &str) -> Result<Opt
 
 const CLAUDE_SOURCE: &str = "claude_usage";
 
-/// Every line of claude's stream-json output that is a JSON object.
 fn claude_objects(stdout: &str) -> Vec<Value> {
     stdout.lines().filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok()).filter(Value::is_object).collect()
 }
 
-/// The last `result` line among the objects.
 fn claude_result_line(objects: &[Value]) -> Option<&Value> {
     objects.iter().rev().find(|v| v.get("type").and_then(Value::as_str) == Some("result"))
 }
 
-/// The error a `result` line reports, when its `is_error` is true.
 fn claude_reported_error(result: &Value) -> Option<String> {
     if result.get("is_error").and_then(Value::as_bool) != Some(true) { return None }
     let message = match result.get("result").and_then(Value::as_str) {
@@ -531,16 +452,11 @@ fn claude_reported_error(result: &Value) -> Option<String> {
     Some(format!("claude reported an error: {message}"))
 }
 
-/// A row's kind when it is 1-32 ASCII lowercase letters, digits or `_`.
 fn claude_kind(row: &Value) -> Option<&str> {
     row.get("kind").and_then(Value::as_str).filter(|kind| (1..=32).contains(&kind.len())
         && kind.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
 }
 
-/// The window name of a row: the two known kinds map to the run-event
-/// names; any other kind is told apart by its scope's display name. The
-/// kind alone decides what a row is (claude's own schema says to classify
-/// a row on it, never on a label).
 fn claude_window_name(kind: &str, row: &Value) -> String {
     match kind {
         "session" => return "five_hour".into(),
@@ -556,9 +472,6 @@ fn claude_window_name(kind: &str, row: &Value) -> String {
     }
 }
 
-/// The quota windows in claude's stream-json answer to `/usage`: the
-/// `rate_limits.limits` rows of the last `usage_report`. A row that cannot
-/// be read is skipped so a new kind does not lose the others.
 pub(crate) fn parse_claude_usage(stdout: &str, observed_at: &str) -> std::result::Result<Vec<Window>, String> {
     let objects = claude_objects(stdout);
     let Some(result) = claude_result_line(&objects) else { return Err("claude printed no result line".into()) };
@@ -591,23 +504,14 @@ pub(crate) fn parse_claude_usage(stdout: &str, observed_at: &str) -> std::result
     if windows.is_empty() { Err("no quota windows".into()) } else { Ok(windows) }
 }
 
-/// The `live_quota` detail stored for a Claude reading: only these fields, so
-/// nothing else from claude's answer (spend, extra usage, severity, session)
-/// is kept.
 fn claude_detail(windows: &[Window]) -> Value {
     serde_json::json!({"source": CLAUDE_SOURCE, "windows": windows.iter().map(|w| serde_json::json!({
         "name": w.name, "used_percent": w.used, "resets_at": rfc_or_null(w.resets_at),
     })).collect::<Vec<_>>()})
 }
 
-/// Asks the official claude CLI for the account's usage with its local
-/// `/usage` command; claude signs in and talks to Anthropic itself, and
-/// Thoth only reads the structured `usage_report` it prints.
 fn refresh_claude(paths: &Paths, conn: &Connection, profile: &Profile, repos: &[String], limit_ms: u64) -> RefreshResult {
     let failed = |error| RefreshResult { profile_id: profile.profile_id.clone(), status: "failed", error: Some(error) };
-    // Skipped while a run is queued or running: claude may renew its token in
-    // the same config directory, and that run's rate_limit_event already
-    // records readings.
     match crate::commands::usage::live_runs(paths, &profile.profile_id, repos) {
         Ok(0) => {}
         Ok(_) => return RefreshResult { profile_id: profile.profile_id.clone(), status: "skipped_live_run", error: None },
@@ -615,12 +519,8 @@ fn refresh_claude(paths: &Paths, conn: &Connection, profile: &Profile, repos: &[
     }
     let args: Vec<String> = vec![
         "-p".into(), "/usage".into(), "--output-format".into(), "stream-json".into(), "--verbose".into(),
-        // Leaves no conversation record in the config directory.
         "--no-session-persistence".into(),
-        // A safeguard: should a version send /usage to the model as a prompt,
-        // the cheapest model answers, and the parse rejects that turn.
         "--model".into(), "haiku".into(),
-        // Starts no MCP server.
         "--strict-mcp-config".into(),
     ];
     let bin = crate::config::claude_bin();
@@ -629,9 +529,6 @@ fn refresh_claude(paths: &Paths, conn: &Connection, profile: &Profile, repos: &[
     };
     let mut command = Command::new(program);
     command.args(args).env("CLAUDE_CONFIG_DIR", &profile.config_dir)
-        // Any of these in Thoth's environment would make claude use that
-        // credential instead of this profile's login; they are only removed,
-        // never read.
         .env_remove("CLAUDE_CODE_OAUTH_TOKEN").env_remove("ANTHROPIC_API_KEY").env_remove("ANTHROPIC_AUTH_TOKEN")
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).current_dir(&paths.home);
     crate::process::quiet(&mut command);
@@ -656,8 +553,6 @@ fn refresh_claude(paths: &Paths, conn: &Connection, profile: &Profile, repos: &[
     let stdout = String::from_utf8_lossy(&stdout);
     let stderr = String::from_utf8_lossy(&stderr);
     if !status.success() {
-        // In stream-json mode claude prints its errors (Not logged in, ...) on
-        // the result line in stdout and exits 1, often with stderr empty.
         if let Some(error) = claude_result_line(&claude_objects(&stdout)).and_then(claude_reported_error) {
             return failed(error);
         }
@@ -671,8 +566,6 @@ fn refresh_claude(paths: &Paths, conn: &Connection, profile: &Profile, repos: &[
     RefreshResult { profile_id: profile.profile_id.clone(), status: "refreshed", error: None }
 }
 
-/// The newest well-formed Claude live reading of a profile with its `ts`;
-/// a row with any window of the wrong shape is skipped as a whole.
 pub(crate) fn read_claude_live(conn: &Connection, profile_id: &str) -> Result<Option<(String, Vec<Window>)>> {
     reports::newest_live_quota(conn, profile_id, |observed_at, text| {
         let Ok(detail) = serde_json::from_str::<Value>(&text) else { return None };
@@ -708,9 +601,6 @@ pub(crate) fn matching_groups(windows: &[Window], model: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    //! Named after the acceptance criterion and case each one covers
-    //! (`ac3_c_...` is AC3 case (c)); `..._rule_...` covers a rule of that
-    //! criterion that has no lettered case.
     use super::*;
     use serde_json::json;
 
@@ -722,7 +612,6 @@ mod tests {
         parse_agy_output(&value.to_string(), OBSERVED)
     }
 
-    /// A successful `/usage` answer with these groups.
     fn answer(groups: Value) -> Value {
         json!({"status": "SUCCESS", "num_turns": 0, "command": {"name": "usage", "data": {"groups": groups}}})
     }
@@ -734,8 +623,6 @@ mod tests {
     fn used(windows: &[Window]) -> Vec<(&str, f64)> {
         windows.iter().map(|w| (w.name.as_str(), w.used)).collect()
     }
-
-    // ---- AC3: parsing agy's answer ----
 
     #[test]
     fn ac3_a_two_groups_with_one_bucket_each() {
@@ -884,9 +771,6 @@ mod tests {
         assert_eq!(windows[0].used, 87.65);
     }
 
-    // ---- AC6: which group a model belongs to ----
-
-    /// The real sample's two groups, one bucket each.
     fn two_groups() -> Vec<Window> {
         parse(answer(json!([
             {"name": "Gemini Models", "description": GEMINI_DESCRIPTION, "buckets": [{"id": "a", "remaining_fraction": 1}]},
@@ -950,8 +834,6 @@ mod tests {
         assert_eq!(matching_groups(&two_groups(), "Claude-Sonnet-4-6"), ["Claude and GPT models"]);
     }
 
-    // ---- AC9 (2): pipe reads share the wait's deadline ----
-
     #[test]
     fn ac9_2_drain_returns_the_whole_pipe() {
         let receiver = drain(Some(std::io::Cursor::new(vec![b'x'; 300_000])));
@@ -961,17 +843,12 @@ mod tests {
 
     #[test]
     fn ac9_2_pipe_still_open_at_the_deadline_gives_up() {
-        // A sender that never sends stands in for a pipe a background process
-        // keeps open after agy exits.
         let (_sender, receiver) = mpsc::channel::<Vec<u8>>();
         let started = Instant::now();
         assert!(collected(&receiver, started + Duration::from_millis(100)).is_none());
         assert!(started.elapsed() >= Duration::from_millis(100));
     }
 
-    // ---- S3-11: the codex app-server reading (AC3 and AC6 of that spec) ----
-
-    /// The real app-server exchange recorded from codex-cli 0.154.
     const CODEX_FIXTURE: &str = include_str!("../../tests/fixtures/codex/app-server-rate-limits.jsonl");
 
     fn codex_fixture_line(index: usize) -> Value {
@@ -1122,8 +999,6 @@ mod tests {
         assert!(!zh.contains("目前只支援"), "{zh}");
     }
 
-    // ---- QR-1: the automatic refresh before ranking ----
-
     #[test]
     fn qr1_a_a_reading_is_due_when_missing_or_strictly_older_than_the_threshold() {
         let after = Duration::from_secs(600);
@@ -1178,17 +1053,12 @@ mod tests {
         assert!(!zh.contains("--profile auto"), "{zh}");
     }
 
-    // ---- E7: Claude Code's /usage reading ----
-
-    /// The real stream-json answer recorded from Claude Code 2.1.296.
     const CLAUDE_FIXTURE: &str = include_str!("../../tests/fixtures/claude-usage-stream.jsonl");
 
-    /// Each value on its own line.
     fn claude_lines(values: &[Value]) -> String {
         values.iter().map(|v| format!("{v}\n")).collect()
     }
 
-    /// A successful local `/usage` answer whose usage_report has these rows.
     fn claude_answer(limits: Value) -> String {
         claude_lines(&[
             json!({"type": "system", "subtype": "init"}),
@@ -1233,36 +1103,29 @@ mod tests {
     fn claude_usage_checks_fail_in_order() {
         let init = json!({"type": "system", "subtype": "init"});
         let report = |rate_limits: Value| json!({"type": "assistant", "usage_report": {"rate_limits": rate_limits}});
-        // (a)
         assert!(claude_error("").contains("claude printed no result line"));
         assert!(claude_error(&claude_lines(&[init])).contains("claude printed no result line"));
-        // (b) before (c)
         let signed_out = json!({"type": "result", "is_error": true, "result": "Not logged in · Please run /login"});
         assert_eq!(claude_error(&claude_lines(&[signed_out])), "claude reported an error: Not logged in · Please run /login");
         let long = json!({"type": "result", "is_error": true, "result": "x".repeat(300)});
         assert_eq!(claude_error(&claude_lines(&[long])), format!("claude reported an error: {}", "x".repeat(200)));
         let not_text = json!({"type": "result", "is_error": true, "result": 5});
         assert_eq!(claude_error(&claude_lines(&[not_text])), "claude reported an error: no message");
-        // (c) before (d)
         let error = claude_error(&claude_lines(&[claude_model_turn()]));
         assert!(error.contains("did not answer /usage locally") && !error.contains("no usage_report"), "{error}");
         let cost = json!({"type": "result", "is_error": false, "local_command": "cost"});
         assert!(claude_error(&claude_lines(&[cost])).contains("did not answer /usage locally"));
         let good_report = report(json!({"limits": [{"kind": "session", "percent": 1}]}));
         assert!(claude_error(&claude_lines(&[good_report, claude_model_turn()])).contains("did not answer /usage locally"));
-        // (d)
         let no_report = json!({"type": "assistant", "message": {}});
         assert!(claude_error(&claude_lines(&[no_report, claude_ok_result()])).contains("no usage_report"));
         let text_report = json!({"type": "assistant", "usage_report": "x"});
         assert!(claude_error(&claude_lines(&[text_report, claude_ok_result()])).contains("no usage_report"));
-        // (e)
         assert!(claude_error(&claude_lines(&[report(Value::Null), claude_ok_result()])).contains("could not read the plan's usage"));
         let missing = json!({"type": "assistant", "usage_report": {}});
         assert!(claude_error(&claude_lines(&[missing, claude_ok_result()])).contains("could not read the plan's usage"));
-        // (f)
         assert!(claude_error(&claude_lines(&[report(json!({"limits": null})), claude_ok_result()])).contains("no usage rows"));
         assert!(claude_error(&claude_lines(&[report(json!({"limits": {}})), claude_ok_result()])).contains("no usage rows"));
-        // (g)
         assert!(claude_error(&claude_answer(json!([]))).contains("no quota windows"));
     }
 

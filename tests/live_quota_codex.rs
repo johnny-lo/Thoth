@@ -1,10 +1,3 @@
-//! S3-11: `profile usage --refresh` against fake-codex's app-server mode, the
-//! stored codex `live_quota` readings, how they are merged with the rollout
-//! reading, and "ordinary usage not allowed".
-//! Each test is named after the acceptance criterion and case it covers
-//! (`ac8_b_...` is AC8 case (b)); `..._rule_...` tests cover a rule of that
-//! criterion that has no lettered case.
-
 mod common;
 
 use common::Fixture;
@@ -53,19 +46,16 @@ fn enable(f: &Fixture) {
     f.cmd().args(["config", "set", "live-quota", "on"]).assert().success();
 }
 
-/// Where fake-codex appends one JSON line per launch.
 fn args_log(f: &Fixture) -> PathBuf {
     f.home_path().join("codex-args.log")
 }
 
-/// A `thoth` command whose codex launches (if any) are recorded in `args_log`.
 fn thoth(f: &Fixture) -> assert_cmd::Command {
     let mut c = f.cmd();
     c.env("FAKE_CODEX_ARGS_LOG", args_log(f));
     c
 }
 
-/// The codex launches fake-codex recorded; none when it never ran.
 fn launches(f: &Fixture) -> Vec<Value> {
     match fs::read_to_string(args_log(f)) {
         Ok(text) => text.lines().map(|l| serde_json::from_str(l).unwrap()).collect(),
@@ -73,25 +63,20 @@ fn launches(f: &Fixture) -> Vec<Value> {
     }
 }
 
-/// `profile usage --refresh --json` after `env` adjusts the command. It must
-/// exit 0: a failed refresh is reported in `refresh`, not as an error.
 fn refresh_json(f: &Fixture, env: impl FnOnce(&mut assert_cmd::Command)) -> Value {
     let mut c = thoth(f);
     env(&mut c);
     parse(&c.args(["profile", "usage", "--refresh", "--json"]).assert().code(0).get_output().stdout)
 }
 
-/// `profile usage --json`, without `--refresh`.
 fn usage_json(f: &Fixture) -> Value {
     parse(&thoth(f).args(["profile", "usage", "--json"]).assert().code(0).get_output().stdout)
 }
 
-/// `recommend --role implementer --json`.
 fn recommend_json(f: &Fixture) -> Value {
     parse(&thoth(f).args(["recommend", "--role", "implementer", "--json"]).assert().code(0).get_output().stdout)
 }
 
-/// The element of `list` whose `profile_id` is `id`.
 fn entry<'a>(list: &'a Value, id: &str) -> &'a Value {
     list.as_array()
         .unwrap()
@@ -100,7 +85,6 @@ fn entry<'a>(list: &'a Value, id: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no {id} in {list}"))
 }
 
-/// The window named `name` of profile `id` in a `profile usage --json` output.
 fn window<'a>(usage: &'a Value, id: &str, name: &str) -> &'a Value {
     entry(&usage["profiles"], id)["windows"]
         .as_array()
@@ -110,7 +94,6 @@ fn window<'a>(usage: &'a Value, id: &str, name: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no window {name} in {usage}"))
 }
 
-/// Whether one of the candidate's reasons contains every needle.
 fn has_reason(candidate: &Value, needles: &[&str]) -> bool {
     candidate["reasons"]
         .as_array()
@@ -126,7 +109,6 @@ fn live_quota_rows(f: &Fixture) -> i64 {
         .unwrap()
 }
 
-/// The detail of the newest `live_quota` row, as text.
 fn newest_detail(f: &Fixture) -> String {
     f.global_conn()
         .query_row(
@@ -146,8 +128,6 @@ fn insert_detail(f: &Fixture, profile: &str, ts: &str, detail: &str) {
         .unwrap();
 }
 
-/// Writes one codex live reading straight into global.db: one five_hour
-/// window resetting tomorrow, and `allowed` as `ordinary_usage_allowed`.
 fn insert_codex_reading(f: &Fixture, profile: &str, ts: &str, used: f64, allowed: Value) {
     let detail = json!({"source": "codex_app_server", "windows": [
         {"name": "five_hour", "used_percent": used, "resets_at": at(Duration::days(1))}
@@ -155,13 +135,11 @@ fn insert_codex_reading(f: &Fixture, profile: &str, ts: &str, used: f64, allowed
     insert_detail(f, profile, ts, &detail.to_string());
 }
 
-/// One rollout `token_count` line, written the way tests/live_quota.rs does.
 fn rollout_line(timestamp: &str, limit: Value) -> String {
     json!({"timestamp": timestamp, "type": "event_msg",
         "payload": {"type": "token_count", "rate_limits": limit}}).to_string()
 }
 
-/// The general bucket with one 300-minute window, resetting tomorrow.
 fn general_limit(used: i64) -> Value {
     json!({"limit_id": "codex", "primary": {"used_percent": used, "window_minutes": 300, "resets_at": epoch(Duration::days(1))}})
 }
@@ -171,15 +149,12 @@ fn write_rollout(dir: &Path, lines: &[String]) {
     fs::write(dir.join("sessions").join("rollout.jsonl"), lines.join("\n") + "\n").unwrap();
 }
 
-/// The one codex profile `codex-a` with live-quota on; its config dir.
 fn codex_ready() -> (Fixture, PathBuf) {
     let f = setup();
     let dir = add_profile(&f, "codex-a", "codex");
     enable(&f);
     (f, dir)
 }
-
-// ---- AC6: the enabling notice ----
 
 #[test]
 fn ac6_a_enabling_notice_names_codex_app_server_agy_and_refresh() {
@@ -190,8 +165,6 @@ fn ac6_a_enabling_notice_names_codex_app_server_agy_and_refresh() {
         assert!(notice.contains(needle), "notice lacks {needle:?}: {notice}");
     }
 }
-
-// ---- AC8: the integration cases ----
 
 #[test]
 fn ac8_a_switch_off_is_refused_with_exit_1_before_launching() {
@@ -226,7 +199,6 @@ fn ac8_b_success_stores_the_reading_and_launches_app_server_once() {
     let rows = launches(&f);
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0]["args"], json!(["app-server", "--listen", "stdio://"]));
-    // codex runs in the state directory, never in the user's repo.
     assert_eq!(
         fs::canonicalize(rows[0]["cwd"].as_str().unwrap()).unwrap(),
         fs::canonicalize(f.home_path()).unwrap()
@@ -255,11 +227,6 @@ fn ac8_d_timeout_ends_codex_at_once_and_reports_timed_out() {
     let (f, _) = codex_ready();
     let marker = f.home_path().join("codex-finished.txt");
     let started_file = f.home_path().join("codex-hang-started.txt");
-    // The stand-in hangs for HANG_SECS, far past the 2 s timeout: the
-    // "ended at once" bound below is the timeout plus 10 s, under the
-    // HANG_SECS the stand-in would hang on its own, so a thoth that waited
-    // for the stand-in to finish on its own would still fail, while the few
-    // seconds kill_tree's confirmation and the exit take under load pass.
     const HANG_SECS: u64 = 14;
     let v = refresh_json(&f, |c| {
         c.env("FAKE_CODEX_APP_SERVER", "hang")
@@ -269,8 +236,6 @@ fn ac8_d_timeout_ends_codex_at_once_and_reports_timed_out() {
             .env("THOTH_LIVE_QUOTA_TIMEOUT_MS", "2000");
     });
     let returned = std::time::SystemTime::now();
-    // Timed from the moment the stand-in received the request, so thoth's
-    // and the stand-in's start-up time is not counted.
     assert!(started_file.exists(), "codex never received the rate-limits request");
     let requested = fs::metadata(&started_file).unwrap().modified().unwrap();
     let since_request = returned.duration_since(requested).unwrap_or_default();
@@ -282,8 +247,6 @@ fn ac8_d_timeout_ends_codex_at_once_and_reports_timed_out() {
     let refresh = entry(&v["refresh"], "codex-a");
     assert_eq!(refresh["status"], "failed", "{v}");
     assert!(refresh["error"].as_str().unwrap().contains("timed out"), "{v}");
-    // Past the moment the stand-in would write the marker on its own
-    // (HANG_SECS after the request), plus a second.
     if let Ok(wait) = (requested + std::time::Duration::from_secs(HANG_SECS + 1)).duration_since(std::time::SystemTime::now()) {
         std::thread::sleep(wait)
     }
@@ -319,24 +282,19 @@ fn ac8_e_rule_a_queued_run_also_skips() {
 fn ac8_f_the_newer_of_live_and_rollout_wins() {
     let f = setup();
     let dir = add_profile(&f, "codex-a", "codex");
-    // 1. a live reading from two hours ago
     insert_codex_reading(&f, "codex-a", &at(Duration::hours(-2)), 40.0, json!(true));
-    // 2. a rollout from an hour ago, with an extra bucket
     let an_hour_ago = at(Duration::hours(-1));
     write_rollout(&dir, &[
         rollout_line(&an_hour_ago, general_limit(10)),
         rollout_line(&an_hour_ago, json!({"limit_id": "base_model_inference", "limit_name": "gpt-reserve",
             "primary": {"used_percent": 20, "window_minutes": 300, "resets_at": epoch(Duration::days(1))}})),
     ]);
-    // 3. the rollout is newer
     let usage = usage_json(&f);
     let windows = entry(&usage["profiles"], "codex-a")["windows"].as_array().unwrap().clone();
     assert!(!windows.is_empty(), "{usage}");
     assert!(windows.iter().all(|w| w["source"] == "codex_rollout"), "{usage}");
     assert_eq!(window(&usage, "codex-a", "five_hour")["used_percent"].as_f64(), Some(10.0));
-    // 4. a live reading from now
     insert_codex_reading(&f, "codex-a", &at(Duration::ZERO), 70.0, json!(true));
-    // 5. the live reading is newer; the extra bucket still comes from the rollout
     let usage = usage_json(&f);
     let profile = entry(&usage["profiles"], "codex-a");
     let windows = profile["windows"].as_array().unwrap();
@@ -352,16 +310,11 @@ fn ac8_f_the_newer_of_live_and_rollout_wins() {
 fn ac8_g_bad_rows_are_skipped() {
     let f = setup();
     let dir = add_profile(&f, "codex-a", "codex");
-    // 1.
     write_rollout(&dir, &[rollout_line(&at(Duration::hours(-3)), general_limit(10))]);
-    // 2.
     insert_codex_reading(&f, "codex-a", &at(Duration::hours(-2)), 40.0, json!(true));
-    // 3.
     insert_detail(&f, "codex-a", &at(Duration::hours(-1)), "not json");
-    // 4.
     insert_detail(&f, "codex-a", &at(Duration::ZERO),
         &json!({"source": "codex_app_server", "windows": [{"name": 7}]}).to_string());
-    // 5.
     let usage = parse(&thoth(&f).args(["profile", "usage", "--json"]).assert().code(0).get_output().stdout);
     let windows = entry(&usage["profiles"], "codex-a")["windows"].as_array().unwrap().clone();
     assert!(windows.iter().all(|w| w["source"] == "codex_app_server"), "{usage}");
@@ -374,7 +327,6 @@ fn ac8_g_rule_ordinary_usage_allowed_of_another_type_makes_the_row_invalid() {
     add_profile(&f, "codex-a", "codex");
     insert_codex_reading(&f, "codex-a", &at(Duration::hours(-2)), 40.0, json!(true));
     insert_codex_reading(&f, "codex-a", &at(Duration::ZERO), 60.0, json!("no"));
-    // A row with no windows is valid only when usage is not allowed.
     insert_detail(&f, "codex-a", &at(Duration::ZERO),
         &json!({"source": "codex_app_server", "windows": [], "ordinary_usage_allowed": true}).to_string());
     let usage = usage_json(&f);
@@ -395,20 +347,16 @@ fn ac8_h_not_allowed_is_exhausted_until_a_newer_reading_says_otherwise() {
     assert_eq!(candidate["eligible"], false, "{candidate}");
     assert!(has_reason(candidate, &["ordinary usage not allowed"]), "{candidate}");
 
-    // 1. the default answer: ordinaryUsageAllowed true
     let v = refresh_json(&f, |_| {});
     assert_eq!(entry(&v["refresh"], "codex-a")["status"], "refreshed", "{v}");
-    // 2.
     assert_eq!(entry(&usage_json(&f)["profiles"], "codex-a")["quota_state"], "ok");
     let recommend = recommend_json(&f);
     let candidate = entry(&recommend["candidates"], "codex-a");
     assert_eq!(candidate["quota_state"], "ok", "{candidate}");
     assert!(!has_reason(candidate, &["ordinary usage not allowed"]), "{candidate}");
-    // 3.
     insert_codex_reading(&f, "codex-a", &at(Duration::ZERO), 10.0, json!(false));
     let recommend = recommend_json(&f);
     assert_eq!(entry(&recommend["candidates"], "codex-a")["quota_state"], "exhausted", "{recommend}");
-    // 4.
     insert_codex_reading(&f, "codex-a", &at(Duration::ZERO), 10.0, Value::Null);
     let recommend = recommend_json(&f);
     let candidate = entry(&recommend["candidates"], "codex-a");
@@ -514,19 +462,14 @@ fn ac8_o_no_reading_points_to_refresh() {
 fn ac8_p_a_newer_rollout_ends_not_allowed() {
     let f = setup();
     let dir = add_profile(&f, "codex-a", "codex");
-    // 1.
     insert_codex_reading(&f, "codex-a", &at(Duration::hours(-2)), 10.0, json!(false));
-    // 2.
     let recommend = recommend_json(&f);
     assert_eq!(entry(&recommend["candidates"], "codex-a")["quota_state"], "exhausted", "{recommend}");
-    // 3.
     write_rollout(&dir, &[rollout_line(&at(Duration::hours(-1)), general_limit(20))]);
-    // 4.
     let recommend = recommend_json(&f);
     let candidate = entry(&recommend["candidates"], "codex-a");
     assert_eq!(candidate["quota_state"], "ok", "{candidate}");
     assert!(!has_reason(candidate, &["ordinary usage not allowed"]), "{candidate}");
-    // 5.
     assert_eq!(entry(&usage_json(&f)["profiles"], "codex-a")["quota_state"], "ok");
 }
 
@@ -552,9 +495,6 @@ fn ac1_rule_human_output_has_one_refresh_line_for_codex() {
     assert_eq!(text.trim_end().lines().last(), Some("refresh codex-a: refreshed"), "{text}");
 }
 
-/// SMALL-17 (i): `profile usage` names the live reading that makes ordinary
-/// usage not allowed, as recommend does: `usage_not_allowed_at` and one line
-/// after the profile's first line; null and no line after a normal answer.
 #[test]
 fn profile_usage_shows_ordinary_usage_not_allowed() {
     const LINE: &str = "  ordinary usage not allowed (codex app-server, read at ";

@@ -1,11 +1,3 @@
-//! ONE-1: `thoth pipeline new -f SPEC` refuses before anything is created
-//! every input `task create` or `pipeline start` would refuse, then creates
-//! the task and starts the pipeline on it in one command. Everything is
-//! observed through the CLI (`--json` output, exit codes, `status`,
-//! `events`, `pipeline show`) and MCP tool calls; fake workers only
-//! (fake-claude implements, fake-codex reviews), temporary homes and
-//! repositories. No test opens a database.
-
 mod common;
 
 use common::Fixture;
@@ -18,23 +10,13 @@ const IMPL_B: &str = "claude-b:sonnet:medium";
 const REVIEW: &str = "codex-a:gpt-5.6-luna:medium";
 const REVIEW_2: &str = "codex-a:gpt-5.6-luna:high";
 const FAKE_CHECK: &str = env!("CARGO_BIN_EXE_fake-check");
-/// Debug-build-only seam of `pipeline new`: the pipeline start after the
-/// task is created is refused.
 const START_REFUSE_SEAM: &str = "THOTH_TEST_PIPELINE_NEW_START_REFUSE";
-/// `pipeline start`'s seam: the background process cannot be started.
 const SPAWN_FAIL_SEAM: &str = "THOTH_TEST_PIPELINE_SPAWN_FAIL";
 
-// --- running thoth ------------------------------------------------------------
-
-/// `f.cmd()` without any inherited variable whose name holds KEY, TOKEN,
-/// SECRET or PASSWORD (names only are read), and without the two benchmark
-/// keys. The fake implementer reads the task id from its prompt, since the
-/// task does not exist before the command runs.
 fn cmd(f: &Fixture) -> assert_cmd::Command {
     let mut c = f.cmd();
     for name in std::env::vars_os().map(|(name, _)| name) {
         let upper = name.to_string_lossy().to_uppercase();
-        // GITENV-1: with GIT_CONFIG_KEY_n the count and values go too, so git never sees a count without its keys
         if ["KEY", "TOKEN", "SECRET", "PASSWORD"].iter().any(|w| upper.contains(w)) || upper == "GIT_CONFIG_COUNT" || upper.starts_with("GIT_CONFIG_VALUE_") {
             c.env_remove(&name);
         }
@@ -65,7 +47,6 @@ impl Out {
         serde_json::from_str(self.stdout.trim())
             .unwrap_or_else(|e| panic!("stdout is not JSON ({e}): {}\nstderr: {}", self.stdout, self.stderr))
     }
-    /// The `--json` error document's `error` (the last stderr line).
     fn error(&self) -> String {
         let last = self.stderr.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("");
         let v: Value = serde_json::from_str(last)
@@ -103,8 +84,6 @@ fn s(v: &Value) -> String {
     v.as_str().unwrap_or_else(|| panic!("not a string: {v}")).to_string()
 }
 
-// --- fixtures ---------------------------------------------------------------------
-
 fn add_profile(f: &Fixture, id: &str, provider: &str, harness: &str) {
     let cfg = f.home_path().join("profiles").join(id);
     std::fs::create_dir_all(&cfg).unwrap();
@@ -112,8 +91,6 @@ fn add_profile(f: &Fixture, id: &str, provider: &str, harness: &str) {
     ok(f, &["profile", "add", id, "--provider", provider, "--harness", harness, "--config-dir", &dir, "--json"], &[]);
 }
 
-/// An initialised repository with claude-a, claude-b, codex-a and one
-/// approved green check.
 fn setup() -> Fixture {
     let f = common::fixture();
     common::git(&f.repo_path(), &["config", "core.autocrlf", "false"]);
@@ -138,10 +115,8 @@ fn spec_of(risk: &str) -> String {
     spec_with(risk, "")
 }
 
-/// A spec with a lint error: the same criterion twice.
 const SPEC_LINT_ERROR: &str = r#"{"goal":"say hello","acceptance_criteria":["AC1: prints hello","AC1: prints hello"],"constraints":[],"non_goals":[],"excluded_alternatives":[],"risk":"normal"}"#;
 
-/// Writes `spec` to a new file in the home and returns its path.
 fn spec_file(f: &Fixture, spec: &str) -> String {
     let file = f.home_path().join(format!("spec-{}.json", rand_name()));
     std::fs::write(&file, spec).unwrap();
@@ -168,7 +143,6 @@ fn entries(list: &[&str]) -> Value {
     Value::Array(list.iter().map(|e| entry(e)).collect())
 }
 
-/// `pipeline new -f FILE --title T` + `flags` + `--json`.
 fn new_args<'a>(file: &'a str, flags: &[&'a str]) -> Vec<&'a str> {
     let mut a = vec!["pipeline", "new", "-f", file, "--title", "one command"];
     a.extend_from_slice(flags);
@@ -195,8 +169,6 @@ fn events(f: &Fixture, task: &str) -> Vec<Value> {
     ok(f, &["events", "--since", "0", "--task", task, "--json"], &[])["events"].as_array().unwrap().clone()
 }
 
-/// Runs `args`, asserts exit 1 with a `--json` error holding every needle,
-/// and that no task and no task event came of it.
 fn refused_nothing_created(f: &Fixture, args: &[&str], envs: &[(&str, &str)], needles: &[&str]) -> String {
     let tasks_before = task_ids(f);
     let events_before = all_event_types(f);
@@ -228,11 +200,14 @@ fn wait_stopped(f: &Fixture, task: &str) -> Value {
     v
 }
 
-/// Asserts the AC5 keys and equalities of a `pipeline new --json` document.
 fn assert_new_doc(v: &Value) {
     let mut keys: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
     keys.sort();
-    assert_eq!(keys, ["ok", "pipeline_id", "pipeline_show", "pipeline_start", "task_create", "task_id", "warnings"], "{v}");
+    assert_eq!(
+        keys,
+        ["headline", "next_commands", "ok", "pipeline_id", "pipeline_show", "pipeline_start", "task_create", "task_id", "warnings"],
+        "{v}"
+    );
     assert_eq!(v["ok"], true);
     assert_eq!(v["task_id"], v["task_create"]["task_id"], "{v}");
     assert_eq!(v["task_id"], v["pipeline_start"]["task_id"], "{v}");
@@ -243,8 +218,6 @@ fn assert_new_doc(v: &Value) {
     warnings.extend(v["pipeline_start"]["warnings"].as_array().unwrap().iter().cloned());
     assert_eq!(v["warnings"], Value::Array(warnings), "{v}");
 }
-
-// --- (1) a spec lint error creates nothing -----------------------------------------
 
 #[test]
 fn a_spec_with_a_lint_error_is_refused_and_creates_no_task() {
@@ -261,30 +234,24 @@ fn a_spec_with_a_lint_error_is_refused_and_creates_no_task() {
     assert!(all_event_types(&f).iter().all(|t| t != "task_created"));
 }
 
-// --- (2) refusals that need no task -------------------------------------------------
-
 #[test]
 fn refusals_before_creation_each_name_their_check_and_leave_nothing() {
     let f = setup();
     let good = spec_file(&f, &spec_of("normal"));
-    // no list flag and nothing stored
     let err = refused_nothing_created(&f, &new_args(&good, &["--reason", REASON]), &[], &["the implementer list is empty"]);
     assert!(err.contains("thoth pipeline defaults set"), "{err}");
-    // an invalid --implementer entry
     refused_nothing_created(
         &f,
         &new_args(&good, &["--implementer", "nobody:sonnet:medium", "--reviewer", REVIEW, "--reason", REASON]),
         &[],
         &["invalid --implementer entry 1 of 1 ('nobody:sonnet:medium'): ", "no such profile: nobody"],
     );
-    // a missing --reason
     refused_nothing_created(
         &f,
         &new_args(&good, &["--implementer", IMPL_A, "--reviewer", REVIEW]),
         &[],
         &["--reason TEXT is required"],
     );
-    // a docs task
     let docs = spec_file(&f, &spec_with("normal", r#","task_type":"docs""#));
     let err = refused_nothing_created(
         &f,
@@ -293,7 +260,6 @@ fn refusals_before_creation_each_name_their_check_and_leave_nothing() {
         &["code tasks only", "thoth task create", "thoth task accept"],
     );
     assert!(err.contains(&docs), "the error names the spec file: {err}");
-    // an invalid --wait comes after pipeline start's own argument checks
     refused_nothing_created(
         &f,
         &new_args(&good, &["--implementer", IMPL_A, "--reviewer", REVIEW, "--reason", REASON, "--wait", "soon"]),
@@ -308,8 +274,6 @@ fn refusals_before_creation_each_name_their_check_and_leave_nothing() {
     );
     assert!(task_ids(&f).is_empty());
 }
-
-// --- (3) both lists from the stored defaults, run to PASS ------------------------------
 
 #[test]
 fn a_normal_spec_with_stored_lists_is_created_started_and_runs_to_pass() {
@@ -327,7 +291,6 @@ fn a_normal_spec_with_stored_lists_is_created_started_and_runs_to_pass() {
     assert_eq!(st["implementers_source"], "default");
     assert_eq!(st["reviewers_source"], "default");
     assert_eq!(st["reason"], REASON);
-    // the task is the one task create would have made
     let shown = ok(&f, &["task", "show", &task, "--json"], &[]);
     assert_eq!(shown["title"], "one command");
     assert_eq!(shown["risk"], "normal");
@@ -366,8 +329,6 @@ fn a_normal_spec_with_stored_lists_is_created_started_and_runs_to_pass() {
     assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
 }
 
-// --- (4) an explicit flag beats the stored default ------------------------------------
-
 #[test]
 fn an_explicit_reviewer_flag_replaces_only_the_stored_reviewer_list() {
     let f = setup();
@@ -385,18 +346,12 @@ fn an_explicit_reviewer_flag_replaces_only_the_stored_reviewer_list() {
     wait_stopped(&f, &s(&v["task_id"]));
 }
 
-// --- (5) important risk: LIGHT-1 and the spec review gate --------------------------------
-
 #[test]
 fn an_important_spec_is_refused_with_the_light_rule_or_the_heavy_path_commands() {
     let f = setup();
     let file = spec_file(&f, &spec_of("important"));
-    // The command runs in the repository, so a path relative to it is one
-    // plain word on every platform; a Windows temp path holds `\`, which the
-    // heavy-path commands quote for the shell, so it would not appear as given.
     std::fs::copy(&file, f.repo_path().join("important-spec.json")).unwrap();
     let file = "important-spec.json".to_string();
-    // without a stored list, the empty-list refusal comes first
     refused_nothing_created(
         &f,
         &new_args(&file, &["--implementer", IMPL_B, "--reason", REASON]),
@@ -414,7 +369,6 @@ fn an_important_spec_is_refused_with_the_light_rule_or_the_heavy_path_commands()
     let err = refused_nothing_created(&f, &new_args(&file, &["--reason", REASON]), &[], &["--implementer and --reviewer"]);
     assert!(err.contains("important"), "{err}");
 
-    // both flags: the spec review gate, with the heavy-path commands in order
     let err = refused_nothing_created(
         &f,
         &new_args(&file, &["--implementer", IMPL_B, "--reviewer", REVIEW, "--reason", REASON, "--max-attempts", "2", "--wait", "9m"]),
@@ -438,8 +392,6 @@ fn an_important_spec_is_refused_with_the_light_rule_or_the_heavy_path_commands()
     assert!(task_ids(&f).is_empty());
 }
 
-// --- (6) the background process cannot be started ----------------------------------------
-
 #[test]
 fn a_spawn_failure_leaves_the_task_queued_with_a_stopped_pipeline() {
     let f = setup();
@@ -457,8 +409,6 @@ fn a_spawn_failure_leaves_the_task_queued_with_a_stopped_pipeline() {
     assert!(err.contains(&s(&st["pipeline"]["pipeline_id"])), "the error names the pipeline: {err}");
 }
 
-// --- (7) the start after creation is refused ----------------------------------------------
-
 #[test]
 fn a_start_refused_after_creation_closes_the_new_task() {
     let f = setup();
@@ -467,7 +417,6 @@ fn a_start_refused_after_creation_closes_the_new_task() {
     assert_eq!(o.code, 1, "stdout: {}\nstderr: {}", o.stdout, o.stderr);
     let err = o.error();
     let ids = task_ids(&f);
-    // status lists open tasks only; the closed one is found through events
     assert!(ids.is_empty(), "{ids:?}");
     let all = ok(&f, &["events", "--since", "0", "--json"], &[])["events"].as_array().unwrap().clone();
     let created = all.iter().find(|e| e["type"] == "task_created").expect("a task_created event");
@@ -481,8 +430,6 @@ fn a_start_refused_after_creation_closes_the_new_task() {
     assert!(s(&closed[0]["detail"]["reason"]).contains("thoth pipeline new"), "{}", closed[0]);
     assert!(!ev.iter().any(|e| e["type"] == "pipeline_started"), "{ev:?}");
 }
-
-// --- (8) --wait ----------------------------------------------------------------------------
 
 #[test]
 fn wait_returns_the_stopped_pipeline_or_exits_3_while_it_still_runs() {
@@ -502,7 +449,6 @@ fn wait_returns_the_stopped_pipeline_or_exits_3_while_it_still_runs() {
         assert!(show["stop"].get(key).is_some(), "stop lacks {key}: {show}");
     }
 
-    // a slow implementer keeps the pipeline running past D
     let file = spec_file(&f, &spec_of("normal"));
     let o = exec(&f, &new_args(&file, &["--reason", REASON, "--wait", "3s"]), &[("FAKE_CLAUDE_SCENARIO", "slow")]);
     assert_eq!(o.code, 3, "stdout: {}\nstderr: {}", o.stdout, o.stderr);
@@ -512,7 +458,6 @@ fn wait_returns_the_stopped_pipeline_or_exits_3_while_it_still_runs() {
     assert_eq!(v["pipeline_show"]["stop"], Value::Null);
     let task = s(&v["task_id"]);
     ok(&f, &["pipeline", "stop", &task, "--json"], &[]);
-    // cancel the implementer run once it exists
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let run = loop {
         let st = ok(&f, &["status", &task, "--json"], &[]);
@@ -526,16 +471,12 @@ fn wait_returns_the_stopped_pipeline_or_exits_3_while_it_still_runs() {
     wait_stopped(&f, &task);
 }
 
-// --- (9) inside a run ----------------------------------------------------------------------
-
 #[test]
 fn thoth_run_id_set_is_refused_first() {
     let f = setup();
     let file = spec_file(&f, SPEC_LINT_ERROR);
     refused_nothing_created(&f, &new_args(&file, &[]), &[("THOTH_RUN_ID", "01FAKERUN")], &["pipeline new", "THOTH_RUN_ID"]);
 }
-
-// --- (10) MCP ------------------------------------------------------------------------------
 
 struct McpServer {
     child: std::process::Child,
@@ -550,7 +491,6 @@ impl McpServer {
         c.arg("mcp").arg("--default-repo").arg(f.repo_path()).arg("--max-wait").arg("5s").current_dir(f.repo_path());
         for name in std::env::vars_os().map(|(name, _)| name) {
             let upper = name.to_string_lossy().to_uppercase();
-            // GITENV-1: with GIT_CONFIG_KEY_n the count and values go too, so git never sees a count without its keys
             if ["KEY", "TOKEN", "SECRET", "PASSWORD"].iter().any(|w| upper.contains(w)) || upper == "GIT_CONFIG_COUNT" || upper.starts_with("GIT_CONFIG_VALUE_") {
                 c.env_remove(&name);
             }
@@ -610,7 +550,6 @@ fn mcp_pipeline_new_creates_and_starts_or_refuses_creating_nothing() {
     assert!(props.contains_key("spec") && props.contains_key("file") && !props.contains_key("wait_seconds"), "{tool}");
     assert_eq!(tools.last().unwrap()["name"], "thoth_guide");
 
-    // a lint-failing spec: a tool error, nothing created
     let bad: Value = serde_json::from_str(SPEC_LINT_ERROR).unwrap();
     let r = server.call(2, "thoth_pipeline_new", json!({"spec": bad, "reason": REASON}));
     assert_eq!(r["result"]["isError"], true, "{r}");
@@ -618,14 +557,12 @@ fn mcp_pipeline_new_creates_and_starts_or_refuses_creating_nothing() {
     assert!(s(&r["result"]["structuredContent"]["error"]).starts_with("spec lint:"), "{r}");
     assert!(task_ids(&f).is_empty());
 
-    // both spec and file: a tool error, nothing created
     let good: Value = serde_json::from_str(&spec_of("normal")).unwrap();
     let file = spec_file(&f, &spec_of("normal"));
     let r = server.call(3, "thoth_pipeline_new", json!({"spec": good, "file": file, "reason": REASON}));
     assert_eq!(r["result"]["isError"], true, "{r}");
     assert!(task_ids(&f).is_empty());
 
-    // a spec object with the stored lists: created and started at once
     let r = server.call(4, "thoth_pipeline_new", json!({"spec": good, "title": "via mcp", "reason": REASON}));
     assert_eq!(r["result"]["isError"], false, "{r}");
     let doc = &r["result"]["structuredContent"];
@@ -639,9 +576,6 @@ fn mcp_pipeline_new_creates_and_starts_or_refuses_creating_nothing() {
     assert_eq!(shown["stop"]["reason"], "pass", "{shown:#}\n{}", log_of(&shown));
 }
 
-// --- TESTGAP-1 (ONE-1 gaps) -----------------------------------------------------------------
-
-/// The ids of every `task_created` event, oldest first (`status` lists open tasks only).
 fn created_task_ids(f: &Fixture) -> Vec<String> {
     ok(f, &["events", "--since", "0", "--json"], &[])["events"]
         .as_array()
@@ -652,7 +586,6 @@ fn created_task_ids(f: &Fixture) -> Vec<String> {
         .collect()
 }
 
-/// A normal-risk spec with `goal` and an extra raw JSON fragment (`"checks":[...]` or empty).
 fn spec_with_goal(goal: &str, extra: &str) -> String {
     let goal = serde_json::to_string(goal).unwrap();
     format!(
@@ -663,7 +596,6 @@ fn spec_with_goal(goal: &str, extra: &str) -> String {
 #[test]
 fn a_pipeline_folder_that_cannot_be_created_leaves_the_task_queued_with_a_recorded_pipeline() {
     let f = setup();
-    // the folder `pipeline show`'s `dir` lives in is a plain file
     let blocker = f.home_path().join("repos").join(f.repo_id()).join("pipelines");
     assert!(!blocker.exists(), "{}", blocker.display());
     std::fs::write(&blocker, "not a folder").unwrap();
@@ -712,7 +644,6 @@ fn mcp_pipeline_new_with_neither_spec_nor_file_is_a_tool_error_creating_nothing(
 fn mcp_pipeline_new_with_a_file_that_cannot_be_read_is_a_tool_error_creating_nothing() {
     let f = setup();
     set_defaults(&f, &["--implementer", IMPL_A, "--reviewer", REVIEW], "mcp pair");
-    // a relative path that exists in the repository
     std::fs::write(f.repo_path().join("rel-spec.json"), spec_of("normal")).unwrap();
     let missing = f.home_path().join("no-such-spec.json");
     let folder = f.home_path().join("a-folder");
@@ -725,7 +656,6 @@ fn mcp_pipeline_new_with_a_file_that_cannot_be_read_is_a_tool_error_creating_not
         assert!(task_ids(&f).is_empty(), "{path} created a task");
         assert!(all_event_types(&f).iter().all(|t| t != "task_created"), "{path} wrote task_created");
     }
-    // an absolute file that holds text that is not JSON passes the tool's own check; the CLI refuses it
     let garbage = f.home_path().join("garbage-spec.json");
     std::fs::write(&garbage, "this is not json").unwrap();
     let r = server.call(4, "thoth_pipeline_new", json!({"file": garbage.display().to_string(), "reason": REASON}));
@@ -739,7 +669,6 @@ fn mcp_pipeline_new_with_a_file_that_cannot_be_read_is_a_tool_error_creating_not
 #[test]
 fn without_a_title_the_task_takes_the_first_line_of_the_goal() {
     let f = setup();
-    // 68 ASCII characters, then multi-byte ones: byte 69 falls inside the 69th character
     let prefix: String = "say hello to each visitor of the shop and wish them a good day, then close the door gently. ".chars().take(68).collect();
     let long_first_line = format!("{prefix}中文字符号");
     assert!(long_first_line.chars().count() > 72);
@@ -750,7 +679,6 @@ fn without_a_title_the_task_takes_the_first_line_of_the_goal() {
     ];
     for (goal, expected) in cases {
         let file = spec_file(&f, &spec_with_goal(&goal, ""));
-        // the title `task create -f` prints for the same file
         let created = ok(&f, &["task", "create", "-f", &file, "--json"], &[]);
         assert_eq!(created["title"], expected.as_str(), "task create: {created}");
 
@@ -769,13 +697,11 @@ fn without_a_title_the_task_takes_the_first_line_of_the_goal() {
 #[test]
 fn without_json_the_two_human_lines_and_the_warnings_are_printed() {
     let f = setup();
-    // a check that exists in the catalogue but is not approved
     let check = format!("\"{FAKE_CHECK}\" exit 0");
     ok(&f, &["checks", "add", "extra", "--cmd", &check, "--json"], &[]);
     let file = spec_file(&f, &spec_with_goal("say hello", r#","checks":["extra"]"#));
     let flags = ["--implementer", IMPL_A, "--reviewer", REVIEW, "--reason", REASON];
 
-    // the line `task create` prints, for another task
     let created = exec(&f, &["task", "create", "-f", &file, "--title", "human lines"], &[]);
     assert_eq!(created.code, 0, "{}", created.stderr);
     let reference_task = created_task_ids(&f).pop().unwrap();
@@ -821,10 +747,6 @@ fn without_json_the_two_human_lines_and_the_warnings_are_printed() {
     }
 }
 
-// --- SMALL-12 (4): the close after a refused start fails --------------------------------------
-
-/// Debug-build-only seam of `pipeline new`: the close of the new task after a
-/// refused start fails.
 const CLOSE_FAIL_SEAM: &str = "THOTH_TEST_PIPELINE_NEW_CLOSE_FAIL";
 
 #[test]
@@ -838,7 +760,6 @@ fn a_close_that_fails_after_a_refused_start_leaves_the_task_queued_and_says_so()
     );
     assert_eq!(o.code, 1, "stdout: {}\nstderr: {}", o.stdout, o.stderr);
     let err = o.error();
-    // the task stays open, so status lists it
     let ids = task_ids(&f);
     assert_eq!(ids.len(), 1, "{ids:?}");
     let task = &ids[0];

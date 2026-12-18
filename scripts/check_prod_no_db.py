@@ -46,22 +46,19 @@ MAX_LINES_SHOWN = 5
 
 
 class CheckError(Exception):
-    """A problem with the inputs (not a red result): exit 1 with the message."""
+    pass
 
 
 def rel_posix(path, root):
-    """`path` relative to `root`, with `/` separators, as a string."""
     return path.relative_to(root).as_posix()
 
 
 def is_all_test(rel):
-    """A file that is test code from its first line: tests.rs or under a tests/ dir."""
     parts = rel.split("/")
     return parts[-1] == "tests.rs" or "tests" in parts[:-1]
 
 
 def test_region_start(lines):
-    """Index of the `#[cfg(test)]` line that opens the inline test module, or None."""
     for i, line in enumerate(lines):
         if line.strip() != "#[cfg(test)]":
             continue
@@ -76,7 +73,6 @@ def test_region_start(lines):
 
 
 def count_hits(rel, text):
-    """(count, [(line_number, line_text)]) of the production database calls."""
     if is_all_test(rel):
         return 0, []
     lines = text.splitlines()
@@ -93,13 +89,6 @@ def count_hits(rel, text):
 
 
 def rs_files(root):
-    """Every .rs file under root/src outside src/db, sorted by relative path.
-
-    `os.walk` with `onerror`, not `Path.rglob`: rglob swallows the OSError
-    of a directory it cannot list (Python 3.13), so a partial scan would
-    look complete. Here a directory that cannot be listed is a CheckError
-    with its path and the reason.
-    """
     src = root / SRC_DIR
 
     def cannot_list(error):
@@ -125,7 +114,6 @@ def rs_files(root):
 
 
 def scan(root):
-    """{relative posix path: (count, hits)} for every .rs under root/src outside src/db."""
     if not (root / SRC_DIR).is_dir():
         raise CheckError(f"no {SRC_DIR}/ directory under {root}")
     found = {}
@@ -144,7 +132,6 @@ def scan(root):
 
 
 def print_counts(found, out):
-    """`PATH N` for every file with production hits, sorted."""
     for rel in sorted(found):
         count, _ = found[rel]
         if count > 0:
@@ -152,7 +139,6 @@ def print_counts(found, out):
 
 
 def judge(found, out):
-    """Print the verdict; return the exit code."""
     files = 0
     calls = 0
     for rel in sorted(found):
@@ -172,9 +158,6 @@ def judge(found, out):
 
 
 def main(argv=None):
-    # UTF-8 on all three standard streams, whatever the console code page
-    # (cp950 on a Traditional Chinese Windows); LF on the output streams
-    # whatever the platform's text-mode newline.
     streams = (
         (sys.stdin, {}),
         (sys.stdout, {"newline": "\n"}),

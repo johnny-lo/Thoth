@@ -3,10 +3,6 @@ mod common;
 use common::Fixture;
 use std::path::{Path, PathBuf};
 
-/// Runs the `hooks` implementer scenario to completion and returns
-/// `(task_id, implementer_run_id)` with the task sitting at `in_review`.
-/// Mirrors `tests/review.rs`'s private `candidate_ready` (each integration
-/// test file is its own compilation unit, so there is no conflict).
 fn candidate_ready(f: &Fixture, spec: &str) -> (String, String) {
     f.cmd().arg("init").assert().success();
     f.add_profile("claude-b");
@@ -20,15 +16,12 @@ fn candidate_ready(f: &Fixture, spec: &str) -> (String, String) {
     (task_id, run_id)
 }
 
-/// Writes `contents` into the fixture's home dir at `name` and returns the path.
 fn write_review_json(f: &Fixture, name: &str, contents: &str) -> PathBuf {
     let path = f.home_path().join(name);
     std::fs::write(&path, contents).unwrap();
     path
 }
 
-/// Runs `thoth review record <task> -f <file> --json`, asserts a clean
-/// exit, and returns the parsed stdout.
 fn record_ok(f: &Fixture, task_id: &str, file: &Path) -> serde_json::Value {
     let out = f
         .cmd()
@@ -43,8 +36,6 @@ fn record_ok(f: &Fixture, task_id: &str, file: &Path) -> serde_json::Value {
     serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap()
 }
 
-/// Runs `thoth review record <task> -f <file>`, asserts a non-zero exit,
-/// and returns stderr.
 fn record_err(f: &Fixture, task_id: &str, file: &Path) -> String {
     let out = f
         .cmd()
@@ -58,7 +49,6 @@ fn record_err(f: &Fixture, task_id: &str, file: &Path) -> String {
     String::from_utf8(out).unwrap()
 }
 
-/// `COUNT(*)` of `task_id`'s events of exactly one `type`.
 fn count_events(f: &Fixture, task_id: &str, event_type: &str) -> i64 {
     f.state_conn()
         .query_row(
@@ -69,17 +59,12 @@ fn count_events(f: &Fixture, task_id: &str, event_type: &str) -> i64 {
         .unwrap()
 }
 
-/// `COUNT(*)` of every `reviews` row in the fixture's database. Each fixture
-/// is its own fresh database, so this is equivalent to "this task's reviews"
-/// for every test in this file (each uses exactly one task).
 fn count_reviews(f: &Fixture) -> i64 {
     f.state_conn()
         .query_row("SELECT COUNT(*) FROM reviews", [], |r| r.get(0))
         .unwrap()
 }
 
-/// Fix round 1 (F4): the three event types a refusal must never add to,
-/// snapshotted before the refusing call and compared after.
 fn refusal_counts(f: &Fixture, task_id: &str) -> (i64, i64, i64) {
     (
         count_events(f, task_id, "review_invalid"),
@@ -88,10 +73,6 @@ fn refusal_counts(f: &Fixture, task_id: &str) -> (i64, i64, i64) {
     )
 }
 
-/// Case 1 + case 9 (brief): a valid PASS settles the task `pass`, is visible
-/// through `review show` and `status`, the `verdict` event carries
-/// `source: external`, and the `--json` output has exactly the six keys the
-/// brief specifies.
 #[test]
 fn a_valid_pass_settles_the_task_pass_and_is_visible_everywhere() {
     let f = common::fixture();
@@ -108,7 +89,7 @@ fn a_valid_pass_settles_the_task_pass_and_is_visible_everywhere() {
     keys.sort();
     assert_eq!(
         keys,
-        vec!["review_id", "source", "target_run_id", "task_id", "task_status", "verdict"],
+        vec!["headline", "next_commands", "review_id", "source", "target_run_id", "task_id", "task_status", "verdict"],
         "the --json output must have exactly these keys: {v}"
     );
     assert_eq!(v["task_id"], task_id);
@@ -120,7 +101,6 @@ fn a_valid_pass_settles_the_task_pass_and_is_visible_everywhere() {
 
     assert_eq!(f.task_status(&task_id), "pass");
 
-    // `review show --json` reports the external review's shape.
     let out = f
         .cmd()
         .args(["review", "show", &task_id, "--json"])
@@ -137,7 +117,6 @@ fn a_valid_pass_settles_the_task_pass_and_is_visible_everywhere() {
     assert_eq!(shown["opened"], serde_json::Value::Null);
     assert_eq!(shown["unopened_citation"], serde_json::Value::Null);
 
-    // the verdict event carries source: external and a null reviewer_run_id
     let conn = f.state_conn();
     let detail: String = conn
         .query_row(
@@ -150,7 +129,6 @@ fn a_valid_pass_settles_the_task_pass_and_is_visible_everywhere() {
     assert_eq!(detail["source"], "external");
     assert_eq!(detail["reviewer_run_id"], serde_json::Value::Null);
 
-    // `status <task>` surfaces the verdict too
     let out = f
         .cmd()
         .args(["status", &task_id, "--json"])
@@ -164,9 +142,6 @@ fn a_valid_pass_settles_the_task_pass_and_is_visible_everywhere() {
     assert_eq!(status_v["latest_verdict"], "PASS");
 }
 
-/// Case 2: a valid REJECT settles the task `reject`, and the fold `dispatch`
-/// performs on rework sees the external review's unmet note - proving the
-/// REJECT fold reads through `target_run_id`, not `reviewer_run_id`.
 #[test]
 fn a_valid_reject_settles_the_task_reject_and_folds_into_the_rework() {
     let f = common::fixture();
@@ -183,8 +158,6 @@ fn a_valid_reject_settles_the_task_reject_and_folds_into_the_rework() {
     assert_eq!(v["task_status"], "reject");
     assert_eq!(f.task_status(&task_id), "reject");
 
-    // dispatch again: attempt 2, and the new prompt folds in the external
-    // review's unmet note.
     let d = f.dispatch(&task_id, "claude-b", "ok", &[]);
     assert_eq!(d["attempt"], 2);
     let run_id = d["run_id"].as_str().unwrap().to_string();
@@ -206,7 +179,6 @@ fn a_valid_reject_settles_the_task_reject_and_folds_into_the_rework() {
     assert!(prompt.contains("the retry never fires"), "got {prompt}");
 }
 
-/// `review show --json`'s stored findings.
 fn shown_findings(f: &Fixture, task_id: &str) -> serde_json::Value {
     let out = f
         .cmd()
@@ -221,7 +193,6 @@ fn shown_findings(f: &Fixture, task_id: &str) -> serde_json::Value {
     shown["findings"].clone()
 }
 
-/// Whether `fix_size` or `category` appears as a key anywhere in `v`.
 fn has_label_key(v: &serde_json::Value) -> bool {
     match v {
         serde_json::Value::Object(m) => m
@@ -232,7 +203,6 @@ fn has_label_key(v: &serde_json::Value) -> bool {
     }
 }
 
-/// H7a: `fix_size` and `category` are normalised on the way in and stored.
 #[test]
 fn fix_size_and_category_are_recorded_normalised() {
     let f = common::fixture();
@@ -253,8 +223,6 @@ fn fix_size_and_category_are_recorded_normalised() {
     assert_eq!(findings["extra_findings"][0]["category"], "other", "{findings}");
 }
 
-/// H7a: the labels are optional, and a document without them is stored
-/// without them.
 #[test]
 fn a_review_without_fix_size_or_category_is_recorded_without_them() {
     let f = common::fixture();
@@ -272,8 +240,6 @@ fn a_review_without_fix_size_or_category_is_recorded_without_them() {
     assert!(!has_label_key(&findings), "{findings}");
 }
 
-/// H7a: a fix size outside S/M/L is refused at the schema stage, and the
-/// task stays where it was.
 #[test]
 fn an_unknown_fix_size_is_refused_at_the_schema_stage() {
     let f = common::fixture();
@@ -301,11 +267,6 @@ fn an_unknown_fix_size_is_refused_at_the_schema_stage() {
     assert_eq!(status["status"], "in_review", "{status}");
 }
 
-/// Case 3 (fix round 1 / F4): a `met` criterion with an empty `evidence`
-/// array fails the shared validator's schema stage (the same `UncitedMet`
-/// rule a reviewer-run report is held to) - non-zero exit, exactly **one**
-/// `review_invalid` event with `source: external`, zero `reviews` rows, and
-/// zero `verdict`/`status_change` events added by the refusal.
 #[test]
 fn a_met_criterion_with_no_evidence_is_refused_and_writes_nothing() {
     let f = common::fixture();
@@ -354,9 +315,6 @@ fn a_met_criterion_with_no_evidence_is_refused_and_writes_nothing() {
     assert!(detail.contains("\"stage\":\"schema\""), "got {detail}");
 }
 
-/// Case 4 (fix round 1 / F4): citing a code that is not evidence of this task
-/// is refused at the citation stage, with the same exactly-one-event proof as
-/// case 3.
 #[test]
 fn a_citation_to_evidence_that_does_not_exist_is_refused() {
     let f = common::fixture();
@@ -391,14 +349,11 @@ fn a_citation_to_evidence_that_does_not_exist_is_refused() {
     assert!(detail.contains("\"stage\":\"citation\""), "got {detail}");
 }
 
-/// Case 5 (fix round 1 / F4): a missing acceptance criterion is refused at
-/// the coverage stage, with the same exactly-one-event proof as case 3.
 #[test]
 fn a_missing_acceptance_criterion_is_refused() {
     let f = common::fixture();
     let (task_id, _implementer_run) = candidate_ready(&f, Fixture::SPEC_TWO_AC);
 
-    // SPEC_TWO_AC has AC1 and AC2; this document only judges AC1.
     let review_json = r#"{"verdict":"PASS","findings":{"criteria":[
         {"id":"AC1","verdict":"met","evidence":["E001"]}
     ],"extra_findings":[]}}"#;
@@ -427,18 +382,12 @@ fn a_missing_acceptance_criterion_is_refused() {
     assert!(detail.contains("\"stage\":\"coverage\""), "got {detail}");
 }
 
-/// Case 6 (fix round 1 / F1, F4): a task that has never reached `in_review`
-/// is refused, naming the status found, and this is a **precondition**
-/// refusal - it must write no `reviews` row and no event of any of the three
-/// kinds a successful record or an invalid document would write.
 #[test]
 fn a_task_that_is_not_in_review_is_refused_naming_the_status() {
     let f = common::fixture();
     f.cmd().arg("init").assert().success();
     let (task_id, _base_commit) = f.create_task(Fixture::SPEC);
 
-    // Passes validation trivially (no citations to resolve), so the refusal
-    // below is unambiguously about the task's status, not the document.
     let review_json = r#"{"verdict":"REJECT","findings":{"criteria":[
         {"id":"AC1","verdict":"unmet","note":"not started yet"}
     ],"extra_findings":[]}}"#;
@@ -460,11 +409,6 @@ fn a_task_that_is_not_in_review_is_refused_naming_the_status() {
     assert_eq!(count_events(&f, &task_id, "status_change"), before_status_change);
 }
 
-/// Case 7 (fix round 1 / F4): a live run on the task is refused, naming the
-/// run, and (being a precondition refusal) writes none of the three event
-/// kinds either. A Thoth reviewer run (`slow` scenario) keeps the task
-/// `in_review` with a live run behind it, which is exactly the state this
-/// guard exists for.
 #[test]
 fn a_live_run_on_the_task_is_refused_naming_the_run() {
     let f = common::fixture();
@@ -493,8 +437,6 @@ fn a_live_run_on_the_task_is_refused_naming_the_run() {
     assert_eq!(count_events(&f, &task_id, "verdict"), before_verdict);
     assert_eq!(count_events(&f, &task_id, "status_change"), before_status_change);
 
-    // clean up the still-live reviewer run so the process does not leak
-    // past this test.
     f.cmd().args(["cancel", &live_run]).assert().success();
     f.cmd()
         .args(["wait", "--run", &live_run, "--timeout", "180s"])
@@ -502,8 +444,6 @@ fn a_live_run_on_the_task_is_refused_naming_the_run() {
         .success();
 }
 
-/// Case 8: a file starting with a UTF-8 BOM (what `Set-Content -Encoding
-/// utf8` writes on stock Windows PowerShell 5.1) is accepted.
 #[test]
 fn a_file_starting_with_a_utf8_bom_is_accepted() {
     let f = common::fixture();
@@ -522,20 +462,6 @@ fn a_file_starting_with_a_utf8_bom_is_accepted() {
     assert_eq!(f.task_status(&task_id), "pass");
 }
 
-/// Case F5 (fix round 1): a target run with no `candidate_commit` is
-/// refused, in the same style `review start` refuses one, and (being a
-/// precondition refusal) writes nothing.
-///
-/// Not reachable through the fake harness's existing scenarios:
-/// `candidate_commit` only comes up `None` when the runner's own
-/// `rev_parse_head` on the worktree fails after an otherwise clean exit (a
-/// missing or corrupted worktree), which none of them produce. This
-/// constructs the state directly instead - dispatch normally to get a real
-/// completed implementer run, then null out its own `candidate_commit` to
-/// stand in for that failure, the same way `tests/review.rs`'s
-/// `review_start_refuses_a_task_that_is_not_in_review_or_has_no_candidate`
-/// forces `tasks.status` directly to reach a precondition `review start`
-/// cannot otherwise be driven into.
 #[test]
 fn a_target_run_with_no_candidate_commit_is_refused() {
     let f = common::fixture();
@@ -565,10 +491,6 @@ fn a_target_run_with_no_candidate_commit_is_refused() {
     assert_eq!(count_events(&f, &task_id, "status_change"), before_status_change);
 }
 
-/// Case F6 (fix round 1): a UTF-16LE file (what stock Windows PowerShell
-/// 5.1's `Out-File`/`>` write by default) is refused with a message naming
-/// the encoding and saying to save as UTF-8, not a generic "invalid utf-8"
-/// error - and, being a read-time refusal, writes nothing.
 #[test]
 fn a_utf16le_file_is_refused_with_a_clear_message() {
     let f = common::fixture();
@@ -596,11 +518,6 @@ fn a_utf16le_file_is_refused_with_a_clear_message() {
     assert_eq!(count_reviews(&f), before_reviews);
 }
 
-/// Case F7 (fix round 1): invoking `record` with `THOTH_RUN_ID` set - as
-/// it would be inside a thoth-launched worker or reviewer process - is
-/// refused, and writes nothing. Not a security boundary (v6 §16: no sandbox,
-/// and a process can unset the variable), just a guard against a worker or
-/// reviewer running `review record` on its own task by mistake.
 #[test]
 fn a_record_invoked_with_thoth_run_id_set_is_refused() {
     let f = common::fixture();

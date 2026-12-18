@@ -1,10 +1,3 @@
-//! FC-1: failure classes (`auth`, `transient`), the runner's login check,
-//! the narrower quota match, and accounts that recover on their own.
-//! Each test is named after AC8's case it covers. Everything runs on the
-//! fakes and a temporary THOTH_HOME; the agy error texts and Claude's OAuth
-//! text are recordings, the `overloaded`, codex disconnect and `auth_expired`
-//! texts are synthetic (see the fakes).
-
 mod common;
 
 use common::Fixture;
@@ -12,11 +5,8 @@ use rusqlite::params;
 use serde_json::{json, Value};
 use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
 
-// ---- copied from tests/antigravity.rs
-
 const MODEL: &str = "gemini-3.8-flash-low";
 
-/// `Fixture::add_agy_profile`: registers an antigravity profile.
 trait AgyFixture {
     fn add_agy_profile(&self, id: &str) -> std::path::PathBuf;
 }
@@ -91,8 +81,6 @@ fn run_row(f: &common::Fixture, run_id: &str) -> (String, Option<String>, Option
         .unwrap()
 }
 
-// ---- copied from tests/outcomes.rs
-
 fn run_status(f: &common::Fixture, run_id: &str) -> (String, Option<String>, Option<i64>, Option<String>) {
     let conn = f.state_conn();
     conn.query_row(
@@ -102,8 +90,6 @@ fn run_status(f: &common::Fixture, run_id: &str) -> (String, Option<String>, Opt
     )
     .unwrap()
 }
-
-// ---- copied from tests/live_quota.rs
 
 fn at(delta: Duration) -> String {
     (OffsetDateTime::now_utc() + delta).format(&Rfc3339).unwrap()
@@ -123,12 +109,9 @@ fn insert_detail(f: &Fixture, profile: &str, ts: &str, detail: &str) {
         .unwrap();
 }
 
-/// Writes one well-formed `live_quota` row straight into global.db.
 fn insert_reading(f: &Fixture, profile: &str, ts: &str, windows: Vec<Value>) {
     insert_detail(f, profile, ts, &json!({"source": "agy_usage", "windows": windows}).to_string());
 }
-
-// ---- copied from tests/usage_recommend.rs
 
 fn epoch(delta: Duration) -> i64 {
     (OffsetDateTime::now_utc() + delta).unix_timestamp()
@@ -157,8 +140,6 @@ fn candidate<'a>(value: &'a Value, id: &str) -> &'a Value {
         .unwrap()
 }
 
-// ---- this file's own helpers
-
 const GEMINI: &str = "Gemini Models";
 const GEMINI_DESCRIPTION: &str = "Models within this group: Gemini Flash, Gemini Pro";
 const OTHER: &str = "Claude and GPT models";
@@ -179,7 +160,6 @@ fn profile_status(f: &Fixture, id: &str) -> String {
         .unwrap()
 }
 
-/// Every quota event kind of the profile, in seq order.
 fn quota_kinds(f: &Fixture, id: &str) -> Vec<String> {
     let conn = f.global_conn();
     let mut stmt = conn
@@ -191,7 +171,6 @@ fn quota_kinds(f: &Fixture, id: &str) -> Vec<String> {
         .unwrap()
 }
 
-/// The detail of the profile's newest quota event of `kind`.
 fn newest_quota_detail(f: &Fixture, id: &str, kind: &str) -> Value {
     let detail: String = f
         .global_conn()
@@ -204,7 +183,6 @@ fn newest_quota_detail(f: &Fixture, id: &str, kind: &str) -> Value {
     serde_json::from_str(&detail).unwrap()
 }
 
-/// The detail of the run's newest event of `ty`.
 fn event_detail(f: &Fixture, run_id: &str, ty: &str) -> Value {
     let detail: String = f
         .state_conn()
@@ -217,7 +195,6 @@ fn event_detail(f: &Fixture, run_id: &str, ty: &str) -> Value {
     serde_json::from_str(&detail).unwrap()
 }
 
-/// Every event type of the run, in seq order.
 fn events_of_run(f: &Fixture, run_id: &str) -> Vec<String> {
     let conn = f.state_conn();
     let mut stmt = conn
@@ -242,7 +219,6 @@ fn status_human(f: &Fixture, task: &str) -> String {
     String::from_utf8(f.run_ok(c, "status")).unwrap()
 }
 
-/// `thoth recommend EXTRA --json`; the caller gives `--role`.
 fn recommend_json(f: &Fixture, extra: &[&str]) -> Value {
     let mut c = f.cmd();
     c.arg("recommend").args(extra).arg("--json");
@@ -297,8 +273,6 @@ fn resume(f: &Fixture, task: &str, run: &str) {
         .args(["resume", run, "--json"]);
     f.run_ok(c, "resume");
 }
-
-// ---- AC8
 
 #[test]
 fn an_overloaded_claude_error_is_a_transient_interruption_and_resumes() {
@@ -451,7 +425,6 @@ fn a_claude_run_whose_session_expired_is_an_auth_interruption_and_the_profile_is
             .args(["dispatch", &task, "--profile", "claude-b", "--model", "sonnet", "--effort", "medium", "--json"]);
         c
     };
-    // The marker does not exist yet, so dispatch's own auth check passes.
     let d: Value = serde_json::from_slice(&f.run_ok(dispatch(), "dispatch")).unwrap();
     let run = d["run_id"].as_str().unwrap().to_string();
     assert_eq!(f.wait_for(&task, "120s").1, "interrupted");
@@ -496,7 +469,6 @@ fn a_claude_run_whose_session_expired_is_an_auth_interruption_and_the_profile_is
         "{c}"
     );
 
-    // Still logged out: dispatch refuses and says how to log in again.
     let out = dispatch().output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -580,7 +552,6 @@ fn a_login_check_that_cannot_run_or_is_unclear_does_not_reclassify() {
     let check = event_detail(&f, &run, "status_change")["login_check"].clone();
     assert!(check.as_str().unwrap().starts_with("error:"), "{check}");
 
-    // agy: its own, not yet written marker, on another task.
     let cfg = f.add_agy_profile("agy-a");
     let (task2, _) = f.create_task(Fixture::SPEC);
     let mut c = agy_env(&f, &cfg, &task2, "auth_check_breaks");
@@ -615,12 +586,10 @@ fn a_named_dispatch_marks_a_recovered_profile_active_again() {
     assert_eq!(quota_kinds(&f, "claude-b").last().map(String::as_str), Some("window_reset"));
     let reset = newest_quota_detail(&f, "claude-b", "window_reset");
     assert_eq!(reset["source"], "auto", "{reset}");
-    // RJ-1: there is no automatic profile pick to tell apart any more
     assert!(reset.get("profile_auto").is_none(), "{reset}");
     assert_eq!(reset["run_id"], d["run_id"], "{reset}");
     assert_eq!(f.wait_for(&task, "120s").1, "in_review");
 
-    // The same, but the window has not reset yet: warned, still parked.
     let f2 = setup();
     f2.add_profile("claude-b");
     let (task2, _) = f2.create_task(Fixture::SPEC);
@@ -699,7 +668,6 @@ fn an_agy_quota_stop_parks_only_its_model_group() {
     assert_eq!(u["profiles"][0]["parked_group"], GEMINI, "{u}");
 
     let (task2, _) = f.create_task(Fixture::SPEC);
-    // AGY-1: a name that carries no level needs --effort like any other model
     let d2 = agy_dispatch_with(&f, &cfg, &task2, "ok", "claude-sonnet-4-6", &["--effort", "medium"]);
     assert!(!warnings_of(&d2).iter().any(|w| w.contains("rate_limited")), "{d2}");
     assert_eq!(f.wait_for(&task2, "120s").1, "in_review");
@@ -731,7 +699,6 @@ fn an_agy_quota_stop_without_a_usage_reading_parks_the_whole_profile() {
 #[test]
 fn profile_login_restores_a_logged_out_profile() {
     let f = setup();
-    // No login marker yet, so `auth status` says logged out until the login.
     f.add_profile("claude-b");
     f.global_conn()
         .execute("UPDATE profiles SET status='logged_out' WHERE profile_id='claude-b'", [])
@@ -765,11 +732,6 @@ fn status_human_lists_the_reason_and_the_next_step_once() {
     assert!(next[0].contains("quota used up on claude-b"), "{human}");
 }
 
-/// SMALL-17 (d): without `--model`, a profile parked for one quota group is
-/// not usable just because the best group of its reading is another one;
-/// naming a model of another group still makes it usable. Through the CLI
-/// only: the reading is the fake's default one (`Gemini Models` 25%, `Claude
-/// and GPT models` 0%), stored by `profile usage --refresh`.
 #[test]
 fn a_parked_agy_profile_without_a_model_is_not_eligible() {
     let f = setup();

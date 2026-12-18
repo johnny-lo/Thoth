@@ -1,7 +1,3 @@
-//! The language of human-facing output (setup scope U9): `THOTH_LANG=zh-TW`
-//! for Traditional Chinese, English otherwise. Every string a person reads
-//! lives in `MESSAGES`; `--json` output never depends on the language.
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lang {
     En,
@@ -9,15 +5,10 @@ pub enum Lang {
 }
 
 impl Lang {
-    /// The `THOTH_LANG` environment variable, then `language` in config.json,
-    /// then English. `zh-tw` or `zh_tw` in any letter case, surrounding blanks
-    /// ignored; anything else (unset, empty, plain `zh`) is English.
     pub fn from_env() -> Lang {
         Lang::parse(Some(&crate::commands::settings::effective("language")))
     }
 
-    /// `THOTH_LANG` alone (DEMO-1): for a command that reads no state
-    /// directory's settings, such as `thoth demo`.
     pub fn from_thoth_lang() -> Lang {
         Lang::parse(std::env::var("THOTH_LANG").ok().as_deref())
     }
@@ -30,10 +21,7 @@ impl Lang {
     }
 }
 
-/// (key, English, Traditional Chinese). `{0}`, `{1}`, ... are filled by
-/// `fill`. Shell commands are arguments, never part of a template.
 const MESSAGES: &[(&str, &str, &str)] = &[
-    // doctor: item labels
     ("doctor.label.state_dir", "Thoth state directory", "Thoth 狀態目錄"),
     ("doctor.label.cli_claude", "Claude Code CLI (claude)", "Claude Code 指令（claude）"),
     ("doctor.label.cli_codex", "Codex CLI (codex)", "Codex 指令（codex）"),
@@ -44,7 +32,6 @@ const MESSAGES: &[(&str, &str, &str)] = &[
     ("doctor.label.checks", "Checks", "檢查"),
     ("doctor.label.config", "Config file", "設定檔"),
     ("doctor.label.plugin", "Claude Code plugin", "Claude Code 插件"),
-    // doctor: state directory
     ("doctor.state_dir.ok_env", "{0} (from THOTH_HOME)", "{0}（由 THOTH_HOME 指定）"),
     ("doctor.state_dir.ok_default", "{0} (default location)", "{0}（預設位置）"),
     (
@@ -75,7 +62,6 @@ const MESSAGES: &[(&str, &str, &str)] = &[
     ("doctor.fix.persist_var", "Set THOTH_HOME to the same directory: {0}", "把 THOTH_HOME 設成同一個目錄：{0}"),
     ("doctor.fix.new_window", "Then open a new window.", "然後開一個新視窗。"),
     ("doctor.fix.shell_profile", "Put it in your shell profile.", "把它寫進 shell profile。"),
-    // doctor: CLIs
     ("doctor.cli.ok", "{0}", "{0}"),
     ("doctor.cli.not_run", "could not run {0}: {1}", "無法執行 {0}：{1}"),
     ("doctor.cli.exit", "{0} --version exited with {1}: {2}", "{0} --version 結束碼 {1}：{2}"),
@@ -85,7 +71,6 @@ const MESSAGES: &[(&str, &str, &str)] = &[
     ("doctor.fix.install_agy", "Install it from {0}", "從 {0} 安裝"),
     ("doctor.fix.install_agy_linux", "or: {0}", "或：{0}"),
     ("doctor.fix.rerun", "Then rerun thoth doctor.", "裝好後重跑 thoth doctor。"),
-    // doctor: profiles
     ("doctor.profiles.no_db", "no profiles registered (no global.db yet)", "還沒有登記任何帳號（還沒有 global.db）"),
     ("doctor.profiles.none", "no profiles registered", "還沒有登記任何帳號"),
     ("doctor.profiles.ok", "{0} registered", "已登記 {0} 個"),
@@ -101,13 +86,11 @@ const MESSAGES: &[(&str, &str, &str)] = &[
     ("doctor.profile.logged_out", "not logged in", "沒有登入"),
     ("doctor.profile.error", "cannot check the login: {0}", "無法確認登入狀態：{0}"),
     ("doctor.fix.login", "Log in: {0}", "登入：{0}"),
-    // doctor: repository
     ("doctor.repo.ok", "{0} is initialized", "{0} 已經 init"),
     ("doctor.repo.not_init", "{0} is not initialized", "{0} 還沒有 init"),
     ("doctor.repo.not_git", "{0} is not inside a git repository", "{0} 不在 git repo 裡"),
     ("doctor.repo.error", "cannot identify the repository: {0}", "無法辨識這個 repo：{0}"),
     ("doctor.fix.init", "Initialize it: {0}", "初始化：{0}"),
-    // doctor: checks
     ("doctor.checks.no_repo", "not in a git repository", "不在 git repo 裡"),
     ("doctor.checks.no_repo_id", "the repository could not be identified", "無法辨識這個 repo"),
     ("doctor.checks.not_init", "the repository is not initialized", "這個 repo 還沒有 init"),
@@ -130,7 +113,28 @@ const MESSAGES: &[(&str, &str, &str)] = &[
     ),
     ("doctor.fix.checks_pending", "Approve the pending checks in a terminal: {0}", "在終端機核准待核准的檢查：{0}"),
     ("doctor.fix.checks_none", "Add a check, for example: {0}", "加一條檢查，例如：{0}"),
-    // doctor: config.json
+    ("doctor.label.first_turn", "First model call", "第一次模型呼叫"),
+    ("doctor.first_turn.error", "cannot read the runs: {0}", "讀不到 run：{0}"),
+    (
+        "doctor.first_turn.none",
+        "no run in this repository has recorded its first model call yet (codex reports none)",
+        "這個 repo 還沒有 run 記下第一次模型呼叫（codex 不回報）",
+    ),
+    (
+        "doctor.first_turn.ok",
+        "every profile's newest first model call is at or under {0} tokens",
+        "每個帳號最近一次的第一次模型呼叫都不超過 {0} tokens",
+    ),
+    (
+        "doctor.first_turn.over",
+        "{0}: first model call carried {1} tokens of context (prompt {2} bytes), over {3}",
+        "{0}：第一次模型呼叫帶了 {1} tokens 的脈絡（提示 {2} bytes），超過 {3}",
+    ),
+    (
+        "doctor.fix.first_turn",
+        "Shrink the instruction files the harness loads from the repository before the prompt (CLAUDE.md for Claude Code, AGENTS.md for Codex, and what they import), or raise the threshold: {0}",
+        "縮小 harness 在提示之前從 repo 載入的指示檔（Claude Code 的 CLAUDE.md、Codex 的 AGENTS.md，以及它們匯入的檔），或調高門檻：{0}",
+    ),
     (
         "doctor.config.none",
         "{0} does not exist; every setting is at its default or comes from its environment variable",
@@ -164,7 +168,16 @@ const MESSAGES: &[(&str, &str, &str)] = &[
         "Create the folder (clone the records repository there), or change it: {0}",
         "建立這個資料夾（把紀錄的 repo clone 到那裡），或改設定：{0}",
     ),
-    // doctor: secrets.json (the two score API keys)
+    (
+        "doctor.config.review_standard_unusable",
+        "{0}; the setting {1} points at {2}, which cannot be used: {3}; no code review or fix confirm starts until it is repaired or the setting is unset",
+        "{0}；設定 {1} 指向 {2}，這個檔不能用：{3}；修好這個檔或取消設定之前，程式審查與修正確認都不會開始",
+    ),
+    (
+        "doctor.fix.review_standard",
+        "Repair the file {0} (UTF-8 text, at most 16384 bytes, not empty), point the setting at another file: {1}, or go back to the built-in standard: {2}",
+        "修好 {0}（UTF-8 文字、最多 16384 位元組、不是空的），或把設定指到別的檔：{1}，或改回內建的審查標準：{2}",
+    ),
     (
         "doctor.config.secrets_broken",
         "{0}; {1} cannot be used ({2}); the keys stored in it are ignored",
@@ -173,7 +186,6 @@ const MESSAGES: &[(&str, &str, &str)] = &[
     ("doctor.config.secrets_unknown", "{0}; {1} has unknown keys: {2}", "{0}；{1} 有不認得的鍵：{2}"),
     ("doctor.config.secrets_exposed", "{0}; {1} is readable by other users", "{0}；{1} 其他使用者也讀得到"),
     ("doctor.fix.secrets_private", "Make it readable by you only: {0}", "改成只有你讀得到：{0}"),
-    // doctor: plugin
     ("doctor.plugin.no_claude", "cannot run claude, see cli_claude", "無法執行 claude，見 cli_claude 那一項"),
     ("doctor.plugin.failed", "claude plugin list --json exited with {0}: {1}", "claude plugin list --json 結束碼 {0}：{1}"),
     (
@@ -192,10 +204,8 @@ const MESSAGES: &[(&str, &str, &str)] = &[
     ("doctor.fix.plugin_install", "Install it: {0}", "安裝：{0}"),
     ("doctor.fix.plugin_enable", "Enable it: {0}", "啟用：{0}"),
     ("doctor.fix.plugin_update", "Update it: {0}", "更新：{0}"),
-    // doctor: summary
     ("doctor.summary.ok", "Nothing needs fixing.", "沒有需要修的項目。"),
     ("doctor.summary.fail", "{0} item(s) need fixing.", "有 {0} 項要修。"),
-    // profile login
     (
         "login.open.claude",
         "Opening claude for {0} (config dir {1}). Log in there (type /login to switch accounts), then type /exit to come back here.",
@@ -281,7 +291,6 @@ const MESSAGES: &[(&str, &str, &str)] = &[
         "'{0}' differs from the registered profile {1} only in letter case; on Windows they would share one directory. Use {1}, or pick a clearly different id.",
         "'{0}' 和已登記的帳號 {1} 只差大小寫；在 Windows 上會共用同一個目錄。請用 {1}，或換一個明顯不同的名稱。",
     ),
-    // setup
     (
         "setup.refuse.in_run",
         "thoth setup refuses to run with THOTH_RUN_ID set: setting up is the human's job, not a worker's.",
@@ -370,9 +379,7 @@ const MESSAGES: &[(&str, &str, &str)] = &[
     ("setup.checks.path_pin_refused", "{0} was not approved: {1}", "{0} 沒有核准：{1}"),
     ("setup.yn", "[Y/n]", "[Y/n]"),
     ("setup.ny", "[y/N]", "[y/N]"),
-    // recommend: a cross-table cell without a fact (CROSS-1)
     ("recommend.no_data", "no data", "無資料"),
-    // demo (DEMO-1): the step lines, the commands' lead-ins, the refusals
     (
         "demo.intro",
         "Thoth demo: one whole round on this computer, played by a scripted worker and reviewer (no AI account, no network).",
@@ -446,7 +453,6 @@ const MESSAGES: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// The text of `key` in `lang`; the key itself when the table lacks it.
 pub fn text(lang: Lang, key: &str) -> &'static str {
     match MESSAGES.iter().find(|(k, _, _)| *k == key) {
         Some((_, en, zh)) => match lang {
@@ -457,14 +463,10 @@ pub fn text(lang: Lang, key: &str) -> &'static str {
     }
 }
 
-/// A missing key is a programming slip, not a reason to panic in front of the
-/// user; the table's own test keeps it from happening.
 fn leak_key(key: &str) -> &'static str {
     Box::leak(key.to_string().into_boxed_str())
 }
 
-/// `template` with `{0}`, `{1}`, ... replaced by `args` in one pass, so an
-/// argument that itself contains `{1}` is left alone.
 pub fn fill(template: &str, args: &[&str]) -> String {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
@@ -539,7 +541,6 @@ mod tests {
         }
     }
 
-    /// The positional placeholders a text uses, sorted, without repeats.
     fn placeholders(text: &str) -> Vec<usize> {
         let mut found: Vec<usize> = text
             .split('{')
@@ -551,8 +552,6 @@ mod tests {
         found
     }
 
-    /// DEMO-1 (AC4): every `thoth demo` line is in the table, and its two
-    /// texts use the same placeholders, numbered from 0 without a gap.
     #[test]
     fn lang_demo_entries_use_the_same_placeholders_in_both_languages() {
         for key in crate::commands::demo::MESSAGE_KEYS {

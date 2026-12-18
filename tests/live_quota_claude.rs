@@ -1,8 +1,3 @@
-//! E7: `profile usage --refresh` against fake-claude's `/usage` answer, the
-//! stored Claude `live_quota` readings, and how they merge with the run-event
-//! readings window by window. Each test is named `claude_live_...` after the
-//! case of the spec it covers.
-
 mod common;
 
 use common::Fixture;
@@ -35,19 +30,16 @@ fn enable(f: &Fixture) {
     f.cmd().args(["config", "set", "live-quota", "on"]).assert().success();
 }
 
-/// Where fake-claude appends one JSON line per launch.
 fn args_log(f: &Fixture) -> PathBuf {
     f.home_path().join("claude-args.log")
 }
 
-/// A `thoth` command whose claude launches (if any) are recorded in `args_log`.
 fn thoth(f: &Fixture) -> assert_cmd::Command {
     let mut c = f.cmd();
     c.env("FAKE_CLAUDE_ARGS_LOG", args_log(f));
     c
 }
 
-/// The `/usage` launches fake-claude recorded; none when it never ran.
 fn usage_launches(f: &Fixture) -> Vec<Value> {
     match fs::read_to_string(args_log(f)) {
         Ok(text) => text
@@ -59,25 +51,20 @@ fn usage_launches(f: &Fixture) -> Vec<Value> {
     }
 }
 
-/// `profile usage --refresh --json` after `env` adjusts the command. It must
-/// exit 0: a failed refresh is reported in `refresh`, not as an error.
 fn refresh_json(f: &Fixture, env: impl FnOnce(&mut assert_cmd::Command)) -> Value {
     let mut c = thoth(f);
     env(&mut c);
     parse(&c.args(["profile", "usage", "--refresh", "--json"]).assert().code(0).get_output().stdout)
 }
 
-/// `profile usage --json`, without `--refresh`.
 fn usage_json(f: &Fixture) -> Value {
     parse(&thoth(f).args(["profile", "usage", "--json"]).assert().code(0).get_output().stdout)
 }
 
-/// `recommend --role implementer --json`.
 fn recommend_json(f: &Fixture) -> Value {
     parse(&thoth(f).args(["recommend", "--role", "implementer", "--json"]).assert().code(0).get_output().stdout)
 }
 
-/// The element of `list` whose `profile_id` is `id`.
 fn entry<'a>(list: &'a Value, id: &str) -> &'a Value {
     list.as_array()
         .unwrap()
@@ -86,7 +73,6 @@ fn entry<'a>(list: &'a Value, id: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no {id} in {list}"))
 }
 
-/// The window named `name` of profile `id` in a `profile usage --json` output.
 fn window<'a>(usage: &'a Value, id: &str, name: &str) -> &'a Value {
     entry(&usage["profiles"], id)["windows"]
         .as_array()
@@ -96,7 +82,6 @@ fn window<'a>(usage: &'a Value, id: &str, name: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no window {name} in {usage}"))
 }
 
-/// Whether one of the candidate's reasons contains every needle.
 fn has_reason(candidate: &Value, needles: &[&str]) -> bool {
     candidate["reasons"]
         .as_array()
@@ -112,7 +97,6 @@ fn live_quota_rows(f: &Fixture) -> i64 {
         .unwrap()
 }
 
-/// The detail of the newest `live_quota` row, as text.
 fn newest_detail(f: &Fixture) -> String {
     f.global_conn()
         .query_row(
@@ -132,7 +116,6 @@ fn insert_detail(f: &Fixture, profile: &str, ts: &str, detail: &str) {
         .unwrap();
 }
 
-/// `claude-b` with live-quota on; its config dir.
 fn claude_ready() -> (Fixture, PathBuf) {
     let f = setup();
     let dir = f.add_profile("claude-b");
@@ -140,7 +123,6 @@ fn claude_ready() -> (Fixture, PathBuf) {
     (f, dir)
 }
 
-/// A successful local `/usage` answer whose usage_report has these rows.
 fn claude_answer(limits: Value) -> String {
     [
         json!({"type": "system", "subtype": "init"}),
@@ -153,25 +135,20 @@ fn claude_answer(limits: Value) -> String {
     .collect()
 }
 
-/// Where fake-claude records which credential variables it saw.
 fn env_log(f: &Fixture) -> PathBuf {
     f.home_path().join("claude-env.log")
 }
 
-/// Writes `text` as the answer fake-claude prints; its path.
 fn answer_file(f: &Fixture, text: &str) -> PathBuf {
     let path = f.home_path().join("claude-answer.jsonl");
     fs::write(&path, text).unwrap();
     path
 }
 
-/// Writes one Claude live reading straight into global.db.
 fn insert_claude_reading(f: &Fixture, profile: &str, ts: &str, windows: Value) {
     insert_detail(f, profile, ts, &json!({"source": "claude_usage", "windows": windows}).to_string());
 }
 
-/// A completed run of `profile` with one `rate_limit_warning` event at `ts`
-/// carrying `windows` (name, utilization 0-1, resets_at unix seconds).
 fn insert_warning(f: &Fixture, profile: &str, ts: &str, windows: Value) {
     let conn = f.state_conn();
     let run = format!("RUN-{profile}-{ts}");
@@ -187,7 +164,6 @@ fn insert_warning(f: &Fixture, profile: &str, ts: &str, windows: Value) {
     .unwrap();
 }
 
-/// Every file and directory under `dir`, recursively, relative to it.
 fn tree(dir: &Path) -> BTreeSet<String> {
     fn walk(root: &Path, dir: &Path, out: &mut BTreeSet<String>) {
         for e in fs::read_dir(dir).unwrap() {
@@ -320,11 +296,6 @@ fn claude_live_timeout_ends_claude_at_once() {
     let (f, _) = claude_ready();
     let marker = f.home_path().join("claude-finished.txt");
     let started_file = f.home_path().join("claude-hang-started.txt");
-    // The stand-in hangs for HANG_SECS, far past the 2 s timeout: the
-    // "ended at once" bound below is the timeout plus 10 s, under the
-    // HANG_SECS the stand-in would hang on its own, so a thoth that waited
-    // for the stand-in to finish on its own would still fail, while the few
-    // seconds kill_tree's confirmation and the exit take under load pass.
     const HANG_SECS: u64 = 14;
     let v = refresh_json(&f, |c| {
         c.env("FAKE_CLAUDE_USAGE", "hang")
@@ -334,8 +305,6 @@ fn claude_live_timeout_ends_claude_at_once() {
             .env("THOTH_LIVE_QUOTA_TIMEOUT_MS", "2000");
     });
     let returned = std::time::SystemTime::now();
-    // Timed from the moment the stand-in started answering, so thoth's and
-    // the stand-in's start-up time is not counted.
     assert!(started_file.exists(), "claude never started answering /usage");
     let started = fs::metadata(&started_file).unwrap().modified().unwrap();
     let since_start = returned.duration_since(started).unwrap_or_default();
@@ -346,8 +315,6 @@ fn claude_live_timeout_ends_claude_at_once() {
     );
     assert_eq!(refresh_of(&v)["status"], "failed", "{v}");
     assert_eq!(refresh_of(&v)["error"], "timed out", "{v}");
-    // Past the moment the stand-in would write the marker on its own
-    // (HANG_SECS after it started), plus a second.
     if let Ok(wait) = (started + std::time::Duration::from_secs(HANG_SECS + 1)).duration_since(std::time::SystemTime::now()) {
         std::thread::sleep(wait)
     }

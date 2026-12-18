@@ -1,30 +1,4 @@
-//! AUTO-1a: run a task to the end (docs/post-phase2/thoth-only-outlet-scope-2026-10-16.md, G3).
-//!
-//! `pipeline start` checks what the commander supplied (ordered implementer
-//! and reviewer lists, an attempt ceiling, time limits and one reason),
-//! records a pipeline and starts `thoth pipeline-run ID` in the background.
-//! That process walks dispatch, wait, the protected-change gate, verify,
-//! review start and the verdict by running ordinary thoth commands as
-//! children, and settles with a short conclusion: mergeable, out of attempts
-//! or in need of the commander's judgement.
-//!
-//! AUTO-1b continues instead of stopping: it walks the commander's ordered
-//! lists forward (never wrapping, never reordering or ranking), skips an
-//! entry that `recommend` calls ineligible or whose deciding quota window is
-//! at the commander's `--quota-threshold`, reworks a REJECT on the next
-//! implementer entry (folding findings into the spec only when the commander
-//! opted in with `--fold-on-reject`), hands an interrupted run over, resumes a
-//! crashed one once, retries one timeout at twice the limit and rotates
-//! reviewers. Facts it cannot read are logged and never hold an entry back;
-//! the launch commands' own checks stay authoritative.
-//!
-//! State: one `pipelines` row per pipeline in the repo's state.db (created on
-//! first use, so a repository initialised before this feature works as it
-//! is), the `pipeline_*` events, and a user-visible folder
-//! `THOTH_HOME/repos/REPO/pipelines/ID/` with `pipeline.log` and each step's
-//! output. Verify capacity is shared across repositories through
-//! `THOTH_HOME/verify-slots/slot-K.json`.
-
+use crate::commands::{hints, notices};
 use crate::config::Paths;
 use crate::db::pipelines::{self, Row};
 use crate::db::{self, state};
@@ -43,25 +17,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Set on every child command a pipeline runs: the pipeline it belongs to.
-/// With THOTH_RUN_ID unset, it lets that child past the ownership gate.
 pub const PIPELINE_ID_ENV: &str = "THOTH_PIPELINE_ID";
-/// The per-check deadline verify gets when `--verify-timeout` is left out.
 pub const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 120 * 60;
-/// How long a pipeline waits for a verify slot when `--verify-wait` is left out.
 pub const DEFAULT_VERIFY_WAIT_SECS: u64 = 2 * 3600;
-/// The heartbeat interval; status calls a pipeline stale after 15 s of silence.
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(2);
-/// Each `thoth wait --run` the pipeline runs is this short, so a stop
-/// request and a lost runner are noticed between them.
 const WAIT_POLL: &str = "2s";
-/// Test seams (no effect unless set): fail the background start, or fail
-/// the background process when it reaches the named step.
 const SPAWN_FAIL_SEAM: &str = "THOTH_TEST_PIPELINE_SPAWN_FAIL";
 const FAIL_AT_SEAM: &str = "THOTH_TEST_PIPELINE_FAIL_AT";
-/// AUTO-1b test seam: `recommend_exit` / `usage_exit` add an unknown flag to
-/// that preflight command (a real non-zero exit), `recommend_text` /
-/// `usage_text` drop its `--json` (stdout that is not JSON).
 const PREFLIGHT_SEAM: &str = "THOTH_TEST_PIPELINE_PREFLIGHT";
 
 fn preflight_seam(kind: &str, args: &mut Vec<String>) {
@@ -77,14 +39,19 @@ fn ensure_table(conn: &Connection) -> Result<()> {
     pipelines::ensure_table(conn)
 }
 
-/// Whether this state.db has the table; false for a repository that never
-/// started a pipeline (also when it is opened read-only).
 fn table_exists(conn: &Connection) -> bool {
     pipelines::table_exists(conn).unwrap_or(false)
 }
 
-/// One implementer or reviewer choice, exactly as the commander supplied it
-/// (the effort normalised to its lower-case level).
+pub fn fold_marker(review_id: &str, attempt: i64, pipeline_id: &str) -> String {
+    format!("REJECT {review_id} (attempt {attempt}), folded as-is by pipeline {pipeline_id}:")
+}
+
+pub fn fold_lines(findings_json: &str) -> Vec<String> {
+    let folded = crate::commands::dispatch::fold_findings(findings_json, &[]);
+    folded.unmet.into_iter().chain(folded.extra).chain(folded.advisory).collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Entry {
     pub profile: String,
@@ -111,41 +78,34 @@ pub struct Settings {
     pub verify_timeout_seconds: u64,
     pub verify_wait_seconds: u64,
     pub reason: String,
-    /// AUTO-1b: an entry whose deciding quota window is at least this
-    /// percent used is skipped; null when not given.
     #[serde(default)]
     pub quota_threshold: Option<i64>,
-    /// AUTO-1b: at important/high risk, append a REJECT's findings unchanged
-    /// to the spec's constraints instead of stopping for a rewrite.
     #[serde(default)]
     pub fold_on_reject: bool,
-    /// LIGHT-1: where each list came from, `flag` or `default` (a stored
-    /// default list); a pipeline recorded before LIGHT-1 reads as `flag`.
     #[serde(default = "flag_source")]
     pub implementers_source: String,
     #[serde(default = "flag_source")]
     pub reviewers_source: String,
-    /// LIGHT-1: the stored default list used (its reason and set_at), null
-    /// for a list from its flag.
     #[serde(default)]
     pub implementers_default: Option<DefaultUsed>,
     #[serde(default)]
     pub reviewers_default: Option<DefaultUsed>,
+    #[serde(default)]
+    pub spec_reviewers: Vec<Entry>,
+    #[serde(default)]
+    pub spec_authors: Vec<Entry>,
 }
 
 fn flag_source() -> String {
     "flag".to_string()
 }
 
-/// LIGHT-1: which stored default list a pipeline used.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DefaultUsed {
     pub reason: String,
     pub set_at: String,
 }
 
-/// LIGHT-1: the four settings keys a pipeline recorded before LIGHT-1 lacks,
-/// filled in as both lists from their flags.
 fn with_sources(settings: &Value) -> Value {
     let mut s = settings.clone();
     if let Some(o) = s.as_object_mut() {
@@ -159,11 +119,20 @@ fn with_sources(settings: &Value) -> Value {
     s
 }
 
+fn settings_view(settings: &Value) -> Value {
+    let mut s = with_sources(settings);
+    if let Some(o) = s.as_object_mut() {
+        for k in ["spec_reviewers", "spec_authors"] {
+            o.entry(k).or_insert_with(|| json!([]));
+        }
+    }
+    s
+}
+
 fn get_row(conn: &Connection, id: &str) -> Result<Option<Row>> {
     pipelines::get(conn, id)
 }
 
-/// The task's newest pipeline (ids are ULIDs, so they sort by start time).
 fn latest_for_task(conn: &Connection, task_id: &str) -> Result<Option<Row>> {
     if !table_exists(conn) {
         return Ok(None);
@@ -177,8 +146,6 @@ fn running_for_task(conn: &Connection, task_id: &str) -> Result<Vec<Row>> {
     }
     pipelines::running_for_task(conn, task_id)
 }
-
-// --- liveness -------------------------------------------------------------------
 
 fn stem(s: &str) -> String {
     let name = Path::new(s.trim())
@@ -195,46 +162,39 @@ fn thoth_stem() -> String {
         .unwrap_or_else(|_| "thoth".to_string())
 }
 
-/// Whether `pid` is a live process running this thoth executable's image. A
-/// pid the OS handed to another program counts as gone; a listing that
-/// cannot be read counts as alive, so nothing is taken over on a guess.
-fn live_thoth(pid: i64) -> bool {
+fn live_thoth(pid: i64, image_name: ImageName) -> bool {
     let Ok(pid) = u32::try_from(pid) else { return false };
     if pid == 0 {
         return false;
     }
-    match crate::process::image_name(pid) {
+    match image_name(pid) {
         Ok(Some(name)) => stem(&name) == thoth_stem(),
         Ok(None) => false,
         Err(_) => true,
     }
 }
 
-/// Whether a recorded pid (a pipeline's, a slot owner's) still names the
-/// process recorded for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Holder {
     Alive,
-    /// No process at the pid, or (no start recorded) another program there.
     Gone,
-    /// CANCEL-1: the process at the pid has another start than the recorded one.
     Reused,
 }
 
-/// CANCEL-1: `pid` recorded with `start` (`process::start`) names its
-/// process only while the process holding `pid` has that start. A pid
-/// recorded without a start (an older thoth's record, a start naming another
-/// pid or not parsing), or one whose holder's start cannot be read, keeps
-/// the rule from before: alive while it runs this thoth's image or cannot be
-/// asked about (`live_thoth`).
 fn holder(pid: i64, start: Option<&str>) -> Holder {
+    holder_by(pid, start, crate::process::image_name)
+}
+
+type ImageName = fn(u32) -> Result<Option<String>>;
+
+fn holder_by(pid: i64, start: Option<&str>, image_name: ImageName) -> Holder {
     use crate::process::start::Verdict;
     match crate::process::start::judge_stored(pid, start) {
         Verdict::Same(_) => Holder::Alive,
         Verdict::Gone => Holder::Gone,
         Verdict::Other => Holder::Reused,
         Verdict::NoRecord | Verdict::Unreadable => {
-            if live_thoth(pid) {
+            if live_thoth(pid, image_name) {
                 Holder::Alive
             } else {
                 Holder::Gone
@@ -243,10 +203,11 @@ fn holder(pid: i64, start: Option<&str>) -> Holder {
     }
 }
 
-/// `Some` when the pipeline is stale - running, a heartbeat older than 15 s
-/// (as `status` judges runs) and its pid no longer naming its process -
-/// saying how its pid was found.
 fn stale_holder(conn: &Connection, row: &Row, now: &str) -> Option<Holder> {
+    stale_holder_by(conn, row, now, crate::process::image_name)
+}
+
+fn stale_holder_by(conn: &Connection, row: &Row, now: &str, image_name: ImageName) -> Option<Holder> {
     if row.status != "running"
         || !crate::commands::status::heartbeat_is_stale(now, row.heartbeat_at.as_deref(), "running")
     {
@@ -254,8 +215,11 @@ fn stale_holder(conn: &Connection, row: &Row, now: &str) -> Option<Holder> {
     }
     let found = match row.pid {
         None => Holder::Gone,
-        // a start that cannot be read from the table reads as none
-        Some(pid) => holder(pid, crate::db::starts::pipeline_start(conn, &row.id).ok().flatten().as_deref()),
+        Some(pid) => holder_by(
+            pid,
+            crate::db::starts::pipeline_start(conn, &row.id).ok().flatten().as_deref(),
+            image_name,
+        ),
     };
     (found != Holder::Alive).then_some(found)
 }
@@ -264,19 +228,89 @@ fn is_stale(conn: &Connection, row: &Row, now: &str) -> bool {
     stale_holder(conn, row, now).is_some()
 }
 
-// --- the stop record -------------------------------------------------------------------
+pub(crate) fn stale_next(conn: &Connection, row: &Row, now: &str) -> Option<Vec<String>> {
+    stale_holder(conn, row, now).map(|found| stale_stop(row, found).next)
+}
+
+macro_rules! stop_reasons {
+    ($($member:ident => $name:literal,)*) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum StopReason {
+            $($member,)*
+        }
+
+        impl StopReason {
+            pub const ALL: &'static [StopReason] = &[$(StopReason::$member,)*];
+
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(StopReason::$member => $name,)*
+                }
+            }
+        }
+    };
+}
+
+stop_reasons! {
+    Pass => "pass",
+    MergeTargetUnavailable => "merge_target_unavailable",
+    ReviewUnverified => "review_unverified",
+    ReviewInterrupted => "review_interrupted",
+    ReviewStartRefused => "review_start_refused",
+    NeedsFixConfirmation => "needs_fix_confirmation",
+    NeedsApproval => "needs_approval",
+    ProtectedUnreadable => "protected_unreadable",
+    VerifyBlocked => "verify_blocked",
+    VerifyFailed => "verify_failed",
+    VerifyWaitTimeout => "verify_wait_timeout",
+    DispatchRefused => "dispatch_refused",
+    RunInterrupted => "run_interrupted",
+    RunFailed => "run_failed",
+    RunnerLost => "runner_lost",
+    UnverifiedTwice => "unverified_twice",
+    TaskCancelled => "task_cancelled",
+    AttemptsExhausted => "attempts_exhausted",
+    Stopped => "stopped",
+    Stale => "stale",
+    SpawnFailed => "spawn_failed",
+    Error => "error",
+    ImplementersExhausted => "implementers_exhausted",
+    ReviewersExhausted => "reviewers_exhausted",
+    RepeatedReject => "repeated_reject",
+    SpecRewriteNeeded => "spec_rewrite_needed",
+    Stuck => "stuck",
+    ProcessRejectRepeated => "process_reject_repeated",
+    ReopenRefused => "reopen_refused",
+    FixIncomplete => "fix_incomplete",
+    SpecRevise => "spec_revise",
+    SpecReviewStalled => "spec_review_stalled",
+    SpecReviewersExhausted => "spec_reviewers_exhausted",
+    ReviewDeferred => "review_deferred",
+}
+
+impl StopReason {
+    pub fn parse(name: &str) -> Option<StopReason> {
+        StopReason::ALL.iter().copied().find(|r| r.as_str() == name)
+    }
+}
+
+impl std::fmt::Display for StopReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 #[derive(Debug, Clone)]
 struct Stop {
-    reason: String,
+    reason: StopReason,
     summary: String,
     next: Vec<String>,
     evidence: Value,
 }
 
 impl Stop {
-    fn new(reason: &str, summary: impl Into<String>) -> Stop {
-        Stop { reason: reason.to_string(), summary: summary.into(), next: Vec::new(), evidence: json!({}) }
+    fn new(reason: StopReason, summary: impl Into<String>) -> Stop {
+        Stop { reason, summary: summary.into(), next: Vec::new(), evidence: json!({}) }
     }
     fn next(mut self, n: impl Into<String>) -> Stop {
         self.next.push(n.into());
@@ -287,7 +321,7 @@ impl Stop {
         self
     }
     fn json(&self) -> Value {
-        json!({"reason": self.reason, "summary": self.summary, "next": self.next, "evidence": self.evidence})
+        json!({"reason": self.reason.as_str(), "summary": self.summary, "next": self.next, "evidence": self.evidence})
     }
 }
 
@@ -307,12 +341,23 @@ fn step_details(conn: &Connection, task_id: &str, pipeline_id: &str) -> Result<V
         .collect())
 }
 
-/// Settles a running pipeline as `stopped` with `stop`, and writes its one
-/// `pipeline_stopped` event. False when it had already settled.
-fn settle_in(conn: &Connection, row: &Row, stop: &Stop, masker: &Masker) -> Result<bool> {
+fn settle_in(
+    conn: &Connection,
+    row: &Row,
+    stop: &Stop,
+    masker: &Masker,
+    repo: &notices::Repo,
+    changes: &mut notices::Changes,
+) -> Result<bool> {
     let now = ids::now_rfc3339();
+    let reason = stop.reason.as_str();
+    let waits_on = notices::waits_on(reason);
+    let what = (waits_on != notices::NOBODY).then(|| notices::what(reason, &row.task_id, &stop.evidence));
     let mut stop_json = stop.json();
+    stop_json["waits_on"] = json!(waits_on);
+    stop_json["what"] = json!(what);
     masker.mask_value(&mut stop_json);
+    stop_json["reason"] = json!(reason);
     let n = pipelines::settle_running(conn, &now, &stop_json.to_string(), &row.id)?;
     if n == 0 {
         return Ok(false);
@@ -338,9 +383,28 @@ fn settle_in(conn: &Connection, row: &Row, stop: &Stop, masker: &Masker) -> Resu
                 "implementer_index": row.implementer_index,
                 "reviewer_index": row.reviewer_index,
                 "attempts_used": attempts_used(conn, &row.task_id),
+                "waits_on": waits_on,
             }),
         },
     )?;
+    if let Some(what) = stop_json["what"].as_str() {
+        let next_commands = crate::commands::hints::stop_hints(conn, &row.task_id, Some(&row.id), &stop_json).commands;
+        let notice = json!({
+            "notice_id": row.id,
+            "task_id": row.task_id,
+            "pipeline_id": row.id,
+            "repo": repo.root,
+            "repo_id": repo.repo_id,
+            "waits_on": waits_on,
+            "what": what,
+            "stop_reason": stop_json["reason"],
+            "next": stop_json["next"],
+            "opened_at": now,
+            "headline": notices::headline(&row.task_id, waits_on, what),
+            "next_commands": next_commands,
+        });
+        notices::open(conn, changes, &notice, masker)?;
+    }
     append_log(
         Path::new(&row.dir),
         &format!("stopped: {} - {}", stop.reason, stop.summary),
@@ -349,15 +413,16 @@ fn settle_in(conn: &Connection, row: &Row, stop: &Stop, masker: &Masker) -> Resu
     Ok(true)
 }
 
-fn settle(conn: &Connection, row: &Row, stop: &Stop, masker: &Masker) -> Result<bool> {
+fn settle(conn: &Connection, row: &Row, stop: &Stop, masker: &Masker, repo: &notices::Repo) -> Result<bool> {
     let tx = db::write_tx(conn)?;
-    let done = settle_in(&tx, row, stop, masker)?;
+    let mut changes = notices::Changes::new(&repo.home);
+    notices::repair(&tx, repo, masker);
+    let done = settle_in(&tx, row, stop, masker, repo, &mut changes)?;
     tx.commit()?;
+    changes.committed();
     Ok(done)
 }
 
-/// The stop of a stale pipeline; `found` is how its pid was found
-/// (`stale_holder`).
 fn stale_stop(row: &Row, found: Holder) -> Stop {
     let pid = row.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into());
     let at_pid = if found == Holder::Reused {
@@ -366,7 +431,7 @@ fn stale_stop(row: &Row, found: Holder) -> Stop {
         format!("no thoth process at pid {pid}")
     };
     Stop::new(
-        "stale",
+        StopReason::Stale,
         format!(
             "pipeline {} stopped answering: last heartbeat {} and {at_pid}; it is recorded as \
              stopped. No worker was cancelled.",
@@ -379,13 +444,13 @@ fn stale_stop(row: &Row, found: Holder) -> Stop {
     .evidence(json!({"pipeline_pid": row.pid, "heartbeat_at": row.heartbeat_at}))
 }
 
-// --- start ---------------------------------------------------------------------
-
 #[derive(Clone, Copy)]
 pub struct StartArgs<'a> {
     pub task: &'a str,
     pub implementers: &'a [String],
     pub reviewers: &'a [String],
+    pub spec_reviewers: &'a [String],
+    pub spec_authors: &'a [String],
     pub max_attempts: Option<&'a str>,
     pub timeout: Option<&'a str>,
     pub review_timeout: Option<&'a str>,
@@ -397,11 +462,8 @@ pub struct StartArgs<'a> {
     pub json: bool,
 }
 
-/// The task statuses `pipeline start` continues from (AUTO-1b added the
-/// last four).
 pub const ENTRY_STATES: [&str; 6] = ["queued", "in_review", "reject", "unverified", "interrupted", "failed"];
 
-/// `--quota-threshold N`: a whole number from 1 to 100.
 fn quota_threshold(value: Option<&str>) -> Result<Option<i64>> {
     let Some(text) = value else { return Ok(None) };
     match text.trim().parse::<i64>() {
@@ -419,11 +481,6 @@ fn duration(flag: &str, value: Option<&str>) -> Result<Option<u64>> {
     }
 }
 
-/// Checks one `PROFILE:MODEL[:EFFORT]` entry; reads only. The inner error is
-/// why the entry fails (the text after `invalid --FLAG entry K of L ('E'): `);
-/// the outer one is a database error. Without a profile database
-/// (`gconn` None) every profile is unknown. `home` is the state directory,
-/// where a demo profile may run only when `thoth demo` made it (DEMO-1).
 pub(crate) fn check_entry(
     gconn: Option<&Connection>,
     home: &Path,
@@ -476,7 +533,6 @@ pub(crate) fn check_entry(
     Ok(Ok(Entry { profile: profile_id.to_string(), model: model.to_string(), effort }))
 }
 
-/// Checks one flag entry: `invalid FLAG entry K of L ('ENTRY'): WHY`.
 pub(crate) fn parse_entry(
     gconn: Option<&Connection>,
     home: &Path,
@@ -488,8 +544,6 @@ pub(crate) fn parse_entry(
     check_entry(gconn, home, raw)?.map_err(|why| anyhow!("invalid {flag} entry {pos} of {total} ('{raw}'): {why}"))
 }
 
-/// LIGHT-1: checks one entry of a stored default list again at start; one
-/// that no longer passes refuses the start (nothing is skipped).
 fn parse_stored_entry(gconn: &Connection, home: &Path, flag: &str, pos: usize, total: usize, e: &Entry) -> Result<Entry> {
     let raw = e.text();
     check_entry(Some(gconn), home, &raw)?.map_err(|why| {
@@ -501,7 +555,6 @@ fn parse_stored_entry(gconn: &Connection, home: &Path, flag: &str, pos: usize, t
     })
 }
 
-/// The flag values `pipeline start` checks first, in its order.
 struct Flags {
     reason: String,
     timeout: Option<u64>,
@@ -514,7 +567,6 @@ struct Flags {
 
 type Stored = Option<crate::commands::pipeline_defaults::StoredList>;
 
-/// `pipeline start`'s argument checks, in its order (after THOTH_RUN_ID).
 fn check_flags(a: &StartArgs<'_>) -> Result<Flags> {
     let reason = match a.reason.map(str::trim) {
         Some(r) if !r.is_empty() => r.to_string(),
@@ -538,11 +590,7 @@ fn check_flags(a: &StartArgs<'_>) -> Result<Flags> {
     Ok(Flags { reason, timeout, review_timeout, verify_timeout, verify_wait, max_attempts, quota_threshold })
 }
 
-/// LIGHT-1: the stored default list for each list flag left out, and the
-/// refusal of a list that is neither given nor stored.
 fn stored_lists(paths: &Paths, a: &StartArgs<'_>) -> Result<(Stored, Stored)> {
-    // LIGHT-1: a list whose flag is left out comes from the stored default;
-    // the file is read only then, so with both flags it changes nothing.
     let stored = if a.implementers.is_empty() || a.reviewers.is_empty() {
         crate::commands::pipeline_defaults::read(paths)?
     } else {
@@ -575,9 +623,6 @@ fn stored_lists(paths: &Paths, a: &StartArgs<'_>) -> Result<(Stored, Stored)> {
     Ok((impl_default, rev_default))
 }
 
-/// LIGHT-1: only low and normal risk take the light path; important and
-/// high risk tasks take the heavy path, where the commander chooses both
-/// lists for the task in hand. `subject` is `task ID` or `spec FILE`.
 fn risk_rule(subject: &str, risk: &str, impl_default: &Stored, rev_default: &Stored) -> Result<()> {
     if matches!(risk, "low" | "normal") {
         return Ok(());
@@ -602,8 +647,6 @@ fn risk_rule(subject: &str, risk: &str, impl_default: &Stored, rev_default: &Sto
     Ok(())
 }
 
-/// Both lists checked entry by entry: the flags as given, or the stored
-/// default as stored. Nothing is picked, ranked or reordered.
 fn entries_of(
     gconn: &Connection,
     home: &Path,
@@ -640,8 +683,24 @@ fn entries_of(
     Ok((implementers, reviewers))
 }
 
-/// What `pipeline start` printed: its `--json` document, human line and
-/// warnings.
+fn entry_list_text(list: &[Entry]) -> String {
+    if list.is_empty() {
+        "none".to_string()
+    } else {
+        list.iter().map(Entry::text).collect::<Vec<_>>().join(", ")
+    }
+}
+
+fn spec_entries_of(gconn: &Connection, home: &Path, a: &StartArgs<'_>) -> Result<(Vec<Entry>, Vec<Entry>)> {
+    let parse = |flag: &str, list: &[String]| -> Result<Vec<Entry>> {
+        list.iter()
+            .enumerate()
+            .map(|(i, raw)| parse_entry(Some(gconn), home, flag, i + 1, list.len(), raw))
+            .collect()
+    };
+    Ok((parse("--spec-reviewer", a.spec_reviewers)?, parse("--spec-author", a.spec_authors)?))
+}
+
 pub(crate) struct Started {
     pub(crate) pipeline_id: String,
     pub(crate) doc: Value,
@@ -649,8 +708,6 @@ pub(crate) struct Started {
     pub(crate) warnings: Vec<String>,
 }
 
-/// Why a start did not complete: refused before the pipeline was recorded
-/// (nothing written), or failed after its row and `pipeline_started` exist.
 pub(crate) enum StartFailure {
     Refused(anyhow::Error),
     Recorded { pipeline_id: String, error: anyhow::Error },
@@ -678,21 +735,17 @@ pub fn start(paths: &Paths, cwd: &Path, a: StartArgs<'_>) -> Result<i32> {
     Ok(0)
 }
 
-/// Everything `pipeline start` does after its THOTH_RUN_ID check, without
-/// printing.
 pub(crate) fn start_quiet(paths: &Paths, cwd: &Path, a: &StartArgs<'_>) -> std::result::Result<Started, StartFailure> {
     let p = prepare_start(paths, cwd, a).map_err(StartFailure::Refused)?;
-    record_start(&p).map_err(StartFailure::Refused)?;
-    launch_start(&p).map_err(|error| StartFailure::Recorded { pipeline_id: p.id.clone(), error })
+    let watch_since = record_start(&p).map_err(StartFailure::Refused)?;
+    launch_start(&p, watch_since).map_err(|error| StartFailure::Recorded { pipeline_id: p.id.clone(), error })
 }
 
-/// A start that passed every refusal, ready to be recorded.
 struct Prepared {
     root: PathBuf,
     conn: Connection,
     task_id: String,
     entry_status: String,
-    /// Each stale running pipeline, with how its pid was found.
     stale_olds: Vec<(Row, Holder)>,
     settings: Settings,
     settings_json: Value,
@@ -705,6 +758,18 @@ struct Prepared {
     impl_from_default: bool,
     rev_from_default: bool,
     max_attempts: i64,
+    notice_repo: notices::Repo,
+    path_advisory: Vec<String>,
+}
+
+fn path_advisory(paths: &Paths, repo_id: &str, conn: &Connection, task: &state::Task) -> Vec<String> {
+    let Ok(newest) = state::max_attempt(conn, &task.task_id) else {
+        return Vec::new();
+    };
+    let from_reject = task.status == crate::model::TaskStatus::Reject.as_str();
+    let attempt = crate::commands::dispatch::next_attempt(newest, from_reject);
+    let checkout = crate::worktree::worktree_path(paths, repo_id, &task.task_id, attempt);
+    crate::checks::launch_path::advisory(conn, &paths.home, &task.spec, &checkout)
 }
 
 fn prepare_start(paths: &Paths, cwd: &Path, a: &StartArgs<'_>) -> Result<Prepared> {
@@ -723,9 +788,6 @@ fn prepare_start(paths: &Paths, cwd: &Path, a: &StartArgs<'_>) -> Result<Prepare
              is in_review"
         );
     }
-    // A live pipeline is named before the task's own state: while one runs,
-    // the task is often `running`. A stale one is settled further down, once
-    // every refusal has passed.
     let now = ids::now_rfc3339();
     let mut stale_olds = Vec::new();
     for old in running_for_task(&conn, &task_id)? {
@@ -750,6 +812,7 @@ fn prepare_start(paths: &Paths, cwd: &Path, a: &StartArgs<'_>) -> Result<Prepare
     risk_rule(&format!("task {task_id}"), &task.risk, &impl_default, &rev_default)?;
     let gconn = db::open_global(paths)?;
     let (implementers, reviewers) = entries_of(&gconn, &paths.home, a, &impl_default, &rev_default)?;
+    let (spec_reviewers, spec_authors) = spec_entries_of(&gconn, &paths.home, a)?;
     let max_attempts = match max_attempts {
         Some(n) => n,
         None => state::get_task_attempt_cap(&conn, &task_id)?,
@@ -775,6 +838,8 @@ fn prepare_start(paths: &Paths, cwd: &Path, a: &StartArgs<'_>) -> Result<Prepare
         reason: masker.mask_text(&reason).0,
         quota_threshold,
         fold_on_reject: a.fold_on_reject,
+        spec_reviewers,
+        spec_authors,
     };
     let settings_json = serde_json::to_value(&settings)?;
     let require_reason = crate::commands::settings::require_reason(&paths.home);
@@ -797,7 +862,11 @@ fn prepare_start(paths: &Paths, cwd: &Path, a: &StartArgs<'_>) -> Result<Prepare
         implementer_index: 0,
         reviewer_index: 0,
     };
+    let notice_repo = notices::Repo::new(&paths.home, &repo_id, &root);
+    let path_advisory = path_advisory(paths, &repo_id, &conn, &task);
     Ok(Prepared {
+        notice_repo,
+        path_advisory,
         root,
         conn,
         task_id,
@@ -817,11 +886,11 @@ fn prepare_start(paths: &Paths, cwd: &Path, a: &StartArgs<'_>) -> Result<Prepare
     })
 }
 
-/// The pipeline row and its `pipeline_started` event, in one transaction: a
-/// refusal or an error here leaves nothing recorded.
-fn record_start(p: &Prepared) -> Result<()> {
-    let Prepared { conn, task_id, stale_olds, settings, settings_json, id, row, now, masker, .. } = p;
+fn record_start(p: &Prepared) -> Result<i64> {
+    let Prepared { conn, task_id, stale_olds, settings, settings_json, id, row, now, masker, notice_repo, .. } = p;
     let tx = db::write_tx(conn)?;
+    let mut changes = notices::Changes::new(&notice_repo.home);
+    notices::repair(&tx, notice_repo, masker);
     for old in running_for_task(&tx, task_id)? {
         if !stale_olds.iter().any(|(s, _)| s.id == old.id) {
             bail!(
@@ -832,11 +901,17 @@ fn record_start(p: &Prepared) -> Result<()> {
             );
         }
     }
-    for (old, found) in stale_olds {
-        settle_in(&tx, old, &stale_stop(old, *found), masker)?;
+    if let Some(task) = state::get_task(&tx, task_id)? {
+        if let Some(why) = crate::batch_review::refusal(&tx, &task)? {
+            bail!("refusing to start a pipeline: {why}");
+        }
     }
+    for (old, found) in stale_olds {
+        settle_in(&tx, old, &stale_stop(old, *found), masker, notice_repo, &mut changes)?;
+    }
+    notices::close_task(&tx, &mut changes, task_id, &format!("pipeline {id} started for task {task_id}"))?;
     pipelines::insert_running(&tx, id, task_id, &settings_json.to_string(), now, &row.dir)?;
-    state::append_event(
+    let seq = state::append_event(
         &tx,
         &state::NewEvent {
             task_id: Some(task_id.clone()),
@@ -854,26 +929,27 @@ fn record_start(p: &Prepared) -> Result<()> {
         },
     )?;
     tx.commit()?;
-    Ok(())
+    changes.committed();
+    Ok(seq)
 }
 
-/// After the pipeline is recorded: its folder, its log and its background
-/// process. An error here leaves the recorded pipeline behind.
-fn launch_start(p: &Prepared) -> Result<Started> {
+fn launch_start(p: &Prepared, watch_since: i64) -> Result<Started> {
     let Prepared { root, conn, task_id, settings, settings_json, id, dir, row, masker, max_attempts, .. } = p;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     append_log(
         dir,
         &format!(
             "started for task {task_id} ({}); implementers {}{}; reviewers {}{}; max attempts {max_attempts}; \
-             quota threshold {}; fold on reject {}",
+             quota threshold {}; fold on reject {}; spec reviewers {}; spec authors {}",
             p.entry_status,
             settings.implementers.iter().map(Entry::text).collect::<Vec<_>>().join(", "),
             if p.impl_from_default { " (stored default)" } else { "" },
             settings.reviewers.iter().map(Entry::text).collect::<Vec<_>>().join(", "),
             if p.rev_from_default { " (stored default)" } else { "" },
             settings.quota_threshold.map(|t| format!("{t}%")).unwrap_or_else(|| "none".into()),
-            settings.fold_on_reject
+            settings.fold_on_reject,
+            entry_list_text(&settings.spec_reviewers),
+            entry_list_text(&settings.spec_authors)
         ),
         masker,
     );
@@ -882,25 +958,22 @@ fn launch_start(p: &Prepared) -> Result<Started> {
         Ok(started) => started,
         Err(e) => {
             let stop = Stop::new(
-                "spawn_failed",
+                StopReason::SpawnFailed,
                 format!("the pipeline's background process could not be started: {e:#}"),
             )
             .next(format!("thoth pipeline start {task_id} --implementer ... --reviewer ... --reason TEXT"))
             .evidence(json!({"dir": row.dir}));
-            settle(conn, row, &stop, masker)?;
+            settle(conn, row, &stop, masker, &p.notice_repo)?;
             bail!(
                 "could not start the background process of pipeline {id}: {e:#}; it is recorded as \
                  stopped (spawn_failed)"
             );
         }
     };
-    // CANCEL-1: the pid and its start in one write.
     crate::db::starts::set_pipeline_pid(conn, pid as i64, start.as_deref(), id)?;
 
-    // AUTO-1b: every entry of both lists is used in order, so AUTO-1a's
-    // "only the first entry" warning is gone; the key stays for later notes.
-    let warnings: Vec<String> = Vec::new();
-    let v = json!({
+    let warnings = p.path_advisory.clone();
+    let mut v = json!({
         "ok": true,
         "pipeline_id": id,
         "task_id": task_id,
@@ -909,7 +982,13 @@ fn launch_start(p: &Prepared) -> Result<Started> {
         "settings": settings_json,
         "pipeline_pid": pid,
         "warnings": warnings,
+        "watch_since": watch_since,
     });
+    hints::attach(
+        &mut v,
+        &format!("Pipeline {id} started for task {task_id}; the commander watches it until it stops."),
+        vec![hints::watch(Some(task_id), watch_since)],
+    );
     Ok(Started {
         pipeline_id: id.clone(),
         doc: v,
@@ -920,8 +999,6 @@ fn launch_start(p: &Prepared) -> Result<Started> {
     })
 }
 
-/// The background process's pid and (CANCEL-1) the text of its start, read
-/// by this process right after starting it (`None` when it could not be read).
 fn spawn_background(root: &Path, id: &str) -> Result<(u32, Option<String>)> {
     if std::env::var_os(SPAWN_FAIL_SEAM).is_some() {
         bail!("{SPAWN_FAIL_SEAM} is set (test seam)");
@@ -934,8 +1011,6 @@ fn spawn_background(root: &Path, id: &str) -> Result<(u32, Option<String>)> {
     )?;
     Ok((pid, crate::process::start::record_text(crate::process::start::Kind::Pipeline, start)))
 }
-
-// --- show, stop, status ------------------------------------------------------------
 
 fn step_view(d: &Value) -> Value {
     json!({
@@ -956,7 +1031,6 @@ fn step_view(d: &Value) -> Value {
     })
 }
 
-/// AC9: the highest attempt of any run of the task (0 without a run).
 fn attempts_used(conn: &Connection, task_id: &str) -> i64 {
     state::max_attempt(conn, task_id).ok().flatten().unwrap_or(0)
 }
@@ -964,16 +1038,19 @@ fn attempts_used(conn: &Connection, task_id: &str) -> i64 {
 fn show_doc(conn: &Connection, row: &Row, now: &str) -> Result<Value> {
     let task_status = state::get_task(conn, &row.task_id)?.map(|t| t.status);
     let steps: Vec<Value> = step_details(conn, &row.task_id, &row.id)?.iter().map(step_view).collect();
-    Ok(json!({
+    let stale = stale_next(conn, row, now);
+    let stale_now = stale.is_some();
+    let h = hints::of_pipeline(conn, row, stale);
+    let mut doc = json!({
         "ok": true,
         "pipeline_id": row.id,
         "task_id": row.task_id,
         "task_status": task_status,
         "status": row.status,
         "step": row.step,
-        "stale": is_stale(conn, row, now),
+        "stale": stale_now,
         "stop_requested": row.stop_requested,
-        "settings": with_sources(&row.settings),
+        "settings": settings_view(&row.settings),
         "implementer_index": row.implementer_index,
         "reviewer_index": row.reviewer_index,
         "attempts_used": attempts_used(conn, &row.task_id),
@@ -984,7 +1061,9 @@ fn show_doc(conn: &Connection, row: &Row, now: &str) -> Result<Value> {
         "dir": row.dir,
         "steps": steps,
         "stop": row.stop,
-    }))
+    });
+    hints::attach(&mut doc, &h.headline, h.commands);
+    Ok(doc)
 }
 
 fn entries_text(v: &Value) -> String {
@@ -1005,7 +1084,6 @@ fn entries_text(v: &Value) -> String {
         .unwrap_or_default()
 }
 
-/// LIGHT-1: how the human `pipeline show` marks a list from a stored default.
 fn default_mark(source: &Value, used: &Value) -> String {
     if source != "default" {
         return String::new();
@@ -1062,6 +1140,19 @@ fn show_human(doc: &Value) -> String {
         s["quota_threshold"].as_i64().map(|t| format!("{t}%")).unwrap_or_else(|| "none".into()),
         s["fold_on_reject"].as_bool().unwrap_or(false)
     ));
+    let spec_lists = [("spec reviewers", &s["spec_reviewers"]), ("spec authors", &s["spec_authors"])];
+    if spec_lists.iter().any(|(_, l)| l.as_array().is_some_and(|a| !a.is_empty())) {
+        lines.push(
+            spec_lists
+                .iter()
+                .map(|(label, l)| {
+                    let text = entries_text(l);
+                    format!("{label} {}", if text.is_empty() { "none".to_string() } else { text })
+                })
+                .collect::<Vec<_>>()
+                .join("; "),
+        );
+    }
     lines.push(format!(
         "position: implementer entry {}, reviewer entry {}; attempts used {}",
         doc["implementer_index"].as_i64().unwrap_or(0) + 1,
@@ -1089,6 +1180,9 @@ fn show_human(doc: &Value) -> String {
         if let Some(w) = st["warning"].as_str() {
             lines.push(format!("       warning: {w}"));
         }
+        if st["kind"] == "verify" && st["ok"] != true && no_new_failures(&st["result"]["base"]) {
+            lines.push("       its failures are also present at the base commit; the pipeline went on to the review".to_string());
+        }
     }
     lines.push(format!(
         "details: thoth pipeline show {task} --json; thoth events --task {task} --json; files in {}",
@@ -1106,8 +1200,6 @@ pub fn show(paths: &Paths, cwd: &Path, needle: &str, wait: Option<&str>, json: b
     Ok(code)
 }
 
-/// `pipeline show`'s document and exit code: with `wait`, after waiting up
-/// to that many seconds for the pipeline to stop (3 if it still runs).
 fn show_waiting(conn: &Connection, task_id: &str, wait: Option<u64>) -> Result<(Value, i32)> {
     let deadline = wait.map(|w| Instant::now() + Duration::from_secs(w));
     loop {
@@ -1124,29 +1216,19 @@ fn show_waiting(conn: &Connection, task_id: &str, wait: Option<u64>) -> Result<(
     }
 }
 
-// --- new -----------------------------------------------------------------------------
-
 pub struct NewArgs<'a> {
     pub file: &'a Path,
     pub title: Option<&'a str>,
     pub base: Option<&'a str>,
     pub wait: Option<&'a str>,
-    /// `pipeline start`'s flags; `task` is not used (the task is the one
-    /// this command creates).
     pub start: StartArgs<'a>,
 }
 
-/// ONE-1 test seam (debug builds only): the pipeline start after the task is
-/// created is refused, as when its inputs changed in between.
 const NEW_START_REFUSE_SEAM: &str = "THOTH_TEST_PIPELINE_NEW_START_REFUSE";
 
-/// SMALL-12 test seam (debug builds only): after a refused start, the close of
-/// the new task is not attempted and counts as failed.
 const NEW_CLOSE_FAIL_SEAM: &str = "THOTH_TEST_PIPELINE_NEW_CLOSE_FAIL";
 
-/// A command-line word as typed: unquoted when it is plain, else in double
-/// quotes.
-fn shell_word(s: &str) -> String {
+pub(crate) fn shell_word(s: &str) -> String {
     let plain = !s.is_empty()
         && s.chars().all(|c| c.is_ascii_alphanumeric() || "_./:=@%+,-".contains(c));
     if plain {
@@ -1168,8 +1250,6 @@ fn quoted(s: &str) -> String {
     out
 }
 
-/// `pipeline start`'s flags exactly as given to `pipeline new`: the list
-/// entries in order, the reason, the other flags, `--json` when given.
 fn start_flags_text(a: &StartArgs<'_>) -> String {
     let mut out = String::new();
     for e in a.implementers {
@@ -1177,6 +1257,12 @@ fn start_flags_text(a: &StartArgs<'_>) -> String {
     }
     for e in a.reviewers {
         out.push_str(&format!(" --reviewer {}", shell_word(e)));
+    }
+    for e in a.spec_reviewers {
+        out.push_str(&format!(" --spec-reviewer {}", shell_word(e)));
+    }
+    for e in a.spec_authors {
+        out.push_str(&format!(" --spec-author {}", shell_word(e)));
     }
     if let Some(r) = a.reason {
         out.push_str(&format!(" --reason {}", quoted(r)));
@@ -1202,9 +1288,6 @@ fn start_flags_text(a: &StartArgs<'_>) -> String {
     out
 }
 
-/// AC4: an important or high risk spec with both lists given. A new task has
-/// no APPROVE spec review, so the pipeline's first dispatch would be
-/// refused; the heavy-path commands are listed instead.
 fn heavy_path_refusal(a: &NewArgs<'_>, file: &str, risk: &str) -> String {
     let mut create = format!("thoth task create -f {}", shell_word(file));
     if let Some(t) = a.title {
@@ -1232,14 +1315,14 @@ fn heavy_path_refusal(a: &NewArgs<'_>, file: &str, risk: &str) -> String {
     format!(
         "refusing: spec {file} is {risk} risk, and nothing was created: a new task has no APPROVE spec review, \
          so the pipeline's first dispatch would be refused (dispatch_refused). pipeline new is the light path \
-         (low or normal risk); an important or high risk task takes the heavy path. Run, in order:\n{}",
+         (low or normal risk); an important or high risk task takes the heavy path. Run, in order:\n{}\n\
+         Or run the spec review as pipeline steps: give pipeline new --spec-reviewer PROFILE:MODEL[:EFFORT] \
+         (repeatable, another provider than the spec's author) and --spec-author PROFILE:MODEL[:EFFORT] \
+         (repeatable, the author who confirms the reviewer's edits), with --implementer and --reviewer as flags",
         numbered.join("\n")
     )
 }
 
-/// ONE-1: `thoth pipeline new`. Every refusal comes before the task is
-/// created; then `task create` and `pipeline start` run as those commands
-/// would.
 pub fn new(paths: &Paths, cwd: &Path, a: NewArgs<'_>) -> Result<i32> {
     if std::env::var_os("THOTH_RUN_ID").is_some() {
         bail!("pipeline new refuses to run with THOTH_RUN_ID set: a pipeline is started by the commander, not by a run");
@@ -1263,8 +1346,9 @@ pub fn new(paths: &Paths, cwd: &Path, a: NewArgs<'_>) -> Result<i32> {
     {
         let gconn = db::open_global(paths)?;
         entries_of(&gconn, &paths.home, sa, &impl_default, &rev_default)?;
+        spec_entries_of(&gconn, &paths.home, sa)?;
     }
-    if !matches!(risk.as_str(), "low" | "normal") {
+    if !matches!(risk.as_str(), "low" | "normal") && sa.spec_reviewers.is_empty() {
         bail!("{}", heavy_path_refusal(&a, &file, &risk));
     }
 
@@ -1322,7 +1406,7 @@ pub fn new(paths: &Paths, cwd: &Path, a: NewArgs<'_>) -> Result<i32> {
     let mut warnings = created.warnings.clone();
     warnings.extend(started.warnings.iter().cloned());
     if sa.json {
-        let v = json!({
+        let mut v = json!({
             "ok": true,
             "task_id": task_id,
             "pipeline_id": started.pipeline_id,
@@ -1331,6 +1415,22 @@ pub fn new(paths: &Paths, cwd: &Path, a: NewArgs<'_>) -> Result<i32> {
             "warnings": warnings,
             "pipeline_show": shown.as_ref().map(|(d, _)| d.clone()),
         });
+        let pid = &started.pipeline_id;
+        let headline = match shown.as_ref().map(|(d, _)| d) {
+            Some(d) if d["status"] == "running" => format!(
+                "Task {task_id} was created and pipeline {pid} is still running at step {}; the commander watches it until it stops.",
+                d["step"].as_str().unwrap_or("-")
+            ),
+            Some(d) => format!(
+                "Task {task_id} was created and pipeline {pid} stopped ({}); the commander's watch returns the stop and its next commands.",
+                d["stop"]["reason"].as_str().unwrap_or("unknown")
+            ),
+            None => format!(
+                "Task {task_id} was created and pipeline {pid} started; the commander watches it until it stops."
+            ),
+        };
+        let watch_since = started.doc["watch_since"].as_i64().unwrap_or(0);
+        hints::attach(&mut v, &headline, vec![hints::watch(Some(&task_id), watch_since)]);
         output::emit(true, &v, "");
     } else {
         for w in &warnings {
@@ -1349,7 +1449,7 @@ pub fn stop(paths: &Paths, cwd: &Path, needle: &str, json: bool) -> Result<i32> 
     if std::env::var_os("THOTH_RUN_ID").is_some() {
         bail!("pipeline stop refuses to run with THOTH_RUN_ID set: a pipeline is stopped by the commander, not by a run");
     }
-    let (_repo_id, _root, conn) = crate::commands::task::open_repo(paths, cwd)?;
+    let (repo_id, root, conn) = crate::commands::task::open_repo(paths, cwd)?;
     let task_id = ids::resolve_prefix(&state::list_task_ids(&conn)?, needle)?;
     let Some(row) = running_for_task(&conn, &task_id)?.pop() else {
         bail!("task {task_id} has no running pipeline to stop");
@@ -1357,8 +1457,19 @@ pub fn stop(paths: &Paths, cwd: &Path, needle: &str, json: bool) -> Result<i32> 
     let masker = Masker::load(Some(&paths.home));
     let now = ids::now_rfc3339();
     if let Some(found) = stale_holder(&conn, &row, &now) {
-        settle(&conn, &row, &stale_stop(&row, found), &masker)?;
-        let v = json!({"ok": true, "pipeline_id": row.id, "status": "stopped"});
+        let repo = notices::Repo::new(&paths.home, &repo_id, &root);
+        let stop = stale_stop(&row, found);
+        settle(&conn, &row, &stop, &masker, &repo)?;
+        let h = hints::stop_hints(&conn, &task_id, Some(&row.id), &stop.json());
+        let mut v = json!({"ok": true, "pipeline_id": row.id, "status": "stopped"});
+        hints::attach(
+            &mut v,
+            &format!(
+                "Pipeline {} of task {task_id} had stopped answering and is recorded as stopped (stale); the commander checks the task and starts it again.",
+                row.id
+            ),
+            h.commands,
+        );
         output::emit(json, &v, &format!("pipeline {} had stopped answering; it is recorded as stopped (stale)", row.id));
         return Ok(0);
     }
@@ -1377,7 +1488,15 @@ pub fn stop(paths: &Paths, cwd: &Path, needle: &str, json: bool) -> Result<i32> 
         tx.commit()?;
     }
     append_log(Path::new(&row.dir), "stop requested", &masker);
-    let v = json!({"ok": true, "pipeline_id": row.id, "status": "running"});
+    let mut v = json!({"ok": true, "pipeline_id": row.id, "status": "running"});
+    hints::attach(
+        &mut v,
+        &format!(
+            "A stop of pipeline {} of task {task_id} was requested at step {}; it stops before its next launch, and the commander watches until it does.",
+            row.id, row.step
+        ),
+        hints::started_seq(&conn, &task_id, &row.id).map(|seq| vec![hints::watch(Some(&task_id), seq)]).unwrap_or_default(),
+    );
     output::emit(
         json,
         &v,
@@ -1390,50 +1509,57 @@ pub fn stop(paths: &Paths, cwd: &Path, needle: &str, json: bool) -> Result<i32> 
     Ok(0)
 }
 
-/// `status TASK --json`'s `pipeline`: null, or the newest pipeline in short.
-/// Never an error: a table that does not exist, or cannot be read, is null.
+fn full_status(conn: &Connection, task_id: &str, row: &Row, stale: bool) -> Value {
+    json!({
+        "pipeline_id": row.id,
+        "status": row.status,
+        "step": row.step,
+        "stale": stale,
+        "stop_reason": row.stop.as_ref().map(|s| s["reason"].clone()),
+        "started_at": row.started_at,
+        "ended_at": row.ended_at,
+        "implementer_index": row.implementer_index,
+        "reviewer_index": row.reviewer_index,
+        "attempts_used": attempts_used(conn, task_id),
+    })
+}
+
 pub(crate) fn status_of_task(conn: &Connection, task_id: &str, now: &str) -> Value {
     match latest_for_task(conn, task_id) {
-        Ok(Some(row)) => json!({
-            "pipeline_id": row.id,
-            "status": row.status,
-            "step": row.step,
-            "stale": is_stale(conn, &row, now),
-            "stop_reason": row.stop.as_ref().map(|s| s["reason"].clone()),
-            "started_at": row.started_at,
-            "ended_at": row.ended_at,
-            "implementer_index": row.implementer_index,
-            "reviewer_index": row.reviewer_index,
-            "attempts_used": attempts_used(conn, task_id),
-        }),
+        Ok(Some(row)) => full_status(conn, task_id, &row, is_stale(conn, &row, now)),
         _ => Value::Null,
     }
 }
 
-/// `status --json`'s per-task `pipeline`: null or a shorter summary.
-pub(crate) fn status_of_task_brief(conn: &Connection, task_id: &str) -> Value {
+pub(crate) fn status_of_task_listed(conn: &Connection, task_id: &str, now: &str) -> (Value, Value) {
     match latest_for_task(conn, task_id) {
-        Ok(Some(row)) => json!({
-            "pipeline_id": row.id,
-            "status": row.status,
-            "step": row.step,
-            "stop_reason": row.stop.as_ref().map(|s| s["reason"].clone()),
-        }),
-        _ => Value::Null,
+        Ok(Some(row)) => {
+            let stale = stale_holder_by(conn, &row, now, crate::process::image_name_without_spawning).is_some();
+            let brief = json!({
+                "pipeline_id": row.id,
+                "status": row.status,
+                "step": row.step,
+                "stop_reason": row.stop.as_ref().map(|s| s["reason"].clone()),
+            });
+            (brief, full_status(conn, task_id, &row, stale))
+        }
+        _ => (Value::Null, Value::Null),
     }
 }
-
-// --- the ownership gate --------------------------------------------------------------
 
 pub enum Target<'a> {
     Task(&'a str),
     Run(&'a str),
 }
 
-/// Refuses `command` while a live, non-stale pipeline runs the task, unless
-/// this process is that pipeline's own child (its THOTH_PIPELINE_ID and no
-/// THOTH_RUN_ID, so a worker that inherited the id cannot use it). Anything
-/// that cannot be resolved here is left to the command's own checks.
+pub(crate) fn live_for_task(conn: &Connection, task_id: &str) -> Result<Option<Row>> {
+    if !table_exists(conn) {
+        return Ok(None);
+    }
+    let now = ids::now_rfc3339();
+    Ok(running_for_task(conn, task_id)?.into_iter().find(|row| !is_stale(conn, row, &now)))
+}
+
 pub fn ownership_gate(paths: &Paths, cwd: &Path, target: Target<'_>, command: &str) -> Result<()> {
     let Ok(Ok(root)) = crate::worktree::find_repo_root(cwd) else { return Ok(()) };
     let Ok(repo_id) = ids::repo_id_for(&root) else { return Ok(()) };
@@ -1477,8 +1603,6 @@ pub fn ownership_gate(paths: &Paths, cwd: &Path, target: Target<'_>, command: &s
     Ok(())
 }
 
-// --- verify slots --------------------------------------------------------------------
-
 mod slots {
     use super::*;
 
@@ -1488,7 +1612,6 @@ mod slots {
         pub run_id: &'a str,
     }
 
-    /// Holds one slot file; dropping it releases the slot.
     pub(super) struct Guard {
         path: PathBuf,
         pipeline_id: String,
@@ -1521,10 +1644,6 @@ mod slots {
         crate::commands::settings::verify_slots(home)
     }
 
-    /// Every slot file with its owner, after taking away the recoverable
-    /// ones: malformed, or whose pid is gone or now runs another program -
-    /// or, CANCEL-1, whose pid is now held by a process with another start
-    /// than the owner's `started` (`holder`).
     fn live_holders(dir: &Path) -> Vec<Value> {
         let mut out = Vec::new();
         let Ok(entries) = std::fs::read_dir(dir) else { return out };
@@ -1545,10 +1664,6 @@ mod slots {
                     v["file"] = json!(path.display().to_string());
                     out.push(v);
                 }
-                // Remove only the owner judged dead: the liveness probe takes a
-                // while (tasklist on Windows), and another pipeline that
-                // recovered this slot meanwhile has linked its own live owner
-                // here, which must stay.
                 _ if std::fs::read_to_string(&path).ok() == text => {
                     let _ = std::fs::remove_file(&path);
                 }
@@ -1559,15 +1674,11 @@ mod slots {
         out
     }
 
-    /// Waits for a slot until `wait` runs out or `stop()` says so.
     pub(super) fn acquire(home: &Path, owner: &Owner<'_>, wait: Duration, stop: &dyn Fn() -> bool) -> Result<Outcome> {
         let dir = dir(home);
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
         let deadline = Instant::now() + wait;
         let pid = std::process::id();
-        // CANCEL-1: the owner's start beside its pid (null when it cannot be
-        // read), so a pipeline that later finds this file can tell this
-        // process from another one that took the pid.
         let started = crate::process::start::record_text(
             crate::process::start::Kind::Pipeline,
             crate::process::start::of_self(),
@@ -1592,9 +1703,6 @@ mod slots {
                         "acquired_at": ids::now_rfc3339(),
                         "started": started,
                     });
-                    // Written whole to a private file, then linked into place:
-                    // the link fails when the slot was taken meanwhile, and a
-                    // reader never sees a half-written owner.
                     let tmp = dir.join(format!(".slot-{k}.{pid}.tmp"));
                     std::fs::write(&tmp, body.to_string())?;
                     let linked = std::fs::hard_link(&tmp, &path);
@@ -1616,8 +1724,6 @@ mod slots {
     }
 }
 
-// --- the background process -----------------------------------------------------------
-
 struct Cli {
     code: Option<i32>,
     stderr: String,
@@ -1630,8 +1736,6 @@ impl Cli {
     }
 }
 
-/// stderr's JSON `error`, else its first non-empty line, else a note on the
-/// exit code or the unreadable stdout. `None` for a successful command.
 fn error_text(code: Option<i32>, parsed: bool, stderr: &str) -> Option<String> {
     if code == Some(0) && parsed {
         return None;
@@ -1657,8 +1761,15 @@ struct StepOut {
     ok: bool,
     json: Option<Value>,
     error: Option<String>,
-    /// stderr's `--json` error document (dispatch's `stuck` lives there).
     err_doc: Option<Value>,
+}
+
+pub const APPROVED_BY_ALLOWANCE: &str = "pipeline_spec_allowance";
+
+struct AutoApproved {
+    approved: usize,
+    left: Vec<crate::protected::Change>,
+    diff_code: String,
 }
 
 struct Bg {
@@ -1675,14 +1786,20 @@ struct Bg {
     current_step: String,
     verify_step: VerifyStep,
     verify_killed: Arc<AtomicBool>,
-    /// AUTO-1b: zero-based list positions; they only move forward.
     impl_index: usize,
     rev_index: usize,
-    /// The attempt being worked on, as far as the pipeline knows.
     attempt: Option<i64>,
     budgets: HashMap<i64, Budget>,
     impl_history: Vec<Value>,
     rev_history: Vec<Value>,
+    spec_rev_history: Vec<Value>,
+    spec_author_history: Vec<Value>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpecRun {
+    Review,
+    Confirm,
 }
 
 #[cfg(windows)]
@@ -1698,9 +1815,6 @@ fn below_normal(child: &std::process::Child) {
 #[cfg(not(windows))]
 fn below_normal(_child: &std::process::Child) {}
 
-/// The verify step that is running, if any: its pid and (CANCEL-1) the text
-/// of the start read when it began, set together and cleared together. The
-/// step has no stored pid; the heartbeat thread reads it from here.
 type VerifyStep = Arc<Mutex<Option<(u32, Option<String>)>>>;
 
 pub fn run_background(pipeline_id: &str) -> Result<i32> {
@@ -1712,9 +1826,6 @@ pub fn run_background(pipeline_id: &str) -> Result<i32> {
     if row.status != "running" {
         return Ok(0);
     }
-    // CANCEL-1: its own pid with its own start, in one write (the same pid
-    // and start `pipeline start` recorded, unless they could not be read
-    // there).
     let own_start = crate::process::start::record_text(
         crate::process::start::Kind::Pipeline,
         crate::process::start::of_self(),
@@ -1751,6 +1862,8 @@ pub fn run_background(pipeline_id: &str) -> Result<i32> {
         budgets: HashMap::new(),
         impl_history: Vec::new(),
         rev_history: Vec::new(),
+        spec_rev_history: Vec::new(),
+        spec_author_history: Vec::new(),
     };
     let _ = std::fs::create_dir_all(&bg.dir);
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| bg.drive()));
@@ -1762,7 +1875,10 @@ pub fn run_background(pipeline_id: &str) -> Result<i32> {
     done.store(true, Ordering::SeqCst);
     let _ = heartbeat.join();
     let row = get_row(&bg.conn, &bg.id)?.unwrap_or(row);
-    settle(&bg.conn, &row, &stop, &bg.masker)?;
+    let repo = notices::Repo::new(&bg.paths.home, &repo_id, &bg.root);
+    if settle(&bg.conn, &row, &stop, &bg.masker, &repo)? {
+        crate::commands::report::refresh_if_present(&bg.paths);
+    }
     Ok(0)
 }
 
@@ -1776,9 +1892,6 @@ fn heartbeat_loop(
 ) {
     let Ok(conn) = db::open_state(&paths, &repo_id) else { return };
     let mut last: Option<Instant> = None;
-    // CANCEL-1 test seam (debug builds only, `process::start::test_pause_file`):
-    // while this file exists no heartbeat is written, so a test can make a
-    // live pipeline look stale on Windows as well as on Linux.
     let pause = crate::process::start::test_pause_file("THOTH_TEST_PIPELINE_PAUSE_FILE");
     while !done.load(Ordering::SeqCst) {
         let paused = pause.as_deref().is_some_and(Path::exists);
@@ -1797,15 +1910,9 @@ fn heartbeat_loop(
     }
 }
 
-/// Kills the verify step's tree for a stop request - CANCEL-1: only while
-/// the process holding its pid has the start recorded when the step began
-/// (on Windows held open from that comparison until the kill is confirmed).
-/// A start that could not be read when the step began, or that cannot be
-/// read now, leaves the pid to the rule from before: it is killed.
 fn kill_verify_step(pid: u32, start: Option<&str>) {
     use crate::process::start::Verdict;
     match crate::process::start::judge(pid, start) {
-        // `_held` keeps it open (Windows) until the end of this arm
         Verdict::Same(_held) => {
             let _ = crate::process::controller().kill_tree(pid);
         }
@@ -1816,7 +1923,6 @@ fn kill_verify_step(pid: u32, start: Option<&str>) {
     }
 }
 
-/// What verify's result says.
 enum Verified {
     Green,
     Red(Value),
@@ -1879,6 +1985,24 @@ fn classify(out: &StepOut) -> Verified {
     Verified::Green
 }
 
+fn base_view(comparison: &Value) -> Value {
+    crate::base_compare::view(comparison)
+}
+
+fn no_new_failures(base: &Value) -> bool {
+    base["decision"] == "no_new_failures"
+}
+
+fn base_entry_text(c: &Value) -> String {
+    let check = c["check_id"].as_str().unwrap_or("?");
+    let names: Vec<&str> = c["introduced"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    match c["comparison"].as_str() {
+        Some("introduced") => format!("{check} introduced {}", names.join(", ")),
+        Some("same_as_base") => format!("{check} fails only what the base fails"),
+        _ => format!("{check} not compared with the base ({})", c["reason"].as_str().unwrap_or("unknown")),
+    }
+}
+
 fn find_run<'a>(status: &'a Value, run_id: &str) -> Option<&'a Value> {
     status["runs"].as_array()?.iter().find(|r| r["run_id"] == run_id)
 }
@@ -1890,9 +2014,6 @@ fn brief_lead(brief: &Value, rest: String) -> String {
     }
 }
 
-// --- AUTO-1b: continuation helpers ------------------------------------------------------
-
-/// What one recorded child command printed.
 struct Ran {
     code: Option<i32>,
     stdout: String,
@@ -1900,23 +2021,16 @@ struct Ran {
     duration_ms: i64,
 }
 
-/// The AUTO-1b fields a step carries besides AUTO-1a's.
 #[derive(Default)]
 struct StepMeta {
-    /// One-based list position (dispatch, review_start, resume).
     entry_index: Option<usize>,
     skipped: Vec<Value>,
     attempt: Option<i64>,
-    /// Only a resume: the commander's reason and the recovery cause.
     reason: Option<String>,
-    /// Facts a preflight could not read; execution was not held back.
     warning: Option<String>,
-    /// Replaces the kind's default `result`.
     result: Option<Value>,
 }
 
-/// Recovery budgets of one attempt: one reroute after an unverified
-/// delivery, one crash/transient recovery, one doubled-timeout retry.
 #[derive(Default, Clone)]
 struct Budget {
     rerouted: bool,
@@ -1924,22 +2038,14 @@ struct Budget {
     timeout_retried: bool,
 }
 
-/// What sent the pipeline into a list search (a REJECT, a stopped run): an
-/// exhaustion stop keeps it next to the entry history, so it still says what
-/// the stop it replaces would have said.
 #[derive(Default, Clone)]
 struct Cause {
-    /// The brief the stop leads with.
     brief: Value,
-    /// One clause: what happened.
     what: String,
-    /// Keys merged into `stop.evidence`.
     evidence: serde_json::Map<String, Value>,
-    /// Commands listed before the exhaustion stop's own.
     next: Vec<String>,
 }
 
-/// One search over the implementer list.
 #[derive(Default)]
 struct ImplPlan {
     start: usize,
@@ -1949,7 +2055,6 @@ struct ImplPlan {
     cause: Option<Cause>,
 }
 
-/// The retries a reviewer entry has used.
 #[derive(Default, Clone)]
 struct RevRetry {
     pos: Option<usize>,
@@ -1957,7 +2062,6 @@ struct RevRetry {
     timeout: bool,
 }
 
-/// One search over the reviewer list.
 #[derive(Default)]
 struct RevPlan {
     start: usize,
@@ -1967,7 +2071,6 @@ struct RevPlan {
     cause: Option<Cause>,
 }
 
-/// Whether a preflight let an entry through, and why not.
 struct Usable {
     ok: bool,
     why: Option<String>,
@@ -1977,13 +2080,10 @@ fn is_auth_refusal(err: &str) -> bool {
     err.contains("failed its auth check")
 }
 
-/// SMALL-9a's launch refusal (`refusing to launch on profile ID:
-/// quota-reserve-percent N holds it back ...`).
 fn is_reserve_refusal(err: &str) -> bool {
     err.contains("refusing to launch on profile") && err.contains("quota-reserve-percent")
 }
 
-/// The last stderr line that is a JSON object (the `--json` error document).
 fn stderr_doc(stderr: &str) -> Option<Value> {
     stderr
         .lines()
@@ -1992,8 +2092,6 @@ fn stderr_doc(stderr: &str) -> Option<Value> {
         .find(Value::is_object)
 }
 
-/// AC8: the reviewer entry repeats the implementer run's model and effort
-/// (its requested or its lowered effort; no effort on both sides matches).
 fn same_choice(e: &Entry, run: &Value) -> bool {
     let model = run["model"].as_str().unwrap_or("");
     if !model.trim().eq_ignore_ascii_case(e.model.trim()) {
@@ -2035,7 +2133,7 @@ impl Bg {
     fn error_stop(&self, what: &str) -> Stop {
         self.log(&format!("error: {what}"));
         Stop::new(
-            "error",
+            StopReason::Error,
             format!("the pipeline stopped on an unexpected error at step {}: {what}", self.current_step),
         )
         .next(format!("thoth pipeline show {} --json", self.task_id))
@@ -2077,7 +2175,6 @@ impl Bg {
         state::max_attempt(&self.conn, &self.task_id).ok().flatten().unwrap_or(0)
     }
 
-    /// Records what became of one list entry, for the exhaustion stops.
     fn note(&mut self, reviewer: bool, pos: usize, outcome: String, run: Option<&str>) {
         let e = if reviewer { &self.settings.reviewers[pos] } else { &self.settings.implementers[pos] };
         let v = json!({
@@ -2111,7 +2208,7 @@ impl Bg {
             "stopped on request at step {}; no worker was cancelled",
             self.current_step
         );
-        let mut stop = Stop::new("stopped", String::new());
+        let mut stop = Stop::new(StopReason::Stopped, String::new());
         if let Some(run) = run {
             summary.push_str(&format!("; run {run} keeps going on its own"));
             stop = stop.next(format!("thoth wait --run {run}")).next(format!("thoth cancel {run} (only to end it)"));
@@ -2135,7 +2232,6 @@ impl Bg {
         c
     }
 
-    /// A read-only observation (status, wait, review show, events): not a step.
     fn cli(&self, args: &[&str]) -> Result<Cli> {
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         let out = self
@@ -2160,9 +2256,6 @@ impl Bg {
         c.json.clone().filter(|_| c.code == Some(0)).ok_or_else(|| anyhow!("thoth review show {} --json failed: {}", self.task_id, c.error()))
     }
 
-    /// `pipeline ID step N: REASON` for a first choice without context (as
-    /// AUTO-1a), otherwise `pipeline ID step N: CONTEXT; ROLE entry K of L:
-    /// REASON`.
     fn reason_for(&self, index: i64, context: Option<&str>, role_name: &str, pos: usize, total: usize) -> String {
         let mut parts: Vec<String> = Vec::new();
         if let Some(c) = context {
@@ -2193,8 +2286,6 @@ impl Bg {
             stdin: None,
         })?;
         let pid = child.id();
-        // CANCEL-1: read while the step is held unreaped (Windows: from its
-        // own handle), so it can only be this step's start.
         let start = crate::process::start::record_text(
             crate::process::start::Kind::Pipeline,
             crate::process::start::of_child(&child),
@@ -2243,8 +2334,6 @@ impl Bg {
         Ran { code, stdout, stderr, duration_ms }
     }
 
-    /// Keeps a step's output in the pipeline folder and summarises it in a
-    /// `pipeline_step` event.
     fn finish_step(
         &mut self,
         index: i64,
@@ -2270,7 +2359,7 @@ impl Bg {
                 "dispatch" => json!({"attempt": v["attempt"], "rework": v["rework"], "folded_findings": v["folded_findings"], "handoff": v["handoff"]}),
                 "review_start" => json!({"target_run_id": v["target_run_id"], "attempt": v["attempt"], "mode": v["mode"]}),
                 "resume" => json!({"run_id": v["run_id"], "warnings": v["warnings"]}),
-                _ => json!({"ok": v["ok"], "failures": v["failures"], "missing_since_last_verify": v["missing_since_last_verify"]}),
+                _ => json!({"ok": v["ok"], "failures": v["failures"], "missing_since_last_verify": v["missing_since_last_verify"], "base": base_view(&v["base_comparison"])}),
             }),
         };
         let attempt = meta
@@ -2328,11 +2417,6 @@ impl Bg {
         self.finish_step(index, kind, &args, &ran, waited_ms, StepMeta::default())
     }
 
-    // --- AC2/AC3: preflight ----------------------------------------------------------------
-
-    /// Reads `recommend` (and, with a quota threshold, `profile usage`) for
-    /// one entry and says whether it may be launched. Facts that cannot be
-    /// read never hold an entry back; the launch's own checks still apply.
     fn preflight(&mut self, role_name: &str, e: &Entry, pos: usize) -> Result<Usable> {
         let args: Vec<String> = [
             "recommend", "--role", role_name, "--task", &self.task_id, "--model", &e.model, "--json",
@@ -2383,9 +2467,6 @@ impl Bg {
                 e.profile
             ));
         }
-        // A readable candidate that recommend does not disqualify, but whose
-        // quota it does not know, is still a fact worth saying: the quota is
-        // unknown, not zero, and that alone holds nothing back.
         if candidate.is_some() && result["eligible"] != false {
             match result["quota_state"].as_str() {
                 Some("unknown") => warnings.push(format!(
@@ -2413,9 +2494,6 @@ impl Bg {
             ));
         }
         let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
-        // The candidate's quota group as recommend gave it: `Ok(None)` is an
-        // explicit null (an ungrouped account: every window decides), `Err`
-        // says why it could not be read (then no window decides).
         let group: std::result::Result<Option<String>, &str> = if !readable {
             Err("recommend could not be read")
         } else {
@@ -2459,8 +2537,6 @@ impl Bg {
                     e.profile
                 ));
             } else if let (Some(_), Err(why_unknown)) = (&profile, &group) {
-                // Which windows apply depends on the group; an unknown group
-                // is not an ungrouped account, so no window decides.
                 warnings.push(format!(
                     "the quota_group of profile {} for model {} is unknown ({why_unknown}), so which of its windows decides is unknown and quota-threshold {threshold} held nothing back; execution was not held back",
                     e.profile, e.model
@@ -2552,8 +2628,6 @@ impl Bg {
         Ok(Usable { ok: why.is_none(), why })
     }
 
-    // --- stops ---------------------------------------------------------------------------
-
     fn attempts_exhausted(&self, attempt: i64, review: Option<&Value>) -> Stop {
         let mut summary = format!(
             "task {} is at attempt {attempt}, above this pipeline's max-attempts {}; nothing more is launched",
@@ -2575,15 +2649,13 @@ impl Bg {
             evidence["unmet"] = json!(unmet);
             evidence["brief"] = rs["brief"].clone();
         }
-        let mut stop = Stop::new("attempts_exhausted", summary).next(format!("thoth status {}", self.task_id));
+        let mut stop = Stop::new(StopReason::AttemptsExhausted, summary).next(format!("thoth status {}", self.task_id));
         if review.is_some() {
             stop = stop.next(format!("thoth review show {} --json", self.task_id));
         }
         stop.evidence(evidence)
     }
 
-    /// A run that stopped (interrupted or failed): what AUTO-1a's
-    /// `run_interrupted` / `run_failed` stop kept about it.
     fn run_cause(&self, run: &str, r: &Value, brief: &Value) -> Cause {
         let failed = r["status"] == "failed";
         let mut evidence = serde_json::Map::new();
@@ -2604,7 +2676,6 @@ impl Bg {
         }
     }
 
-    /// A REJECT: what AUTO-1a's `reject` stop kept, plus the unmet criteria.
     fn reject_cause(&self, rs: &Value, attempt: i64) -> Cause {
         let unmet = unmet_ids(&rs["findings"]);
         let mut evidence = serde_json::Map::new();
@@ -2624,7 +2695,6 @@ impl Bg {
         }
     }
 
-    /// An implementer delivery left `unverified`.
     fn unverified_cause(&self, run: &str, brief: &Value) -> Cause {
         let mut evidence = serde_json::Map::new();
         evidence.insert("run_id".into(), json!(run));
@@ -2636,8 +2706,6 @@ impl Bg {
         }
     }
 
-    /// A reviewer run that ended without a verdict: what AUTO-1a's
-    /// `review_interrupted` stop kept about it.
     fn reviewer_cause(&self, run: &str, r: &Value) -> Cause {
         let mut evidence = serde_json::Map::new();
         evidence.insert("reviewer_run_id".into(), json!(run));
@@ -2659,9 +2727,9 @@ impl Bg {
 
     fn exhausted(&self, reviewer: bool, start: usize, why: &str, cause: Option<&Cause>) -> Stop {
         let (reason, label, total, hist) = if reviewer {
-            ("reviewers_exhausted", "reviewer", self.settings.reviewers.len(), &self.rev_history)
+            (StopReason::ReviewersExhausted, "reviewer", self.settings.reviewers.len(), &self.rev_history)
         } else {
-            ("implementers_exhausted", "implementer", self.settings.implementers.len(), &self.impl_history)
+            (StopReason::ImplementersExhausted, "implementer", self.settings.implementers.len(), &self.impl_history)
         };
         let listed: Vec<String> = hist
             .iter()
@@ -2701,7 +2769,7 @@ impl Bg {
 
     fn run_interrupted_stop(&self, run: &str, r: &Value, brief: &Value) -> Stop {
         let mut stop = Stop::new(
-            "run_interrupted",
+            StopReason::RunInterrupted,
             brief_lead(
                 brief,
                 format!(
@@ -2724,7 +2792,7 @@ impl Bg {
 
     fn run_failed_stop(&self, run: &str, r: &Value, brief: &Value, extra: &str) -> Stop {
         let mut stop = Stop::new(
-            "run_failed",
+            StopReason::RunFailed,
             brief_lead(
                 brief,
                 format!(
@@ -2747,7 +2815,7 @@ impl Bg {
     fn spec_rewrite_needed(&self, rs: &Value, attempt: i64, why: &str, error: Option<&str>) -> Stop {
         let review_id = rs["review_id"].as_str().unwrap_or("?").to_string();
         Stop::new(
-            "spec_rewrite_needed",
+            StopReason::SpecRewriteNeeded,
             brief_lead(
                 &rs["brief"],
                 format!("REJECT {review_id} (attempt {attempt}) needs the spec rewritten before rework: {why}"),
@@ -2761,10 +2829,128 @@ impl Bg {
             "attempt": attempt,
             "unmet": unmet_ids(&rs["findings"]),
             "error": error,
+            "route": crate::triage::REWORK,
         }))
     }
 
-    // --- the walk --------------------------------------------------------------------------
+    fn spec_error_stop(&self, rs: &Value, attempt: i64) -> Stop {
+        let refs: Vec<String> = rs["triage"]["spec_errors"].as_array().into_iter().flatten().filter_map(|r| r.as_str().map(str::to_string)).collect();
+        let note = |r: &str| -> Value {
+            match r.strip_prefix("extra_findings[").and_then(|x| x.strip_suffix(']')).and_then(|n| n.parse::<usize>().ok()) {
+                Some(i) => rs["findings"]["extra_findings"][i]["note"].clone(),
+                None => rs["findings"]["criteria"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|c| c["id"].as_str().map(str::trim) == Some(r))
+                    .map(|c| c["note"].clone())
+                    .unwrap_or(Value::Null),
+            }
+        };
+        let mut stop = self.spec_rewrite_needed(
+            rs,
+            attempt,
+            &format!(
+                "its spec_error findings ({}) say the spec contradicts itself; a fix or a new attempt never resolves that, so nothing is launched until the spec's content changes (`thoth task update-spec {} -f FILE --json`), whatever --fold-on-reject says",
+                refs.join(", "),
+                self.task_id
+            ),
+            None,
+        );
+        stop.evidence["route"] = json!(crate::triage::SPEC_ERROR);
+        stop.evidence["spec_errors"] = Value::Array(refs.iter().map(|r| json!({"ref": r, "note": note(r)})).collect());
+        stop
+    }
+
+    fn process_reject_repeated(&self, rs: &Value) -> Stop {
+        let newest = rs["review_id"].as_str().unwrap_or("?").to_string();
+        let older = rs["triage"]["repeat"]["review_id"].as_str().unwrap_or("?").to_string();
+        let refs = rs["triage"]["repeat"]["refs"].clone();
+        let listed: Vec<&str> = refs.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let target = rs["target_run_id"].clone();
+        Stop::new(
+            StopReason::ProcessRejectRepeated,
+            brief_lead(
+                &rs["brief"],
+                format!(
+                    "REJECT {newest} repeats REJECT {older} of the same candidate (run {}) with process, format or evidence findings only ({}); the spec's content has not changed since, so the candidate is not reviewed a third time and no new attempt is started",
+                    target.as_str().unwrap_or("?"),
+                    if listed.is_empty() { "none listed".to_string() } else { listed.join(", ") }
+                ),
+            ),
+        )
+        .next(format!("thoth review show {} --json", self.task_id))
+        .next(format!("thoth task update-spec {} -f FILE --json", self.task_id))
+        .next(format!("thoth task close {} --reason TEXT", self.task_id))
+        .evidence(json!({"review_ids": [older, newest], "refs": refs, "target_run_id": target}))
+    }
+
+    fn reopen(&mut self, rs: &Value, route: &str) -> Result<Stop> {
+        if self.stop_requested()? {
+            return Ok(self.stopped(None));
+        }
+        self.set_step("reopen")?;
+        let index = self.begin_step();
+        let review_id = rs["review_id"].as_str().unwrap_or("?").to_string();
+        let reason = format!(
+            "pipeline {} step {index}: re-review of REJECT {review_id} (route {route}): {}",
+            self.id, self.settings.reason
+        );
+        let args: Vec<String> = vec![
+            "review".into(),
+            "reopen".into(),
+            self.task_id.clone(),
+            "--reason".into(),
+            reason,
+            "--json".into(),
+        ];
+        let ran = self.run_step("reopen", &args, index);
+        let parsed = serde_json::from_str::<Value>(ran.stdout.trim()).ok().filter(Value::is_object);
+        let result = parsed
+            .as_ref()
+            .map(|v| json!({"route": v["route"], "review_id": v["review_id"], "target_run_id": v["target_run_id"]}))
+            .unwrap_or(Value::Null);
+        let out = self.finish_step(index, "reopen", &args, &ran, None, StepMeta { result: Some(result), ..Default::default() })?;
+        if !out.ok {
+            let err = out.error.clone().unwrap_or_else(|| "review reopen failed".into());
+            return Ok(Stop::new(StopReason::ReopenRefused, format!("review reopen of REJECT {review_id} was refused: {err}"))
+                .next(format!("thoth review show {} --json", self.task_id))
+                .evidence(json!({"step": index, "error": err})));
+        }
+        let target = out.json.as_ref().and_then(|v| v["target_run_id"].as_str()).unwrap_or("").to_string();
+        self.log(&format!("REJECT {review_id} (route {route}): the same candidate, run {target}, is reviewed again"));
+        let task = state::get_task(&self.conn, &self.task_id)?.ok_or_else(|| anyhow!("task {} disappeared", self.task_id))?;
+        if crate::required_checks::for_run(&self.conn, &self.task_id, &task.spec, Some(&target))?.is_empty() {
+            self.review(&target)
+        } else {
+            self.verify(&target)
+        }
+    }
+
+    fn fix_stop(&self, rs: &Value) -> Stop {
+        let triage = &rs["triage"];
+        if !triage.is_object() || triage["route"] == crate::triage::REVIEWER_FIX {
+            return self.needs_fix(rs);
+        }
+        let behaviour: Vec<String> = triage["behaviour"].as_array().into_iter().flatten().filter_map(|r| r.as_str().map(str::to_string)).collect();
+        let unbound = crate::triage::unbound(&crate::triage::edit_criteria(&rs["fix"]["edits"]), &behaviour);
+        let review_id = rs["review_id"].as_str().unwrap_or("?");
+        Stop::new(
+            StopReason::FixIncomplete,
+            brief_lead(
+                &rs["brief"],
+                format!(
+                    "review {review_id} left a pending fix that does not cover every behaviour finding (route {}; without an edit: {}), so it is not kept for confirmation and nothing was launched",
+                    triage["route"].as_str().unwrap_or("?"),
+                    if unbound.is_empty() { "none, but the review has spec_error findings".to_string() } else { unbound.join(", ") }
+                ),
+            ),
+        )
+        .next(format!("thoth review show {} --json", self.task_id))
+        .next(format!("thoth review start {} --profile P --model M --effort E --reason R --no-edit --json", self.task_id))
+        .next(format!("thoth task close {} --reason TEXT", self.task_id))
+        .evidence(json!({"review_id": rs["review_id"], "route": triage["route"], "unbound": unbound}))
+    }
 
     fn drive(&mut self) -> Result<Stop> {
         let st = self.status()?;
@@ -2775,10 +2961,12 @@ impl Bg {
         }
         let rs = self.review_show()?;
         if rs["pending_fix"] == true {
-            return Ok(self.needs_fix(&rs));
+            return Ok(self.fix_stop(&rs));
         }
-        if let Some(a) = st["attempt"].as_i64().filter(|a| *a > self.settings.max_attempts) {
-            return Ok(self.attempts_exhausted(a, None));
+        if !matches!(task_status.as_str(), "reject" | "in_review") {
+            if let Some(a) = st["attempt"].as_i64().filter(|a| *a > self.settings.max_attempts) {
+                return Ok(self.attempts_exhausted(a, None));
+            }
         }
         let live = st["runs"]
             .as_array()
@@ -2787,9 +2975,13 @@ impl Bg {
             .filter(|r| r["status"] == "queued" || r["status"] == "running")
             .max_by(|a, b| a["run_id"].as_str().cmp(&b["run_id"].as_str()))
             .cloned();
+        let mut live_spec: Option<String> = None;
         if let Some(live) = live {
             let run = live["run_id"].as_str().unwrap_or("").to_string();
             self.log(&format!("attaching to live {} run {run}", live["role"].as_str().unwrap_or("?")));
+            if live["role"] == role::SPEC_REVIEWER {
+                live_spec = Some(run.clone());
+            }
             if live["role"] == role::REVIEWER {
                 let target = newest_run(&st, role::IMPLEMENTER)
                     .and_then(|r| r["run_id"].as_str().map(str::to_string))
@@ -2804,7 +2996,12 @@ impl Bg {
         let newest_id = newest_impl["run_id"].as_str().unwrap_or("").to_string();
         let newest_attempt = newest_impl["attempt"].as_i64().unwrap_or(1);
         match task_status.as_str() {
-            "queued" => self.implement(ImplPlan::default()),
+            "queued" => {
+                if let Some(stop) = self.spec_gate(live_spec.as_deref())? {
+                    return Ok(stop);
+                }
+                self.implement(ImplPlan::default())
+            }
             "in_review" => {
                 let candidate = st["runs"]
                     .as_array()
@@ -2819,7 +3016,7 @@ impl Bg {
                         self.protected(&run)
                     }
                     None => Ok(Stop::new(
-                        "error",
+                        StopReason::Error,
                         format!("task {} is in_review but has no completed implementer run", self.task_id),
                     )
                     .next(format!("thoth status {}", self.task_id))),
@@ -2828,7 +3025,7 @@ impl Bg {
             "reject" => {
                 if rs["verdict"] != "REJECT" {
                     return Ok(Stop::new(
-                        "error",
+                        StopReason::Error,
                         format!(
                             "task {} is reject but its newest review is {}, not a REJECT",
                             self.task_id,
@@ -2843,7 +3040,7 @@ impl Bg {
             "unverified" => {
                 if self.unverified_by_reviewer(&newest_id)? {
                     return Ok(Stop::new(
-                        "review_unverified",
+                        StopReason::ReviewUnverified,
                         brief_lead(
                             &rs["brief"],
                             format!(
@@ -2896,16 +3093,19 @@ impl Bg {
                     ..Default::default()
                 })
             }
-            other => Ok(Stop::new(
-                "error",
-                format!("task {} is '{other}', which this pipeline does not continue from", self.task_id),
-            )
-            .next(format!("thoth status {}", self.task_id))),
+            other => {
+                if let Some(stop) = self.deferred()? {
+                    return Ok(stop);
+                }
+                Ok(Stop::new(
+                    StopReason::Error,
+                    format!("task {} is '{other}', which this pipeline does not continue from", self.task_id),
+                )
+                .next(format!("thoth status {}", self.task_id)))
+            }
         }
     }
 
-    /// AC1: an `unverified` the newest implementer run's review left (an
-    /// UNVERIFIED verdict or a `review_invalid` after its `result_ingested`).
     fn unverified_by_reviewer(&self, newest_impl: &str) -> Result<bool> {
         if newest_impl.is_empty() {
             return Ok(false);
@@ -2930,8 +3130,6 @@ impl Bg {
         }))
     }
 
-    /// AC6/AC7: searches the implementer list forward from `plan.start` and
-    /// dispatches the first usable entry; never wraps.
     fn implement(&mut self, plan: ImplPlan) -> Result<Stop> {
         let total = self.settings.implementers.len();
         let mut skipped: Vec<Value> = Vec::new();
@@ -2980,7 +3178,7 @@ impl Bg {
                 let err = out.error.clone().unwrap_or_else(|| "dispatch failed".into());
                 if let Some(stuck) = out.err_doc.as_ref().map(|d| d["stuck"].clone()).filter(|s| !s.is_null()) {
                     self.note(false, pos, format!("refused (stuck): {err}"), None);
-                    return Ok(Stop::new("stuck", format!("dispatch of {} refused automatic rework: {err}", e.text()))
+                    return Ok(Stop::new(StopReason::Stuck, format!("dispatch of {} refused automatic rework: {err}", e.text()))
                         .next(format!("thoth review show {} --json", self.task_id))
                         .next(format!("thoth task update-spec {} -f FILE --json", self.task_id))
                         .next(format!("thoth task close {} --reason TEXT", self.task_id))
@@ -2992,7 +3190,7 @@ impl Bg {
                     continue;
                 }
                 self.note(false, pos, format!("dispatch refused: {err}"), None);
-                return Ok(Stop::new("dispatch_refused", format!("dispatch of {} was refused: {err}", e.text()))
+                return Ok(Stop::new(StopReason::DispatchRefused, format!("dispatch of {} was refused: {err}", e.text()))
                     .next(format!("thoth status {}", self.task_id))
                     .evidence(json!({"step": index, "error": err})));
             }
@@ -3009,7 +3207,6 @@ impl Bg {
         Ok(self.exhausted(false, plan.start, "every remaining entry was skipped, refused or already used", plan.cause.as_ref()))
     }
 
-    /// Waits for `run` to end; `Err(stop)` for a stop request or a lost runner.
     fn wait_run(&mut self, run: &str) -> Result<std::result::Result<Value, Stop>> {
         loop {
             if self.stop_requested()? {
@@ -3025,7 +3222,7 @@ impl Bg {
             if let Some(r) = find_run(&st, run).filter(|r| r["heartbeat_stale"] == true) {
                 let hb = r["heartbeat_at"].as_str().unwrap_or("-").to_string();
                 return Ok(Err(Stop::new(
-                    "runner_lost",
+                    StopReason::RunnerLost,
                     format!(
                         "run {run} is still 'running' but its runner stopped answering (last heartbeat {hb}); \
                          nothing will settle it on its own"
@@ -3039,7 +3236,7 @@ impl Bg {
     }
 
     fn task_cancelled(&self, run: Option<&str>) -> Stop {
-        Stop::new("task_cancelled", format!("task {} was cancelled; nothing more is launched", self.task_id))
+        Stop::new(StopReason::TaskCancelled, format!("task {} was cancelled; nothing more is launched", self.task_id))
             .next(format!("thoth status {}", self.task_id))
             .evidence(json!({"run_id": run}))
     }
@@ -3123,7 +3320,7 @@ impl Bg {
                     .map(|d| d["reason"].clone())
                     .unwrap_or(Value::Null);
                 Ok(Stop::new(
-                    "unverified_twice",
+                    StopReason::UnverifiedTwice,
                     brief_lead(
                         &brief,
                         format!(
@@ -3137,7 +3334,7 @@ impl Bg {
                 .next(format!("thoth events --task {} --json", self.task_id))
                 .evidence(json!({"run_id": run, "result_invalid_reason": why})))
             }
-            "failed" => Ok(Stop::new("run_failed", brief_lead(&brief, format!("run {run} ended and task {} failed", self.task_id)))
+            "failed" => Ok(Stop::new(StopReason::RunFailed, brief_lead(&brief, format!("run {run} ended and task {} failed", self.task_id)))
                 .next(format!("thoth status {}", self.task_id))
                 .evidence(json!({
                     "run_id": run,
@@ -3146,7 +3343,7 @@ impl Bg {
                     "next_step": r["next_step"],
                 }))),
             other => Ok(Stop::new(
-                "error",
+                StopReason::Error,
                 format!("run {run} ended '{run_status}' and left task {} '{other}', which this pipeline does not handle", self.task_id),
             )
             .next(format!("thoth status {}", self.task_id))
@@ -3154,9 +3351,6 @@ impl Bg {
         }
     }
 
-    /// AC7: the first crash/transient recovery of an attempt resumes the run
-    /// once when its entry is still usable; otherwise, and the second time,
-    /// the next entry is dispatched.
     fn recover_crash(&mut self, run: &str, r: &Value, why: &str, attempt: i64, brief: &Value) -> Result<Stop> {
         let profile = r["profile"].as_str().unwrap_or("?").to_string();
         let pos = self.impl_index;
@@ -3224,11 +3418,9 @@ impl Bg {
         })
     }
 
-    // --- AC4/AC5: a REJECT -------------------------------------------------------------------
-
     fn after_reject(&mut self, rs: &Value, start: usize) -> Result<Stop> {
         if rs["pending_fix"] == true {
-            return Ok(self.needs_fix(rs));
+            return Ok(self.fix_stop(rs));
         }
         let review_id = rs["review_id"].as_str().unwrap_or("?").to_string();
         let reviews = state::list_reviews_for_task(&self.conn, &self.task_id)?;
@@ -3239,6 +3431,25 @@ impl Bg {
             .and_then(|r| state::get_run(&self.conn, &r.target_run_id).ok().flatten())
             .map(|r| r.attempt)
             .unwrap_or_else(|| self.attempt.unwrap_or(1));
+        let triage = &rs["triage"];
+        let spec_rewritten = triage["spec_rewritten"] == true;
+        match triage["route"].as_str().filter(|_| triage.is_object()) {
+            Some(crate::triage::SPEC_ERROR) => {
+                if !spec_rewritten {
+                    return Ok(self.spec_error_stop(rs, rejected_attempt));
+                }
+                if triage["behaviour"].as_array().is_none_or(|b| b.is_empty()) {
+                    return self.reopen(rs, crate::triage::SPEC_ERROR);
+                }
+            }
+            Some(crate::triage::PROCESS_ONLY) => {
+                if !triage["repeat"].is_null() && !spec_rewritten {
+                    return Ok(self.process_reject_repeated(rs));
+                }
+                return self.reopen(rs, crate::triage::PROCESS_ONLY);
+            }
+            _ => {}
+        }
         let proposed = self.attempts_used().max(1) + 1;
         if proposed > self.settings.max_attempts {
             return Ok(self.attempts_exhausted(proposed, Some(rs)));
@@ -3284,7 +3495,6 @@ impl Bg {
         })
     }
 
-    /// AC4: three latest consecutive REJECT reviews sharing an unmet AC.
     fn repeated_reject(&self, reviews: &[state::Review]) -> Option<Stop> {
         let streak: Vec<&state::Review> = reviews
             .iter()
@@ -3301,7 +3511,7 @@ impl Bg {
         let ids: Vec<String> = streak.iter().rev().map(|r| r.review_id.clone()).collect();
         Some(
             Stop::new(
-                "repeated_reject",
+                StopReason::RepeatedReject,
                 format!(
                     "{shared} was unmet in the last three REJECT reviews in a row ({}); folding the findings again would repeat them, so nothing more is launched",
                     ids.join(", ")
@@ -3314,19 +3524,9 @@ impl Bg {
         )
     }
 
-    /// AC5: appends the REJECT's findings, unchanged, to the spec's
-    /// constraints after a marker and replaces the spec with `task
-    /// update-spec`. `Some(stop)` when it could not.
     fn fold(&mut self, rs: &Value, review_id: &str, attempt: i64, spec_text: &str) -> Result<Option<Stop>> {
         self.set_step("update_spec")?;
-        let folded = crate::commands::dispatch::fold_findings(&rs["findings"].to_string(), &[]);
-        let lines: Vec<String> = folded
-            .unmet
-            .iter()
-            .chain(folded.extra.iter())
-            .chain(folded.advisory.iter())
-            .cloned()
-            .collect();
+        let lines = fold_lines(&rs["findings"].to_string());
         if lines.is_empty() {
             return Ok(Some(self.spec_rewrite_needed(
                 rs,
@@ -3341,7 +3541,7 @@ impl Bg {
                 return Ok(Some(self.spec_rewrite_needed(rs, attempt, "the stored spec could not be read as a JSON object", None)))
             }
         };
-        let marker = format!("REJECT {review_id} (attempt {attempt}), folded as-is by pipeline {}:", self.id);
+        let marker = fold_marker(review_id, attempt, &self.id);
         if !spec["constraints"].is_array() {
             spec["constraints"] = json!([]);
         }
@@ -3363,9 +3563,6 @@ impl Bg {
         let file = self.dir.join(format!("step-{index:03}.spec.json"));
         let masked = self.masker.mask_text(&text).0;
         std::fs::write(&file, &masked).with_context(|| format!("writing {}", file.display()))?;
-        // The file keeps only masked text; when masking changed it, the raw
-        // spec goes to `task update-spec` through a short-lived file so its
-        // own secret refusal decides, and the file is removed at once.
         let raw = (masked != text).then(|| self.dir.join(format!(".step-{index:03}.spec.raw.tmp")));
         if let Some(raw) = &raw {
             std::fs::write(raw, &text).with_context(|| format!("writing {}", raw.display()))?;
@@ -3418,12 +3615,9 @@ impl Bg {
         }
         self.set_step("protected")?;
         let run = state::get_run(&self.conn, run_id)?.ok_or_else(|| anyhow!("run {run_id} disappeared"))?;
-        if run.attempt > self.settings.max_attempts {
-            return Ok(self.attempts_exhausted(run.attempt, None));
-        }
         let task = state::get_task(&self.conn, &self.task_id)?.ok_or_else(|| anyhow!("task {} disappeared", self.task_id))?;
         let Some(candidate) = run.candidate_commit.clone() else {
-            return Ok(Stop::new("protected_unreadable", format!("run {run_id} has no candidate commit, so its protected changes cannot be read"))
+            return Ok(Stop::new(StopReason::ProtectedUnreadable, format!("run {run_id} has no candidate commit, so its protected changes cannot be read"))
                 .next(format!("thoth status {}", self.task_id))
                 .evidence(json!({"run_id": run_id})));
         };
@@ -3438,7 +3632,7 @@ impl Bg {
             &self.root,
         );
         let unreadable = |why: String| {
-            Stop::new("protected_unreadable", why)
+            Stop::new(StopReason::ProtectedUnreadable, why)
                 .next(format!("thoth evidence list {}", self.task_id))
                 .next(format!("thoth review packet {}", self.task_id))
                 .evidence(json!({"run_id": run_id, "warnings": warnings, "error": again}))
@@ -3462,26 +3656,156 @@ impl Bg {
             )));
         };
         let left = crate::protected::uncovered(&changes, &crate::protected::approved_pairs(&self.conn, run_id)?);
-        if !left.is_empty() {
-            let listed: Vec<String> = left.iter().map(|c| format!("{} ({}, {})", c.path, c.status, c.kind)).collect();
-            return Ok(Stop::new(
-                "needs_approval",
-                format!(
-                    "run {run_id} changed protected files nobody has approved yet: {}; read the change, then \
-                     approve it yourself and start the pipeline again (it never approves for you)",
-                    listed.join(", ")
-                ),
-            )
+        if left.is_empty() {
+            return self.verify(run_id);
+        }
+        let (left, diff_code, by_allowance) = match self.auto_approve(&run, left.clone(), &latest.code)? {
+            Some(a) => (a.left, a.diff_code, Some(a.approved)),
+            None => (left, latest.code.clone(), None),
+        };
+        if left.is_empty() {
+            return self.verify(run_id);
+        }
+        let listed: Vec<String> = left.iter().map(|c| format!("{} ({}, {})", c.path, c.status, c.kind)).collect();
+        let summary = match by_allowance {
+            None => format!(
+                "run {run_id} changed protected files nobody has approved yet: {}; read the change, then \
+                 approve it yourself and start the pipeline again (it never approves for you)",
+                listed.join(", ")
+            ),
+            Some(n) => format!(
+                "run {run_id} changed protected files nobody has approved yet: {}; {}; read the change, then \
+                 approve the rest yourself and start the pipeline again (the pipeline approves only the \
+                 modified test files the spec's protected_changes_allowed lists)",
+                listed.join(", "),
+                match n {
+                    0 => "the spec's allowance approved none of them".to_string(),
+                    1 => "1 change was approved by the spec's allowance".to_string(),
+                    n => format!("{n} changes were approved by the spec's allowance"),
+                }
+            ),
+        };
+        Ok(Stop::new(StopReason::NeedsApproval, summary)
             .next(format!("thoth review packet {}", self.task_id))
             .next(format!("thoth checks approve --run {run_id} --reason TEXT"))
             .next(format!("thoth pipeline start {} ... (continues this candidate)", self.task_id))
             .evidence(json!({
                 "run_id": run_id,
-                "diff": latest.code,
+                "diff": diff_code,
                 "changes": left.iter().map(|c| c.to_json()).collect::<Vec<_>>(),
-            })));
+            })))
+    }
+
+    fn auto_approve(
+        &mut self,
+        run: &state::Run,
+        gate_left: Vec<crate::protected::Change>,
+        gate_code: &str,
+    ) -> Result<Option<AutoApproved>> {
+        let started = Instant::now();
+        let tx = db::write_tx(&self.conn)?;
+        let spec = state::get_task(&tx, &self.task_id)?
+            .ok_or_else(|| anyhow!("task {} disappeared", self.task_id))?
+            .spec;
+        let allowed = crate::spec_allowance::of_spec(&spec);
+        if allowed.is_empty() {
+            return Ok(None);
         }
-        self.verify(run_id)
+        let (diff_code, uncovered) = match crate::protected::latest_diff(&tx, run)? {
+            Some(crate::protected::LatestDiff { code, changes: Some(changes) }) => {
+                let pairs = crate::protected::approved_pairs(&tx, &run.run_id)?;
+                (code, crate::protected::uncovered(&changes, &pairs))
+            }
+            _ => (gate_code.to_string(), gate_left),
+        };
+        let (approved, left): (Vec<_>, Vec<_>) =
+            uncovered.into_iter().partition(|c| crate::spec_allowance::allows(&allowed, c));
+        if !approved.is_empty() {
+            let sha = crate::commands::spec_review::fingerprint(&spec);
+            let whys: Vec<String> = allowed
+                .iter()
+                .filter(|a| {
+                    approved
+                        .iter()
+                        .any(|c| crate::protected::normalize(&c.path) == crate::protected::normalize(&a.path))
+                })
+                .map(|a| format!("{}: {}", a.path, a.why))
+                .collect();
+            let reason = format!(
+                "pipeline {} approved what the spec's protected_changes_allowed lists (spec {}): {}",
+                self.id,
+                crate::commands::spec_review::short(&sha),
+                whys.join("; ")
+            );
+            let live_runs = crate::commands::checks::live_run_ids(&tx)?;
+            let mut detail = json!({
+                "run_id": run.run_id,
+                "diff_code": diff_code,
+                "changes": approved.iter().map(|c| c.to_json()).collect::<Vec<_>>(),
+                "approved_by": APPROVED_BY_ALLOWANCE,
+                "reason": reason,
+                "pipeline_id": self.id,
+                "spec_sha256": sha,
+                "live_runs": live_runs,
+            });
+            self.masker.mask_value(&mut detail);
+            state::append_event(
+                &tx,
+                &state::NewEvent {
+                    task_id: Some(self.task_id.clone()),
+                    run_id: Some(run.run_id.clone()),
+                    event_type: event_type::PROTECTED_CHANGE_APPROVED.to_string(),
+                    detail,
+                },
+            )?;
+        }
+        self.step_index += 1;
+        let index = self.step_index;
+        let result = json!({
+            "run_id": run.run_id,
+            "approved": approved.iter().map(|c| c.to_json()).collect::<Vec<_>>(),
+            "left": left.iter().map(|c| c.to_json()).collect::<Vec<_>>(),
+        });
+        let mut detail = json!({
+            "pipeline_id": self.id,
+            "index": index,
+            "kind": "auto_approve",
+            "argv": [],
+            "exit_code": Value::Null,
+            "duration_ms": started.elapsed().as_millis() as i64,
+            "ok": true,
+            "run_id": run.run_id,
+            "error": Value::Null,
+            "stdout_bytes": 0,
+            "waited_for_slot_ms": Value::Null,
+            "result": result,
+            "entry_index": Value::Null,
+            "skipped": [],
+            "attempt": run.attempt,
+            "reason": Value::Null,
+            "warning": Value::Null,
+            "implementer_index": self.impl_index,
+            "reviewer_index": self.rev_index,
+            "attempts_used": state::max_attempt(&tx, &self.task_id)?.unwrap_or(0),
+        });
+        self.masker.mask_value(&mut detail);
+        state::append_event(
+            &tx,
+            &state::NewEvent {
+                task_id: Some(self.task_id.clone()),
+                run_id: Some(run.run_id.clone()),
+                event_type: event_type::PIPELINE_STEP.to_string(),
+                detail,
+            },
+        )?;
+        tx.commit()?;
+        self.log(&format!(
+            "step {index} auto_approve: run {} approved {} change(s) by the spec's allowance, {} left",
+            run.run_id,
+            approved.len(),
+            left.len()
+        ));
+        Ok(Some(AutoApproved { approved: approved.len(), left, diff_code }))
     }
 
     fn verify(&mut self, run_id: &str) -> Result<Stop> {
@@ -3519,7 +3843,7 @@ impl Bg {
                         })
                         .collect();
                     return Ok(Stop::new(
-                        "verify_wait_timeout",
+                        StopReason::VerifyWaitTimeout,
                         format!(
                             "no verify slot came free within {}s; held by: {}",
                             self.settings.verify_wait_seconds,
@@ -3556,14 +3880,21 @@ impl Bg {
             match classify(&out) {
                 Verified::Green => break,
                 Verified::Blocked(why) => {
-                    return Ok(Stop::new("verify_blocked", format!("verify of run {run_id} could not judge the candidate: {why}"))
+                    return Ok(Stop::new(StopReason::VerifyBlocked, format!("verify of run {run_id} could not judge the candidate: {why}"))
                         .next("thoth checks list")
                         .next("thoth checks approve --reason TEXT (or --run RUN for files the run changed)")
                         .next(format!("thoth verify {run_id} --dry-run"))
                         .evidence(json!({"run_id": run_id, "step": self.step_index, "evidence": codes, "why": why})));
                 }
                 Verified::Red(failed) => {
-                    attempts.push(json!({"step": self.step_index, "evidence": codes, "failed": failed}));
+                    let base = out.json.as_ref().map(|d| base_view(&d["base_comparison"])).unwrap_or(Value::Null);
+                    if no_new_failures(&base) {
+                        self.log(&format!(
+                            "verify of run {run_id} was red only with failures its base commit has too; going on to the review"
+                        ));
+                        break;
+                    }
+                    attempts.push(json!({"step": self.step_index, "evidence": codes, "failed": failed, "base": base}));
                     if attempts.len() < 2 {
                         self.log("verify was red; releasing the slot and trying once more");
                         continue;
@@ -3579,20 +3910,58 @@ impl Bg {
                             )
                         })
                         .collect();
-                    return Ok(Stop::new(
-                        "verify_failed",
-                        format!("verify of run {run_id} was red twice: {}", failed_ids.join(", ")),
-                    )
+                    let mut summary = format!("verify of run {run_id} was red twice: {}", failed_ids.join(", "));
+                    let compared: Vec<String> = attempts
+                        .last()
+                        .and_then(|a| a["base"]["checks"].as_array().cloned())
+                        .unwrap_or_default()
+                        .iter()
+                        .map(base_entry_text)
+                        .collect();
+                    if !compared.is_empty() {
+                        summary.push_str(&format!("; against the base commit: {}", compared.join("; ")));
+                    }
+                    return Ok(Stop::new(StopReason::VerifyFailed, summary)
                     .next(format!("thoth evidence list {}", self.task_id))
                     .next(format!("thoth verify {run_id} --json"))
                     .evidence(json!({"run_id": run_id, "attempts": attempts})));
                 }
             }
         }
+        if let Some(stop) = self.deferred()? {
+            return Ok(stop);
+        }
         self.review(run_id)
     }
 
-    // --- AC8: the review ------------------------------------------------------------------
+    fn deferred(&self) -> Result<Option<Stop>> {
+        let task = state::get_task(&self.conn, &self.task_id)?.ok_or_else(|| anyhow!("task {} disappeared", self.task_id))?;
+        if !crate::batch_review::waits(&task.status) {
+            return Ok(None);
+        }
+        let Some(d) = crate::batch_review::deferral(&self.conn, &self.task_id)? else {
+            bail!("task {} waits for a batch review but has no review_deferred event", self.task_id);
+        };
+        self.log(&format!("run {} waits for a batch review; no reviewer is started", d.run_id));
+        let mut stop = Stop::new(
+            StopReason::ReviewDeferred,
+            format!(
+                "verify of run {} was accepted and task {} is marked for batch review ({}), so no reviewer was started; branch {} at commit {} may be merged without a review of its own, and the task waits for a batch review",
+                d.run_id, self.task_id, d.reason, d.branch, d.candidate_commit
+            ),
+        )
+        .next(format!("thoth status {} --json", self.task_id))
+        .evidence(json!({
+            "run_id": d.run_id,
+            "merge_branch": d.branch,
+            "merge_commit": d.candidate_commit,
+            "reason": d.reason,
+        }));
+        if !d.base_failures.is_empty() {
+            stop = self.with_base_failures(stop, &d.run_id);
+        }
+        Ok(Some(stop))
+    }
 
     fn review(&mut self, target: &str) -> Result<Stop> {
         let start = self.rev_index;
@@ -3602,11 +3971,6 @@ impl Bg {
     fn review_from(&mut self, target: &str, plan: RevPlan) -> Result<Stop> {
         if self.stop_requested()? {
             return Ok(self.stopped(None));
-        }
-        if let Some(run) = state::get_run(&self.conn, target)? {
-            if run.attempt > self.settings.max_attempts {
-                return Ok(self.attempts_exhausted(run.attempt, None));
-            }
         }
         let st = self.status()?;
         let candidate = find_run(&st, target).cloned().unwrap_or(Value::Null);
@@ -3668,11 +4032,11 @@ impl Bg {
             if !out.ok {
                 let err = out.error.clone().unwrap_or_else(|| "review start failed".into());
                 self.note(true, pos, format!("review start refused: {err}"), None);
-                if is_auth_refusal(&err) || is_reserve_refusal(&err) {
+                if !crate::review_standard::is_refusal(&err) && (is_auth_refusal(&err) || is_reserve_refusal(&err)) {
                     skipped.push(json!({"profile": e.profile, "reason": format!("review start refused: {err}")}));
                     continue;
                 }
-                return Ok(Stop::new("review_start_refused", format!("review start with {} was refused: {err}", e.text()))
+                return Ok(Stop::new(StopReason::ReviewStartRefused, format!("review start with {} was refused: {err}", e.text()))
                     .next(format!("thoth status {}", self.task_id))
                     .evidence(json!({"step": index, "error": err})));
             }
@@ -3692,10 +4056,384 @@ impl Bg {
         ))
     }
 
+    fn spec_show(&self) -> Result<Value> {
+        let c = self.cli(&["spec", "review", "show", &self.task_id, "--json"])?;
+        c.json
+            .clone()
+            .filter(|_| c.code == Some(0))
+            .ok_or_else(|| anyhow!("thoth spec review show {} --json failed: {}", self.task_id, c.error()))
+    }
+
+    fn spec_list(&self, kind: SpecRun) -> &[Entry] {
+        match kind {
+            SpecRun::Review => &self.settings.spec_reviewers,
+            SpecRun::Confirm => &self.settings.spec_authors,
+        }
+    }
+
+    fn note_spec(&mut self, kind: SpecRun, pos: usize, outcome: String, run: Option<&str>) {
+        let e = self.spec_list(kind)[pos].clone();
+        let label = match kind {
+            SpecRun::Review => "spec reviewer",
+            SpecRun::Confirm => "spec author",
+        };
+        self.log(&format!("{label} entry {} ({}): {outcome}", pos + 1, e.text()));
+        let v = json!({
+            "entry_index": pos + 1,
+            "profile": e.profile,
+            "model": e.model,
+            "effort": e.effort,
+            "outcome": outcome,
+            "run_id": run,
+        });
+        match kind {
+            SpecRun::Review => self.spec_rev_history.push(v),
+            SpecRun::Confirm => self.spec_author_history.push(v),
+        }
+    }
+
+    fn restart_command(&self) -> String {
+        let mut out = format!("thoth pipeline start {}", self.task_id);
+        for (flag, list) in [
+            ("--implementer", &self.settings.implementers),
+            ("--reviewer", &self.settings.reviewers),
+            ("--spec-reviewer", &self.settings.spec_reviewers),
+            ("--spec-author", &self.settings.spec_authors),
+        ] {
+            for e in list {
+                out.push_str(&format!(" {flag} {}", shell_word(&e.text())));
+            }
+        }
+        out.push_str(" --reason TEXT");
+        out
+    }
+
+    fn spec_gate(&mut self, live: Option<&str>) -> Result<Option<Stop>> {
+        if self.settings.spec_reviewers.is_empty() {
+            return Ok(None);
+        }
+        let sr = self.spec_show()?;
+        if sr["required_before_dispatch"] != true || sr["approved"] == true {
+            return Ok(None);
+        }
+        if let Some(run) = live {
+            self.log(&format!("waiting for the live spec reviewer run {run} before the spec review step"));
+            return self.wait_spec(run, SpecRun::Review, None);
+        }
+        if sr["stalled"] == true {
+            return Ok(Some(self.spec_stalled(&sr)));
+        }
+        self.spec_runs_from(SpecRun::Review, 0, None)
+    }
+
+    fn launch_spec(
+        &mut self,
+        kind: SpecRun,
+        e: &Entry,
+        pos: usize,
+        skipped: &[Value],
+    ) -> Result<std::result::Result<String, String>> {
+        let total = self.spec_list(kind).len();
+        let index = self.begin_step();
+        let (step_kind, mut args, label): (&str, Vec<String>, &str) = match kind {
+            SpecRun::Review => (
+                "spec_review",
+                vec!["spec".into(), "review".into(), "start".into(), self.task_id.clone(), "--edit".into()],
+                "spec review, spec reviewer entry",
+            ),
+            SpecRun::Confirm => (
+                "spec_confirm",
+                vec!["spec".into(), "review".into(), "confirm".into(), self.task_id.clone()],
+                "spec review confirm, spec author entry",
+            ),
+        };
+        args.extend(["--profile".into(), e.profile.clone(), "--model".into(), e.model.clone()]);
+        if let Some(effort) = &e.effort {
+            args.extend(["--effort".into(), effort.clone()]);
+        }
+        args.extend([
+            "--reason".into(),
+            format!("pipeline {} step {index}: {label} {} of {total}: {}", self.id, pos + 1, self.settings.reason),
+            "--json".into(),
+        ]);
+        let ran = self.run_step(step_kind, &args, index);
+        let result = serde_json::from_str::<Value>(ran.stdout.trim()).ok().filter(Value::is_object).map(|v| {
+            json!({
+                "mode": v["mode"],
+                "spec_sha256": v["spec_sha256"],
+                "profile": v["profile"],
+                "model": v["model"],
+                "effort": v["effort"],
+                "confirms_spec_review_id": v["confirms_spec_review_id"],
+            })
+        });
+        let meta = StepMeta { entry_index: Some(pos + 1), skipped: skipped.to_vec(), result, ..Default::default() };
+        let out = self.finish_step(index, step_kind, &args, &ran, None, meta)?;
+        if !out.ok {
+            return Ok(Err(out.error.unwrap_or_else(|| format!("{step_kind} failed"))));
+        }
+        Ok(Ok(out.json.as_ref().and_then(|v| v["run_id"].as_str()).unwrap_or("").to_string()))
+    }
+
+    fn spec_runs_from(&mut self, kind: SpecRun, start: usize, cause: Option<Cause>) -> Result<Option<Stop>> {
+        let total = self.spec_list(kind).len();
+        let (step, command) = match kind {
+            SpecRun::Review => ("spec_review", "spec review start"),
+            SpecRun::Confirm => ("spec_confirm", "spec review confirm"),
+        };
+        let mut skipped: Vec<Value> = Vec::new();
+        for pos in start..total {
+            if self.stop_requested()? {
+                return Ok(Some(self.stopped(None)));
+            }
+            let e = self.spec_list(kind)[pos].clone();
+            self.set_step(step)?;
+            let u = self.preflight(role::REVIEWER, &e, pos)?;
+            if !u.ok {
+                let why = u.why.unwrap_or_default();
+                skipped.push(json!({"profile": e.profile, "reason": why}));
+                self.note_spec(kind, pos, format!("skipped: {why}"), None);
+                continue;
+            }
+            match self.launch_spec(kind, &e, pos, &skipped)? {
+                Err(err) => {
+                    let why = format!("{command} refused: {err}");
+                    skipped.push(json!({"profile": e.profile, "reason": why}));
+                    self.note_spec(kind, pos, why, None);
+                }
+                Ok(run) => {
+                    self.note_spec(kind, pos, format!("started run {run}"), Some(&run));
+                    if self.stop_requested()? {
+                        return Ok(Some(self.stopped(Some(&run))));
+                    }
+                    return self.wait_spec(&run, kind, Some(pos));
+                }
+            }
+        }
+        Ok(Some(match kind {
+            SpecRun::Review => self.spec_exhausted(start, cause.as_ref()),
+            SpecRun::Confirm => {
+                let sr = self.spec_show()?;
+                self.spec_no_author(&sr, start, cause.as_ref())
+            }
+        }))
+    }
+
+    fn wait_spec(&mut self, run: &str, kind: SpecRun, pos: Option<usize>) -> Result<Option<Stop>> {
+        self.set_step(match kind {
+            SpecRun::Review => "wait_spec_review",
+            SpecRun::Confirm => "wait_spec_confirm",
+        })?;
+        let waited = match self.wait_run(run)? {
+            Ok(v) => v,
+            Err(stop) => return Ok(Some(stop)),
+        };
+        let st = self.status()?;
+        let r = find_run(&st, run).cloned().unwrap_or(Value::Null);
+        if st["status"] == "cancelled" {
+            return Ok(Some(self.task_cancelled(Some(run))));
+        }
+        let sr = self.spec_show()?;
+        if sr["approved"] == true {
+            self.log(&format!("the current spec has an APPROVE after run {run}; going on to dispatch"));
+            return Ok(None);
+        }
+        if sr["required_before_dispatch"] != true {
+            self.log(&format!("the spec review gate no longer applies after run {run}; going on to dispatch"));
+            return Ok(None);
+        }
+        if sr["stalled"] == true {
+            return Ok(Some(self.spec_stalled(&sr)));
+        }
+        let why = r["interrupted_reason"].as_str().unwrap_or("").to_string();
+        if r["status"] == "interrupted" && matches!(why.as_str(), "quota" | "auth") {
+            if let Some(p) = pos {
+                self.note_spec(kind, p, format!("run {run} stopped ({why}); moving on"), Some(run));
+            }
+            let cause = self.run_cause(run, &r, &waited["brief"]);
+            return self.spec_runs_from(kind, pos.map(|p| p + 1).unwrap_or(0), Some(cause));
+        }
+        if kind == SpecRun::Review && sr["pending_edits"] == true && sr["newest"]["reviewer_run_id"] == run {
+            return self.spec_runs_from(SpecRun::Confirm, 0, None);
+        }
+        Ok(Some(self.spec_revise(&sr, run, &r, kind)))
+    }
+
+    fn spec_revise_next(&self, sr: &Value) -> Vec<String> {
+        let mut next = vec![format!("thoth spec review show {} --json", self.task_id)];
+        if sr["pending_edits"] == true {
+            next.push(format!(
+                "thoth spec review confirm {} --profile P --model M --effort E --reason TEXT",
+                self.task_id
+            ));
+        }
+        next.push(format!("thoth task update-spec {} -f FILE --json", self.task_id));
+        next.push(self.restart_command());
+        next
+    }
+
+    fn spec_evidence(&self, sr: &Value, run: Option<&str>) -> serde_json::Map<String, Value> {
+        let mut evidence = serde_json::Map::new();
+        evidence.insert("run_id".into(), json!(run));
+        evidence.insert("spec_review_id".into(), sr["newest"]["spec_review_id"].clone());
+        evidence.insert("verdict".into(), sr["newest"]["verdict"].clone());
+        for key in ["spec_sha256", "revise_streak", "pending_edits"] {
+            evidence.insert(key.into(), sr[key].clone());
+        }
+        evidence
+    }
+
+    fn spec_revise(&self, sr: &Value, run: &str, r: &Value, kind: SpecRun) -> Stop {
+        let newest = &sr["newest"];
+        let label = match kind {
+            SpecRun::Review => "spec review",
+            SpecRun::Confirm => "author check",
+        };
+        let what = if newest["reviewer_run_id"] == run {
+            format!(
+                "{label} {} by run {run} is a {} ({} REVISE in a row)",
+                newest["spec_review_id"].as_str().unwrap_or("?"),
+                newest["verdict"].as_str().unwrap_or("?"),
+                sr["revise_streak"]
+            )
+        } else {
+            format!(
+                "{label} run {run} ended {} ({}){} without a spec review",
+                r["status"].as_str().unwrap_or("?"),
+                r["interrupted_reason"].as_str().unwrap_or("no reason recorded"),
+                r["error_text"].as_str().map(|e| format!(": {e}")).unwrap_or_default()
+            )
+        };
+        let pending = if sr["pending_edits"] == true {
+            format!("; {} edit(s) still wait for the author", newest["edit_count"])
+        } else {
+            String::new()
+        };
+        let mut stop = Stop::new(
+            StopReason::SpecRevise,
+            brief_lead(
+                &sr["brief"],
+                format!(
+                    "{what}; the current spec of task {} has no APPROVE{pending}, so nothing was dispatched; \
+                     rewrite the spec, then start the pipeline again",
+                    self.task_id
+                ),
+            ),
+        );
+        for n in self.spec_revise_next(sr) {
+            stop = stop.next(n);
+        }
+        stop.evidence(Value::Object(self.spec_evidence(sr, Some(run))))
+    }
+
+    fn spec_no_author(&self, sr: &Value, start: usize, cause: Option<&Cause>) -> Stop {
+        let total = self.settings.spec_authors.len();
+        let listed: Vec<String> = self
+            .spec_author_history
+            .iter()
+            .map(|h| {
+                format!(
+                    "entry {} {}:{}{}: {}",
+                    h["entry_index"],
+                    h["profile"].as_str().unwrap_or("?"),
+                    h["model"].as_str().unwrap_or("?"),
+                    h["effort"].as_str().map(|e| format!(":{e}")).unwrap_or_default(),
+                    h["outcome"].as_str().unwrap_or("")
+                )
+            })
+            .collect();
+        let searched = if total == 0 {
+            "no --spec-author was given".to_string()
+        } else if start >= total {
+            format!("the spec author list has no entry after entry {start} of {total}")
+        } else {
+            format!("searched spec author entries {} to {total} of {total}", start + 1)
+        };
+        let rest = format!(
+            "{}spec review {} is a REVISE with {} edit(s) waiting for the author, and no usable spec author \
+             entry is left: {searched}{}; nothing was dispatched",
+            cause.map(|c| format!("{}; ", c.what)).unwrap_or_default(),
+            sr["newest"]["spec_review_id"].as_str().unwrap_or("?"),
+            sr["newest"]["edit_count"],
+            if listed.is_empty() { String::new() } else { format!(" ({})", listed.join("; ")) }
+        );
+        let mut stop = Stop::new(StopReason::SpecRevise, brief_lead(cause.map(|c| &c.brief).unwrap_or(&sr["brief"]), rest));
+        for n in cause.map(|c| c.next.as_slice()).unwrap_or_default() {
+            stop = stop.next(n.clone());
+        }
+        for n in self.spec_revise_next(sr) {
+            stop = stop.next(n);
+        }
+        let mut evidence = self.spec_evidence(sr, sr["newest"]["reviewer_run_id"].as_str());
+        evidence.insert("entries".into(), json!(self.spec_author_history));
+        stop.evidence(Value::Object(evidence))
+    }
+
+    fn spec_stalled(&self, sr: &Value) -> Stop {
+        Stop::new(
+            StopReason::SpecReviewStalled,
+            brief_lead(
+                &sr["brief"],
+                format!(
+                    "task {} is stuck: its spec was sent back by {} spec reviews in a row (newest {}); the \
+                     spec review gate stops for the human and nothing more is launched",
+                    self.task_id,
+                    sr["revise_streak"],
+                    sr["newest"]["spec_review_id"].as_str().unwrap_or("?")
+                ),
+            ),
+        )
+        .next(format!("thoth spec review show {} --json", self.task_id))
+        .next(format!("thoth task update-spec {} -f FILE --json", self.task_id))
+        .next(format!("thoth spec review record {} -f FILE --json", self.task_id))
+        .next(format!("thoth task close {} --reason TEXT", self.task_id))
+        .evidence(Value::Object(self.spec_evidence(sr, sr["newest"]["reviewer_run_id"].as_str())))
+    }
+
+    fn spec_exhausted(&self, start: usize, cause: Option<&Cause>) -> Stop {
+        let total = self.settings.spec_reviewers.len();
+        let listed: Vec<String> = self
+            .spec_rev_history
+            .iter()
+            .map(|h| {
+                format!(
+                    "entry {} {}:{}{}: {}",
+                    h["entry_index"],
+                    h["profile"].as_str().unwrap_or("?"),
+                    h["model"].as_str().unwrap_or("?"),
+                    h["effort"].as_str().map(|e| format!(":{e}")).unwrap_or_default(),
+                    h["outcome"].as_str().unwrap_or("")
+                )
+            })
+            .collect();
+        let searched = if start >= total {
+            format!("the list has no entry after entry {start} of {total}")
+        } else {
+            format!("searched entries {} to {total} of {total}", start + 1)
+        };
+        let rest = format!(
+            "{}no usable spec reviewer entry is left (every remaining entry was skipped, refused or stopped on \
+             quota or auth): {searched}; nothing was dispatched. {}",
+            cause.map(|c| format!("{}; ", c.what)).unwrap_or_default(),
+            if listed.is_empty() { "No entry was tried.".to_string() } else { listed.join("; ") }
+        );
+        let mut stop = Stop::new(StopReason::SpecReviewersExhausted, brief_lead(cause.map(|c| &c.brief).unwrap_or(&Value::Null), rest));
+        for n in cause.map(|c| c.next.as_slice()).unwrap_or_default() {
+            stop = stop.next(n.clone());
+        }
+        let mut evidence = cause.map(|c| c.evidence.clone()).unwrap_or_default();
+        evidence.insert("start_entry".into(), json!(start + 1));
+        evidence.insert("entries".into(), json!(self.spec_rev_history));
+        stop.next(format!("thoth spec review show {} --json", self.task_id))
+            .next(format!("thoth recommend --role reviewer --task {} --json", self.task_id))
+            .next(format!("thoth pipeline start {} ... (with more or other --spec-reviewer entries)", self.task_id))
+            .evidence(Value::Object(evidence))
+    }
+
     fn needs_fix(&self, rs: &Value) -> Stop {
         let edit_run = rs["reviewer_run_id"].as_str().unwrap_or("EDIT_RUN").to_string();
         Stop::new(
-            "needs_fix_confirmation",
+            StopReason::NeedsFixConfirmation,
             brief_lead(
                 &rs["brief"],
                 format!(
@@ -3714,6 +4452,37 @@ impl Bg {
         .evidence(json!({"review_id": rs["review_id"], "reviewer_run_id": rs["reviewer_run_id"], "fix": rs["fix"]}))
     }
 
+    fn base_failures(&self, target: &str) -> Option<Value> {
+        let details = state::event_details_of_run(&self.conn, target, event_type::VERIFY_RAN).ok()?;
+        let newest = details
+            .iter()
+            .rev()
+            .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+            .find(|d| d["at_commit"].is_null())?;
+        crate::base_compare::shared_failures(&newest["base_comparison"]).map(Value::Array)
+    }
+
+    fn with_base_failures(&self, mut stop: Stop, target: &str) -> Stop {
+        let Some(failures) = self.base_failures(target) else {
+            return stop;
+        };
+        let named: Vec<String> = failures
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|c| {
+                let n = c["failing"].as_array().map(Vec::len).unwrap_or(0);
+                format!("{} ({n} {})", c["check_id"].as_str().unwrap_or("?"), if n == 1 { "test" } else { "tests" })
+            })
+            .collect();
+        stop.summary.push_str(&format!(
+            "; verify was red only with failures the base commit has too: {}",
+            named.join(", ")
+        ));
+        stop.evidence["base_failures"] = failures;
+        stop
+    }
+
     fn wait_review(&mut self, run: &str, target: &str, pos: usize, retry: RevRetry) -> Result<Stop> {
         self.set_step("wait_review")?;
         if let Err(stop) = self.wait_run(run)? {
@@ -3722,7 +4491,7 @@ impl Bg {
         let rs = self.review_show()?;
         let st = self.status()?;
         if rs["pending_fix"] == true {
-            return Ok(self.needs_fix(&rs));
+            return Ok(self.fix_stop(&rs));
         }
         let task_status = st["status"].as_str().unwrap_or("").to_string();
         if task_status == "cancelled" {
@@ -3735,26 +4504,29 @@ impl Bg {
         let profile = r["profile"].as_str().unwrap_or("?").to_string();
         let total = self.settings.reviewers.len();
         Ok(match (verdict, task_status.as_str()) {
-            (Some("PASS"), "pass") => match (rs["merge_branch"].as_str(), rs["merge_commit"].as_str()) {
-                (Some(b), Some(c)) => Stop::new(
-                    "pass",
-                    brief_lead(&rs["brief"], format!("PASS: merge branch {b} at commit {c}; read the change before you merge it")),
-                )
-                .next(show_cmd)
-                .evidence(json!({"reviewer_run_id": run, "review_id": rs["review_id"], "merge_branch": b, "merge_commit": c})),
-                _ => Stop::new(
-                    "merge_target_unavailable",
-                    brief_lead(&rs["brief"], "PASS, but review show names no merge branch and commit; nothing is guessed".to_string()),
-                )
-                .next(show_cmd)
-                .evidence(evidence),
-            },
+            (Some("PASS"), "pass") => self.with_base_failures(
+                match (rs["merge_branch"].as_str(), rs["merge_commit"].as_str()) {
+                    (Some(b), Some(c)) => Stop::new(
+                        StopReason::Pass,
+                        brief_lead(&rs["brief"], format!("PASS: merge branch {b} at commit {c}; read the change before you merge it")),
+                    )
+                    .next(show_cmd)
+                    .evidence(json!({"reviewer_run_id": run, "review_id": rs["review_id"], "merge_branch": b, "merge_commit": c})),
+                    _ => Stop::new(
+                        StopReason::MergeTargetUnavailable,
+                        brief_lead(&rs["brief"], "PASS, but review show names no merge branch and commit; nothing is guessed".to_string()),
+                    )
+                    .next(show_cmd)
+                    .evidence(evidence),
+                },
+                target,
+            ),
             (Some("REJECT"), _) => {
                 let next = self.impl_index + 1;
                 return self.after_reject(&rs, next);
             }
             (_, "unverified") => Stop::new(
-                "review_unverified",
+                StopReason::ReviewUnverified,
                 brief_lead(&rs["brief"], format!("the review by run {run} left task {} unverified", self.task_id)),
             )
             .next(show_cmd)
@@ -3837,7 +4609,7 @@ impl Bg {
                         );
                     }
                     _ => Stop::new(
-                        "review_interrupted",
+                        StopReason::ReviewInterrupted,
                         format!("reviewer run {run} ended without a verdict; task {} is still {task_status}", self.task_id),
                     )
                     .next(format!("thoth status {}", self.task_id))
@@ -3853,7 +4625,7 @@ impl Bg {
                 }
             }
             (Some(v), other) => Stop::new(
-                "error",
+                StopReason::Error,
                 format!("review verdict {v} left task {} '{other}', which this pipeline does not handle", self.task_id),
             )
             .next(show_cmd)
@@ -3862,7 +4634,6 @@ impl Bg {
     }
 }
 
-/// Whole numbers without a decimal point.
 fn fmt_percent(p: f64) -> String {
     if p.fract() == 0.0 {
         format!("{}", p as i64)
@@ -3871,9 +4642,6 @@ fn fmt_percent(p: f64) -> String {
     }
 }
 
-// SMALL-12: a pipeline recorded before LIGHT-1 can be made only by writing the
-// database, which no integration test may do, so its read-back is checked here
-// on the settings value itself (the agreed exception to the interface rule).
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3898,7 +4666,6 @@ mod tests {
     fn a_pipeline_recorded_before_light_1_reads_back_as_two_lists_from_their_flags() {
         let old = pre_light1_settings();
 
-        // what `pipeline show --json` prints under settings
         let shown = with_sources(&old);
         let (old_map, shown_map) = (old.as_object().unwrap(), shown.as_object().unwrap());
         assert_eq!(shown["implementers_source"], "flag");
@@ -3910,7 +4677,6 @@ mod tests {
             assert_eq!(&shown[k.as_str()], v, "{k}");
         }
 
-        // what the background pipeline reads
         let read: Settings = serde_json::from_value(old).unwrap();
         assert_eq!(read.implementers_source, "flag");
         assert_eq!(read.reviewers_source, "flag");
@@ -3919,7 +4685,6 @@ mod tests {
         assert_eq!(read.implementers.len(), 1);
         assert_eq!(read.reviewers.len(), 2);
 
-        // a settings value that has the four keys is returned unchanged
         let mut current = pre_light1_settings();
         let o = current.as_object_mut().unwrap();
         o.insert("implementers_source".into(), json!("default"));
@@ -3930,5 +4695,45 @@ mod tests {
         );
         o.insert("reviewers_default".into(), Value::Null);
         assert_eq!(with_sources(&current), current);
+    }
+
+    #[test]
+    fn a_pipeline_recorded_before_the_spec_lists_shows_and_reads_both_spec_lists_empty() {
+        let old = pre_light1_settings();
+        assert!(old.get("spec_reviewers").is_none() && old.get("spec_authors").is_none());
+
+        let shown = settings_view(&old);
+        assert_eq!(shown["spec_reviewers"], json!([]));
+        assert_eq!(shown["spec_authors"], json!([]));
+        assert_eq!(shown["implementers_source"], "flag");
+        assert_eq!(shown["reviewers_source"], "flag");
+        assert_eq!(shown.as_object().unwrap().len(), old.as_object().unwrap().len() + 6, "{shown}");
+        for (k, v) in old.as_object().unwrap() {
+            assert_eq!(&shown[k.as_str()], v, "{k}");
+        }
+
+        let read: Settings = serde_json::from_value(old).unwrap();
+        assert!(read.spec_reviewers.is_empty());
+        assert!(read.spec_authors.is_empty());
+        assert_eq!(read.implementers.len(), 1);
+        assert_eq!(read.reviewers.len(), 2);
+
+        let mut current = pre_light1_settings();
+        let o = current.as_object_mut().unwrap();
+        o.insert(
+            "spec_reviewers".into(),
+            json!([
+                {"profile": "claude-a", "model": "opus", "effort": "medium"},
+                {"profile": "codex-a", "model": "gpt-5.6-luna", "effort": null}
+            ]),
+        );
+        o.insert("spec_authors".into(), json!([{"profile": "claude-c", "model": "sonnet", "effort": "high"}]));
+        let shown = settings_view(&current);
+        assert_eq!(shown["spec_reviewers"], current["spec_reviewers"]);
+        assert_eq!(shown["spec_authors"], current["spec_authors"]);
+        let read: Settings = serde_json::from_value(current).unwrap();
+        let profiles: Vec<&str> = read.spec_reviewers.iter().map(|e| e.profile.as_str()).collect();
+        assert_eq!(profiles, ["claude-a", "codex-a"]);
+        assert_eq!(read.spec_authors[0].effort.as_deref(), Some("high"));
     }
 }

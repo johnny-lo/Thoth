@@ -1,11 +1,7 @@
 use crate::output;
 
-/// The commander guide, embedded at compile time so it always matches the
-/// executable that prints it. The single source is the plugin's skill file.
 const SKILL: &str = include_str!("../plugins/thoth/skills/thoth-dispatch/SKILL.md");
 
-/// Drops a leading YAML frontmatter block (first line `---` through the next
-/// line that is exactly `---`). Text without frontmatter is returned as is.
 fn strip_frontmatter(text: &str) -> &str {
     let Some(rest) = text.strip_prefix("---\n") else {
         return text;
@@ -20,7 +16,6 @@ fn strip_frontmatter(text: &str) -> &str {
     text
 }
 
-/// True when the whole line is a single HTML comment.
 fn is_comment_line(line: &str) -> bool {
     let t = line.trim();
     t.len() >= 7
@@ -42,17 +37,14 @@ fn render(source: &str) -> String {
     body.trim().to_owned()
 }
 
-/// The skill file exactly as built into this executable.
 pub fn source() -> &'static str {
     SKILL
 }
 
-/// The guide text, without frontmatter or comment lines, no trailing newline.
 pub fn text() -> String {
     render(SKILL)
 }
 
-/// Prints the guide. Reads no settings, opens no database, touches no network.
 pub fn run(json: bool) -> anyhow::Result<i32> {
     let guide = text();
     let doc = serde_json::json!({

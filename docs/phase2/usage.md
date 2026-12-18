@@ -251,6 +251,15 @@ thoth review show 01J...
 for a verdict: a task under review sits at `in_review`, which `wait` already
 returns on immediately.
 
+(REVFIX-5) At every poll, before it reads the task or the run, `thoth wait`
+(with a task or with `--run`, and the MCP `thoth_wait`) settles every run of
+the repository whose runner is gone, as `thoth status` does (see "A run stuck
+at `running`" in docs/phase1/usage.md): the run becomes `interrupted` with
+reason `crash`, an implementer run's task `interrupted` too, and the wait
+returns that state at once with exit 0. Its events name `wait` in
+`detail.settled_by`. A wait that settled a run rewrites an existing
+report.html; one that settles nothing leaves it alone.
+
 `thoth wait --run <run_id>` is the verdict handle. It blocks until that *run*
 reaches a terminal status (`completed`, `failed`, `cancelled`, `interrupted`) and
 prints the run's status plus, for a reviewer run, its verdict; for a spec
@@ -384,13 +393,50 @@ when it was not used), sorted by path, `[]` when there is none:
   file. `#[latest]`, `#[attest]`, a trailing `// test` comment and
   `#[cfg(test)]` on a function do not start one. The file is read at the
   task's base and at the candidate (CRLF read as LF, bytes that are not UTF-8
-  as replacement characters), and the region counts as changed when its base
-  lines do not all appear, whole and in order, among the candidate's lines —
-  a changed or deleted test line, tests put in another order, the region or
-  the file deleted. Inserted lines alone do not count: an edit of the
-  production code above the region, tests added to an existing region, a first
-  region added to a file that had none, and a new source file are not listed.
-  Only Rust, and only this syntax.
+  as replacement characters). REVFIX-4: the region counts as unchanged only
+  when its base lines can all be matched, whole and in order, to equal
+  candidate lines so that every run of inserted candidate lines after the
+  first matched line (a run at the end included) is a whole item put between
+  items. Each such run must pass three tests. (1) Between items: where it is
+  inserted, no comment, string, raw string or unfinished attribute is open,
+  every open brace is a module body (`mod NAME {`; a closing brace whose
+  opener is above the region counts only when the code above opens a module
+  there), and the last code before it ends in `}` or `;` or opens that
+  module (an item boundary Thoth cannot tell for sure, such as the `}` of a
+  `const` or `static` value, counts as changed). (2) Self-contained: read on
+  its own, it closes every comment, string and bracket it opens, closes none
+  it did not open, and holds no inner attribute (`#![...]`) and no inner doc
+  comment (`//!`, `/*!`). (3) Complete: its last code character is `}` or `;`,
+  or it holds only blank and comment lines, and an attribute in it belongs to
+  an item in it. Production code above the region may change freely, but the
+  first region line must be read the same way in both (not inside a comment
+  or string, inside the same modules), and the attributes directly above it
+  (a multi-line one included) and any `#![...]` above it must be unchanged.
+  REVFIX-6: those attributes are compared as written, from `#` to the
+  closing `]`: white space, blank lines, comments and the contents of
+  literals count, and only CRLF and LF line ends compare equal.
+  Braces, quotes and comment markers inside comments, strings, raw strings
+  (any number of `#`) and char literals do not count, and lifetimes are not
+  char literals. When a line cannot be read with certainty, or no matching
+  passes, the region counts as changed. So listed: a changed or deleted test
+  line, tests put in another order, the region or the file deleted, a line
+  inserted inside an existing test (`return;`), an attribute inserted on an
+  existing test (`#[ignore]`) or between its attribute and its `fn` line, a
+  comment opener, string or raw string that encloses existing tests, an inner
+  attribute put into a test module, a new attribute directly above the
+  region, and a change only inside the text of one of those attributes or of
+  a `#![...]` above the region (two spaces made one in
+  `#[should_panic(expected = "a  b")]`, a blank line removed from a
+  multi-line string literal of an attribute). Not listed: an edit of the
+  production code above the region, whole new tests, helpers, `use` lines and other items inserted between items (at
+  the start or end of a test module, in a nested test module, or between bare
+  top-level `#[test]` functions), blank and comment lines between items, a
+  first region added to a file that had none, and a new source file. Not
+  caught by design: a change outside the region that alters what the tests
+  do (the production code they call, helpers or macros above the region, the
+  `mod` line in another file, Cargo features, build scripts) and a whole new
+  item that shadows a name existing tests use. Only Rust, and only this
+  syntax.
 - `inline_test_errors` (LEAN-1) is `[{"path", "error"}]`, normally `[]`: a
   `.rs` file that could not be read at the base or at the candidate (for
   example it became a gitlink) is listed as `inline_test` anyway, never left
@@ -575,6 +621,73 @@ text (that matches the waiting loop itself). All three implementer prompts
 (Claude Code, Antigravity/agy and codex) carry it; the reviewer, spec-review,
 research-check and confirm prompts and the resume prompt do not.
 
+IMP-C2 adds three more notes to the implementer prompt:
+
+- On Windows only, the codex prompt carries a shell note after the single-run
+  note and before `## Evidence`: commands run in Windows PowerShell 5.1, a
+  program passed inline to `python -c` or `node -e` breaks on PowerShell's
+  quoting so the worker writes it to a file and runs the file, and the worker
+  does not start Git Bash (`bash` or `sh`), which has failed at start in this
+  setup, but runs its commands in PowerShell. The Claude and agy prompts and the
+  codex prompt on Linux never carry it.
+- (IMP-C3) On Windows the shell note's last sentence is the encoding sentence,
+  which every fresh codex prompt carries (the implementer's inside this note;
+  the reviewer, spec reviewer, spec author, review-fix confirmer and source
+  checker prompts as a paragraph of its own before `## Output`; a resumed run's
+  prompt does not repeat it). It tells codex that on this setup its commands run
+  in Windows PowerShell 5.1 in ConstrainedLanguage mode on a console that uses
+  the system code page (950 here), not UTF-8, and that setting
+  `[Console]::OutputEncoding` has failed there, so non-ASCII text PowerShell
+  itself prints (Chinese included) came back garbled: `Get-Content`, `cat`,
+  `type` and `gc` with or without `-Encoding UTF8`, `Select-String`,
+  `Get-ChildItem` listings, a program's output piped into a cmdlet or stored in
+  a variable, and PowerShell's own error messages. It tells codex to read files
+  with `rg -n '^' FILE` or `rg -n -C N PATTERN FILE` and history with `git
+  show`, `git diff` or `git log`, each as the only or last command of its
+  pipeline, because what rg and git print directly arrived intact (measured on
+  2026-12-05 over every codex run's `stream.jsonl`). It also says a garbled
+  PowerShell error still shows `CategoryInfo` and `FullyQualifiedErrorId` in
+  English. Because codex's shell starts in its own sandboxed console, no code
+  page Thoth sets on its own console reaches it, and no environment variable
+  changes PowerShell 5.1's console code page or language mode, so the
+  environment stays as it was and only the prompt changed. On Windows the codex reviewer prompt
+  says `Read them with rg -n '^' followed by the file's path` where it said
+  `Read them with cat`, the spec reviewer and spec author prompts for codex say
+  `Read it with rg -n '^' followed by the file's path, or with your file tool`
+  where they said `Read it with cat or your file tool`, and the codex source
+  checker says `read the local path with rg -n '^' followed by the path` for
+  `file://` URLs where it said `use cat`. On Linux those lines and the
+  paragraph are unchanged, and the Claude and agy prompts never carry either.
+- When the task's risk is `high`, the part that describes result.json says
+  that every claim except a research claim, completion and behavior claims
+  included, must cite at least one `control_plane` evidence code (a code the
+  control plane captured for this task, as listed in
+  `.agent/evidence-index.json`; a made-up code or one from another task is
+  refused) or the delivery is refused (ingest rule 5), with an example claim of
+  kind `completion` whose `evidence` array holds a code. The prompt of a task at
+  any other risk does not carry it; the claim-kind sentence is unchanged.
+- Right before the instruction to write `.agent/result.json`, every implementer
+  prompt tells the worker to go through the acceptance criteria one by one
+  before delivering, check each against its diff and the output of the commands
+  it ran, and fix any it has not met or say in the summary which one and why.
+
+READFIRST-1 adds one optional section. When the spec's `read_first` list (see
+"Spec lint") is not empty, the implementer prompt of every harness (Claude
+Code, codex, agy) carries a `## Read first` section directly after the excluded
+alternatives and before everything that follows them (the rework, reroute and
+handoff sections, then the checks section): one sentence telling the worker to
+read these repository files before it changes anything, then one line per
+entry, `- ` and the trimmed path, in the spec's order, each masked like the
+other spec values. It is there on a fresh run, a rework, a reroute and a
+handoff continuation alike, read from the run's copy of the spec. Without the
+key, or with an empty list, the prompt is the same as before byte for byte.
+The resume prompt, the code reviewer's prompt, the research source-check prompt
+and the review-fix confirmer's prompt never carry it; a spec reviewer sees the
+key only inside the stored spec it reads. Every `launch_choice` event records
+the number of listed entries as `read_first_count` (0 for every reviewer, spec
+reviewer and confirm launch), so a later batch can compare runs with and
+without the list.
+
 A task in `unverified` is still re-dispatchable, and `thoth submit` still
 works — fix the document and file it again.
 
@@ -597,6 +710,8 @@ too, since the event is the only record of why.
 ## The reviewer
 
 ### Source check for research tasks
+
+Additive (REVSTD-1): a source check does not read the setting `review-standard-file`; its prompt is unchanged and its `review_standard` is `null`.
 
 For `task_type: research`, `review start` launches an independent source checker
 using the usual reviewer role. The latest completed implementer run's latest
@@ -637,6 +752,25 @@ Thoth recomputes that verdict and refuses inconsistent reports. Criteria
 judgements are absent (or empty): the commander judges whether the report
 answers the question using `task result` and the report itself.
 
+Additive (REVINV-1): after the line about extra findings the prompt says that
+an extra finding's `evidence` holds only this task's evidence codes (the letter
+E and digits, as `thoth evidence list` names them) and, since the checker is
+given none, should be `[]`; that a source is referred to only by its id and
+its url copied unchanged; and that a `file://` source is a page like any
+other: the checker reads its local path, judges its quote with the same three
+verdicts (a path that cannot be read is `unreachable`) and writes any place in
+the file, such as a path with line numbers, in that source's `reason` or in an
+extra finding's `note`, never in `evidence`. Validation, of a reviewer run's
+report and of `review record` alike, takes an extra finding's `evidence` entry
+that, once trimmed, is not shaped like an evidence code (E in either case
+followed by one or more digits and nothing else) as a plain reference: it is
+accepted, never looked up, kept as written in the stored review, and listed
+neither in `cited` nor `unopened_citation` (`review show --json` and the
+`verdict` event). An entry shaped like a code is still a citation, and one that
+is not evidence of the task is refused at stage `citation` as before (task
+`unverified` after a reviewer run, `in_review` after `review record`). Code
+reviews keep the old rule: every entry is a citation.
+
 `review show` prints sources at the criteria table's position. `review record`
 accepts this same document for a commander who checked the sources directly.
 After REJECT, dispatch folds `not_supported` into rework `unmet` with the claim,
@@ -645,6 +779,8 @@ document's own extras, asking the worker to replace the source. PASS, REJECT
 and UNVERIFIED use the usual reviews, verdict events, records and model counts.
 
 ### Starting and reading a review
+
+Additive (REVSTD-1): with the setting `review-standard-file` set, every `review start` of a task that is not a research task (plain or edit mode, first review, a review started again after a reviewer run that left no verdict, the review of a later attempt) reads that file once before it writes anything and adds one last section to the reviewer's prompt: a heading, a paragraph saying it is the operator's review standard (it decides which findings block and which are notes, over the built-in verdict rule and category classes; a review standard in the task's constraints wins over it; notes go into advisory extra findings, blocking findings into unmet criteria or blocking extra findings; everything else in the prompt still applies), then the file's text (a leading BOM dropped, CRLF turned into LF, trimmed). Everything before that section is the prompt you get with the setting unset. The bytes read are kept with the run, so a retry of the same run gets the same text. The `--json` output and the `review_started` event gain `review_standard`: `null` when unset (or for a source check), else `{path, sha256, bytes}`. The file is unusable when it cannot be read as a regular file (`unreadable`), is over 16384 bytes (`too_large`), is not UTF-8 or holds a NUL (`not_utf8`), or holds only whitespace (`empty`); then the review does not start, exit 1, nothing is written and the task stays `in_review`, and the error names the task, the setting, the path and the reason and says to repair the file or run `thoth config unset review-standard-file`.
 
 The criteria-review instructions below apply to tasks other than research;
 research uses the source-check prompt and document above.
@@ -667,15 +803,48 @@ behind it, and refuses while **any** run of the task is still `queued` or
 `running` (the refusal names that run, its role and its status). A refused
 `review start` writes nothing and — importantly — does not touch the review
 worktree's `.agent\review.json`, so it cannot delete a live reviewer's report
-on its way out. It then:
+on its way out.
+
+PAPER-1: `review start` also refuses (exit 1, nothing written, the task stays
+`in_review`) while a check the spec's `checks` lists did not run on the run
+under review: no verify of that run names it (`no_verify_row`; a verify with
+only `--at-base` does not count), or every row that names it was refused,
+failed to run, timed out or has incomplete output (`did_not_complete`). This
+is the same list the review packet shows under `## Required checks not run`
+(REV-3), and a review started on such a run could only end in REJECT. A check
+that ran and failed does not refuse: judging the failure is the reviewer's.
+The error names the task, the run, each check with its reason, and the command
+to run next, `thoth verify RUN --json`; with `--json` the stderr document also
+has `checks_not_run`, `target_run_id` and `next_commands`. It comes right after
+the run under review and its candidate are known, before anything about the
+profile, the model, the flags, `require-reason`, the quota reserve, the
+protected-change check and the login check. It applies in every mode (no edit
+option, `--edit`, `--no-edit`) on code, docs and review tasks, not to a
+research task's source check and not to `review confirm` or `review record`.
+When a required check cannot be made to run, the way out is the one REV-3
+already has: record a REJECT with a `check_not_run` finding with `thoth review
+record`, then change the spec's `checks` or close the task.
+
+Once started, it:
 
 1. creates `worktrees\<task_id>-a<n>-review`, a **detached** checkout of the
    candidate commit — the reviewer cannot see uncommitted work and cannot move
-   any branch. If a stale `.agent\review.json` is sitting in that worktree from
+   any branch. REVFIX-4: when the checkout already exists (a dispatch after
+   UNVERIFIED keeps the attempt, so the next review reuses it), it is put back
+   at the new candidate before the reviewer starts: HEAD detached there, index
+   and tracked files restored, and every untracked or ignored file outside the
+   top-level `.agent\` and `.agents\` deleted, so an earlier reviewer's files
+   are gone; what is under `.agent\` and `.agents\` stays. This happens under
+   the start's authoritative live-run check, so a start refused because a run
+   of the task is live leaves the checkout as it was. A folder at that path
+   that is not this repository's linked checkout is refused, named and left
+   untouched, and a reset that fails refuses the start with the checkout's
+   path, writing no run and no event; `worktree_reused` is `true`. If a stale
+   `.agent\review.json` is sitting in that worktree from
    an earlier crashed review, it is deleted before the run starts (and start
    fails closed if it cannot be deleted, rather than risk ingesting it); the
    `review_started` event and `review start --json` both report
-   `cleared_stale_report`. Once the task is finished, the review worktree is
+   `cleared_stale_report`; the evidence index is published there again. Once the task is finished, the review worktree is
    removed by the next `task create`, `task close` or `thoth worktrees prune`
    (see "Worktree cleanup");
 2. launches a run with `role = reviewer`; a Claude Code profile gets the
@@ -702,13 +871,20 @@ with:
 - `--tools Read,Glob,Grep,Bash,Write,Edit` (plain tool names; a source check
   adds `WebFetch,WebSearch`). It is a fixed list, not worked out from the
   rules below, so a thoth path with parentheses or commas cannot change it;
-- `--allowedTools Read,Glob,Grep,Bash("<thoth>" evidence show *),Write(./.agent/**),Edit(./.agent/**)`,
+- `--allowedTools Read,Glob,Grep,Bash("<thoth>" evidence show *),Write(//P/.agent/**),Edit(//P/.agent/**)`,
   where `<thoth>` is the absolute path of the thoth executable, exactly as the
   code review prompt writes its `"<thoth>" evidence show ...` commands (a source
   check adds `,WebFetch,WebSearch`). Bash is pre-approved only for that one
   command; Write and Edit only for paths under `.agent/` of the run's worktree
   (the reviewer's working directory). There is no bare `Bash`, `Write` or
-  `Edit` entry;
+  `Edit` entry. `P` is that worktree's absolute path in POSIX form without its
+  leading slash: on Windows the drive letter is lowercased, backslashes become
+  slashes and a `\\?\` prefix is dropped (`C:\Users\me\wt` gives
+  `//c/Users/me/wt/.agent/**`; `\\?\UNC\server\share\wt` and
+  `\\server\share\wt` both give `//server/share/wt/.agent/**`); on Linux `/home/me/wt` gives
+  `//home/me/wt/.agent/**`. The rule is absolute because Claude Code resolves a
+  relative (`./`) rule against the session's current directory, which a Bash
+  `cd` moves, and the report could then no longer be written;
 - `--permission-mode dontAsk`: Claude Code denies every tool use no rule
   pre-approves, so any other shell command and any write outside `.agent/`,
   by any tool including Bash, is refused;
@@ -860,6 +1036,30 @@ always there for a review that had something to mark, and
 the `verdict` event has a `prior_rejection` summary. A confirm's record
 copies the edit review's marks. `thoth review record` is checked the same way.
 
+**Review round (IMP-A1b, additive).** Every code review prompt (every
+harness, plain and edit mode, so also the pipeline's review step) has a
+section `## Review round` right after `## Previous rejection to mark` and
+before the edit-mode section. The round is the task's number of review
+records plus one. Round 1, a round after a review that was not a REJECT, and a
+round whose change since cannot be worked out (a commit not recorded, or git
+failing) review the whole candidate against every criterion; the section says
+which reason applies. Otherwise the round is scoped to the previous REJECT: the
+section names it, the commit it judged, the base and the candidate under
+review, lists its findings (or points at the ones under `## Previous rejection
+to mark`) and the criteria it judged met, and gives the change since (the same
+commit, or `BASE..NEW` with one `- PATH (+ADDED -DELETED)` line per changed
+file and the `git diff BASE NEW` command). After a fix confirmation's REJECT
+the change is counted from the candidate the dropped fix was built on, where
+the rework starts, and the dropped fix's files are listed too. Round 2 checks
+the findings, the change and what it touches, and a criterion judged met that
+the change does not touch is judged met again with its codes; round 3 and
+later check only the findings and whether the change fixes them. A spec change
+since the previous review (its `spec_updated` events, see `task update-spec`)
+never hides the change: the pipeline's fold of that review keeps the scope, a
+change of criteria only has those criteria judged in full, and any other change
+has every criterion judged afresh. The verdict rule is unchanged. A fix
+confirmer, a research source check and a spec reviewer get no such section.
+
 **Required checks (REV-3).** A check the task's current spec lists under
 `checks` is required (a spec without `checks`, or with `[]`, requires none,
 even though `verify` then runs every approved check). It ran when a `verify`
@@ -891,6 +1091,29 @@ the fix's verify is recorded: with a required check that did not run there,
 its verdict is REJECT whatever the confirmer said, with one `check_not_run`
 finding per check, and its `verdict` event records the list too. A research
 source check is not covered by this rule.
+
+**Failures compared with the base (VBASE-1b, new; changes what a reviewer is
+told).** Every code review prompt (Claude, codex and Antigravity; plain and
+edit mode; and so the pipeline's review step) has a section `## Failures
+compared with the base` after `## Required checks not run` and before
+`## Previous rejection to mark`. It starts with the rule: Thoth compared the
+failing `cargo test` checks it could read with the same check at the task's
+base commit; a failure listed as `same_as_base` was already there before
+this change and is not a block for it (no unmet criterion, no blocking
+finding, no REJECT because of it; the reviewer says in a note that it also
+fails at the base), unless a criterion asks for that very test or check to
+pass, which is judged by that test's own result; a failure listed as
+`introduced`, and a check listed as `undecided`, are judged as before; a
+`verify@base: ` row still never proves that a check passed. Then one line per
+entry of the `base_comparison` that `thoth verify RUN` recorded in the newest
+`verify_ran` of the reviewed run (the `target_run_id` of the review's
+`review_started`) that is not a `--at-base` one, as in the packet's section
+of the same name (each value masked). Without such a verify, or when its
+`base_comparison` is null, the section says no failing check was compared;
+when Thoth cannot read the target or the comparison, it says so and tells
+the reviewer to judge from the evidence index. A research source check, a
+fix confirmer and a spec review get no such section. Thoth refuses no report
+because of it: the reviewer judges with it.
 
 Both are read case-insensitively and stored as `S`/`M`/`L` and lower-case
 names; a blank value or `none` counts as absent (the codex and agy reviewers'
@@ -1006,6 +1229,8 @@ collects them from `advisory` into the backlog's small-fixes list.
 
 ### Reviewer fixes, author confirms
 
+Additive (REVSTD-1): an edit review reads the review standard file like any `review start`, and its section comes after the edit-mode section. `review confirm` reads it too: the confirmer's prompt ends with the same kind of section, which says that a review standard in the task's constraints takes precedence and that an edit gets `revise` only for a reason about it that blocks under the standard in force (other remarks go into the edit's `ok` note). The confirm's `--json` and `review_started` event carry `review_standard`, and an unusable file refuses the confirm before anything is written.
+
 A REJECT whose findings are small does not have to cost a whole new attempt.
 In edit mode the reviewer may attach the fix itself; Thoth applies it where
 nothing else lives, the commander re-runs the checks on it, and a model the
@@ -1069,6 +1294,14 @@ fixed bounds, measured with git against the candidate:
   advisory unmet criterion stays `unmet` with its note, evidence, size and
   category, as the edit review judged it, and an advisory extra finding keeps
   its size and category, so `review show` lists both under `advisory`;
+- (IMP-A1a, stage `behaviour_coverage`, right after `size`) every extra
+  finding whose category is blocking or not given, other than
+  `check_not_run`, has an edit whatever its severity, a `minor` one included,
+  and the review has no `spec_error` finding (a spec contradiction asks for a
+  spec rewrite, which a fix never makes): a fix is kept for confirmation only
+  when it covers every behaviour finding, otherwise it is refused at stage
+  `behaviour_coverage` like any refused fix and the REJECT routes as usual
+  (`rework`, or `spec_error`);
 - at most 40 changed lines (added plus deleted, a replaced line counts 2) in at
   most 3 files, plain text only;
 - no file that parses as a Thoth spec, before or after;
@@ -1108,14 +1341,29 @@ The confirmer reads `.agent/review-fix-input/` (the spec, the findings, the
 completed edits, the patch) and answers ok or revise for each edit; it does
 not review again and adds no finding.
 
-APPROVE with a green verify is PASS: `review show` then gives `merge_branch`
+(VBASE-1b, changed) APPROVE is PASS when the fix's verify has no new
+failures and no required check is missing: the verify is green, or it is red
+and the `base_comparison` that verify recorded against the task's base commit
+has `decision` `no_new_failures` (every failing check fails only tests the
+base commit fails too). `review confirm --json`, the confirm's
+`review_started` and its `verdict` carry this as `fix_verify.no_new_failures`
+next to `ok` (still: green) and `fix_verify.base` (null without a
+comparison, else `{"decision","checks":[{"check_id","comparison","reason",
+"introduced","candidate_evidence","base_evidence"}]}`); `review show`'s
+`fix.verify.no_new_failures` says the same of the verify it reports. The
+confirmer still never sees the verify. `review show` then gives `merge_branch`
 and `merge_commit`, the fix branch and its commit. The PASS record marks each
-criterion an edit was bound to met by the fix; an advisory finding no edit
+criterion an edit was bound to met by the fix; over a red verify, the note of
+each criterion the fix changed from unmet to met also names the
+`same_as_base` checks. An advisory finding no edit
 was bound to stays as it was (see the size rule above). PASS means the fix may be
 merged, not that it was; the commander reads the difference and merges it
-themselves. A REVISE or a red verify (or one whose output was not collected in
-full) is not adopted: REJECT, with the original findings plus one line per
-revise, one for the red verify, (REV-3) one `check_not_run` finding per
+themselves. A REVISE or a verify with new failures (a check that introduced
+tests, could not be compared, or whose output was not collected in full) is
+not adopted: REJECT, with the original findings plus one line per
+revise, one for the red verify when it has new failures (naming each failing
+check with its exit code and evidence code, and the introduced test names; a
+`same_as_base` check is left out), (REV-3) one `check_not_run` finding per
 required check that did not run on the fix (see "Required checks") and one
 saying to redo the work from the original candidate; `dispatch` then starts the next attempt from the
 implementer's candidate, without the fix. One edit-then-confirm chain writes
@@ -1264,6 +1512,27 @@ Sections, in order:
    (REASON)` each, `REASON` being `no_verify_row` or `did_not_complete`, or
    `(none)`; `--json` has the top-level `checks_not_run`
    (`[{"check_id","reason"}]`, `[]` when there is no claims run);
+   then (VBASE-1b, new) `## Failures compared with the base`: the
+   `base_comparison` that `thoth verify RUN` recorded (see "The suite before
+   pushing") in the same verify `## Test scope` reads, the newest `verify_ran`
+   of the claims run that is not a `--at-base` one. A paragraph explains
+   `same_as_base` (every test the check fails also fails at the task's base
+   commit), `introduced` (it fails tests the base does not) and `undecided`
+   (not compared; judged as any other failure), and that the two codes on
+   each line are the candidate's verify row and the `verify@base:` row in the
+   evidence index; then `Base commit SHA, decision DECISION.` and one line
+   per entry, `- CHECK_ID COMPARISON (candidate CODE, base CODE): TAIL`,
+   `TAIL` being the failing test names (`same_as_base`), the introduced test
+   names (`introduced`) or the reason (`undecided`); a missing code is `-`.
+   `(none)` when there is no claims run, no such verify (a run verified only
+   with `--at-base`, `--dry-run` or a `no_approved_checks` result has none;
+   a later dry run leaves the earlier verify selected), or its
+   `base_comparison` is null (no check failed). `--json` has the top-level
+   `base_comparison`: `{"base_commit","decision","checks"}` with each entry's
+   `check_id`, `comparison`, `reason`, `candidate_evidence`, `base_evidence`,
+   `base_exit_code`, `base_reused`, `failing` and `introduced` as the event
+   has them (masked like the rest of the packet), or null in those cases.
+   The packet reads the recorded event only; it runs nothing;
    then (VSCOPE-1) `## Test scope`: what the scoped checks (see "The suite
    before pushing") ran in the newest verify of that run that is not a
    `--at-base` one. A paragraph says existing tests outside the scope run
@@ -1423,7 +1692,8 @@ report before creating the task. The rules would rather miss a problem than
 report one that is not there; what they do not cover is still the spec
 review's job.
 
-Only `goal`, `acceptance_criteria` and `constraints` are read; `non_goals` and
+Only `goal`, `acceptance_criteria` and `constraints` are read (except by `missing_test_path`,
+which reads every string of the spec at any depth); `non_goals` and
 `excluded_alternatives` often name the very things not to touch. Errors:
 
 | rule | example |
@@ -1435,7 +1705,9 @@ Only `goal`, `acceptance_criteria` and `constraints` are read; `non_goals` and
 | `ac_duplicate` | `"AC1:  x"` after `"AC1: x"` (ends trimmed, spaces collapsed) |
 | `unknown_check` | `"checks": ["ghost"]` when the catalogue has checks but no `ghost` (an empty catalogue is not checked) |
 | `claude_write` | `改 .claude/skills/x/SKILL.md`, `delete ~/.claude/agents/y.md`, a list that goes on to the folder after a write clause (SPECLINT-1), and (REVFIX-1) the folder in one clause with the write in a later clause that has no target of its own: `In .claude/skills/x/SKILL.md, replace the first line with a new heading`, `在 .claude/skills/x/SKILL.md 裡，把第一段改成新的說明` |
+| `read_first_invalid` (READFIRST-1, additive; `WHERE` is `read_first` or `read_first[i]`) | the optional `read_first` key is not a list of file paths. One error for each of: the key is not a list, null included (`WHERE` `read_first`); an entry is not a string, or is blank once trimmed; an entry is absolute (starts with `/` or `~`, or with a drive letter and a colon), or holds a backslash, a `*`, `..` as a segment (outside the repository), or a line break or other control character (the prompt lists each path on one line; the message shows such a path escaped); an entry equal to an earlier one once trimmed (reported on the later one, also when either is refused for another reason, so `["/a", " /a "]` gives two errors at `read_first[1]`). An entry's `WHERE` is `read_first[i]`, counting from 0. Leaving the key out and `[]` mean the same. The key is read here, not when the spec is parsed, so a stored spec with a bad list still dispatches with no section. A spec reviewer's edits cannot change the key and keep it as written |
 | `unknown_test_target` (SMALL-10) | a `cargo test` command in the spec whose `--test` word is followed by a name that is no integration test target of the main work tree: neither `tests/NAME.rs` nor `tests/NAME/main.rs` is a file there (the `--test=` form counts too). Verify appends each such name to the approved test command and cargo exits 101 at once, before any test ran, so it is an error. One per name, at its first mention, in that order. Not reported when the spec names the path of such a file anywhere in the scanned fields (the task creates it and verify takes it from the diff), and not at all when the main work tree has no `Cargo.toml` at its top or that file holds `[workspace]` or `[[test]]` (targets may live elsewhere; the lint cannot tell). Only `goal`, `acceptance_criteria` and `constraints` are read, so a name in `non_goals` is not reported. A new rule name in `errors`; the keys of `--json` are unchanged |
+| `missing_test_path` (SPECLINT-2) | a path `tests/NAME.rs` or `tests/NAME/main.rs` in any string of the spec, at any depth (the reading the scoped test check uses, so the two agree), whose target NAME is neither `tests/NAME.rs` nor `tests/NAME/main.rs` in the tree of the commit the task starts from, and that no acceptance criterion calls new (`new`, `create` or `新` before it, read as `missing_path` reads new paths); a path named new only in the goal, a constraint or any other key does not count. The scoped check would run that target and cargo would exit 101 before any test ran. One per name, at its first mention, in the order goal, `acceptance_criteria`, `constraints`, then the other keys alphabetically; `location` is the string's place (`goal`, `acceptance_criteria[i]`, `non_goals[i]`, `protected_changes_allowed[i].path`). The start commit is the HEAD of the work tree for `spec lint`, `task create` without `--base` and `pipeline new` without `--base`; the commit `--base` names for those with it; the task's `base_commit` for `task update-spec`, `spec review start` and `spec review confirm`. A file on disk that is not committed there is missing. When the task adds the file, name it in a criterion with new before it; when it is only mentioned (a file in a fixture), write a folder before `tests/` (`fixture/tests/x.rs`) or describe it without the path. Not reported when the start commit has no `Cargo.toml` at its top or that file holds `[workspace]` or `[[test]]`, nor when the commit cannot be read. |
 
 `claude_write` looks at one clause at a time. A sentence is split at `。`, `；`,
 `;`, a new line and `. `, and then into clauses at `，` and at an ASCII `,` that
@@ -1518,13 +1790,17 @@ Warnings:
 | rule | example |
 |---|---|
 | `large` | the file is over 20480 bytes (and at most 40960) at `important` or `high` risk |
+| `spec_warn_bytes` | the spec parses and is over the setting `spec-warn-bytes` (default 15000 bytes) and at most 20480, at every risk and in every repository: specs this large are mostly rejected in review, so shrink it or split the task. If your specs are larger and review well, raise the setting with `thoth config set spec-warn-bytes N`. No `WHERE` |
+| `many_constraints` (`WHERE` is `constraints`) | more than 8 entries in `constraints`, at every risk: merge or drop some |
 | `missing_path` | `src/gone.rs` is not in the main work tree (`新檔 src/new_one.rs`, `johnny-lo/x`, `$THOTH_HOME/x`, URLs are left alone). SMALL-17: a glob such as `src/bin/fake-*.rs` is checked as a glob (reported only when nothing matches); a path with no dot in its last part and no trailing `/` (`plan/log`) is checked only when it is a whole backtick fragment; `new test files src/a.rs and src/b.rs` and `新檔 a.rs、b.rs` mark every path of the list as new |
+| `read_first_missing` (READFIRST-1, additive; `WHERE` is `read_first[i]`) | a `read_first` entry that passes `read_first_invalid` but is no file in the tree of the start commit; a folder there is warned too, and the message says it is a folder. The message names the path and the first 12 characters of the start commit. The start commit is, for `thoth spec lint` and the MCP tool `thoth_spec_lint`, the HEAD of the work tree the command runs in; for `task create` and `pipeline new`, the commit `--base` resolves to, or that HEAD without it (a `--base` that does not resolve is refused only after the lint, so a spec lint error is reported first); for `task update-spec` and the spec review commands, the task's `base_commit`. The path is looked up with its `.` segments and repeated `/` left out, so `docs/./a.md` and `docs//a.md` name `docs/a.md`; the message and the prompt keep the path as written. A file on disk that is not committed there is missing. Not reported when the start commit cannot be read. A warning only: an earlier task may merge the file before dispatch. `ok` and the exit code are unchanged, and `task create`, `task update-spec`, `pipeline new` and `spec review start` show it in their `warnings` as `spec lint: ...` |
 | `missing_name` | ``src/present.rs 的 `absent_fn` `` or `src/present.rs:absent_fn`, when the file has no `absent_fn` |
 | `line_number` | `src/a.rs:12`, `` `name`:12 ``, `第 12 行` (not `10:30`, `host:8888` or `第 3 節`) |
 | `two_dot_diff` | `git diff master..HEAD`: compares the two tips, so use `master...HEAD` (SMALL-17: only `diff` as a whole word, so not `record_diff` or `different`; and Rust's `(..` or `..,` is no range) |
 | `powershell_in_bash` | `` `$env:FOO = 1` `` or `` `Get-ChildItem` `` in a field that never says PowerShell or pwsh |
 | `no_checks_for_document_task` (SMALL-11, additive; `WHERE` is `checks`) | a spec with `task_type` `docs` or `research` and no `checks` (absent or `[]`) while the repository's check catalogue is not empty: `verify` will then run every approved check of the repository, so list the checks the task needs. A warning only: `ok` stays true, the exit code is `0`, and `task create`, `task update-spec` and `pipeline new` show it in their `warnings` (dispatch does not lint) |
 | `plugin_checks_missing` (SMALL-21, additive; `WHERE` is the first field that changes a plugin file) | a spec whose `checks` is not empty and holds none of the plugin checks (`plugin-validate`, `plugin-test`) that the repository's catalogue holds, while its goal, an acceptance criterion or a constraint changes a plugin file: `Edit plugins/thoth/hooks/hooks.json to add a matcher` with `"checks": ["test"]`. `verify` runs only the checks a spec lists, so add them to `checks`. A field changes a plugin file when one of its clauses (split as for `claude_write`; never inside backticks) names a plugin path (a word, inside or outside backticks, that starts with `plugins/` or `./plugins/` and has more after it) and has a write word and no negation outside backticks, with `claude_write`'s word lists, its trailing negation clause and the negation a parenthetical aside shares; its continuation, quoted-ban, list-entry and folder-first rules are not applied. The message names the first plugin path of the first such clause and the catalogue's plugin checks, sorted. Not reported for `Read plugins/thoth/hooks/hooks.json, then edit src/brief.rs`, `Do not change plugins/thoth/hooks/hooks.json`, a spec with `"checks": []` (verify then runs every approved check), a catalogue with neither plugin check, or a write named only in `non_goals`. Known limit: a folder named in one clause and written in a later one (`In plugins/thoth/hooks/hooks.json, add a matcher`) is not seen. A warning only: `ok`, the exit code and the `--json` keys are unchanged, and `task create`, `task update-spec` and `spec review start` show it in their `warnings` as `spec lint: ...` |
+| `paste_output` (PAPER-1, additive; `WHERE` is `acceptance_criteria[i]` or `constraints[i]`) | an acceptance criterion or a constraint asks the worker to hand over command output: `The delivery pastes each command with its exit code`, `Attach the last 20 lines of the clippy log to result.json`, `交付時貼上測試輸出的最後 20 行`. Thoth already records every command with its exit code and the end of its output, and `verify` records each check's, so have the criterion cite evidence codes instead. A field is warned (once) when one of its sentences (split as for `claude_write`), outside backticks, has a hand-over word (paste, pasted, attach, attached, … in any ASCII case; 貼, 附上), an output word (output, stdout, stderr, exit code, exit status, log, tail, singular or plural; 輸出, 結束碼) and no `claude_write` negation word. The goal is not read. Not reported for `Do not paste command output into the summary; cite evidence codes`, `A reviewer may attach a fix; the human output then shows the fix branch` (two sentences) or a word that stands only inside backticks. Known limits: include, quote, list and show are not seen, and attach used for something else in a sentence that also says output is warned. A warning only: `ok`, the exit code and the `--json` keys are unchanged, and `task create`, `task update-spec`, `spec review start` and `pipeline new` show it in their `warnings` as `spec lint: ...` |
 
 **Why `large` depends on the risk (LEAN-1).** `low` and `normal` tasks already
 skip the mandatory spec review before their first dispatch (only `important`
@@ -1546,8 +1822,9 @@ means the files on disk in the repository's main checkout.
 
 Reading the report: each line is `error: RULE (WHERE): MESSAGE` or
 `warning: …`, where WHERE is `goal`, `acceptance_criteria[i]`,
-`constraints[i]` or `checks[i]` (counting from 0); the size rules and
-`invalid_spec` have no WHERE. The last line counts them; a clean spec prints
+`constraints[i]`, `checks[i]` or `read_first[i]` (counting from 0), or
+`constraints`, `checks` or `read_first` for a rule about the whole list; the size rules and `invalid_spec` have no
+WHERE. The last line counts them; a clean spec prints
 only `no problems found`. With `--json` the same findings come as `errors` and
 `warnings` arrays of `{"rule","location","message"}`, plus `ok` and `bytes`.
 The exit code is 1 when there is an error, and stdout carries the full report
@@ -1556,8 +1833,10 @@ the absolute path of a file as `file`).
 
 ## Spec review before the first dispatch
 
+Additive (REVSTD-1): a spec review does not read the setting `review-standard-file`; it starts and runs the same whether the setting is unset, usable or names an unusable file.
+
 ```
-thoth spec review start <task> --profile <id> --model M --effort E [--reason R] [--timeout T] [--json]
+thoth spec review start <task> --profile <id> --model M --effort E [--reason R] [--timeout T] [--consistency] [--json]
 thoth spec review record <task> -f spec-review.json [--json]
 thoth spec review show <task> [--json]
 ```
@@ -1600,7 +1879,16 @@ checkout of the HEAD of the worktree the command runs in when that HEAD
 contains the task's base commit, otherwise of the base commit itself
 (`reviewed_commit`), moved there again on every start: the worker merges the
 branch it started from first, so stale sentences are judged against what it
-will see. Its input is `.agent/spec-review-input/spec.json` (the stored spec bytes;
+will see. REVFIX-4: a reused checkout is reset there on every start of
+`spec review start` and `spec review confirm`, even when HEAD is already at
+`reviewed_commit`, the same way as `review start`'s: HEAD detached, index and
+tracked files restored, untracked and ignored files outside the top-level
+`.agent/` and `.agents/` deleted, so an earlier spec reviewer's files are gone;
+it happens under the authoritative live-run check, a folder that is not this
+repository's linked checkout is refused and left untouched, and a failed reset
+refuses the start with the path, writing no run and no event.
+`worktree_moved` is `true` exactly when the reused checkout's HEAD was at
+another commit before the reset. Its input is `.agent/spec-review-input/spec.json` (the stored spec bytes;
 masked when the spec holds a secret, see "Secret masking")
 and a prompt that lists the four checks and the rules: read the body of every
 function the spec names, list the edge cases considered, check that every
@@ -1650,8 +1938,8 @@ given. Its `--json` keys are `ok`,
 `risk`, `task_status`, `required_before_dispatch`, `profile`, `model`,
 `worktree`, `worktree_reused`,
 `worktree_moved`, `cleared_stale_report`, `allowed_tools`, `runner_pid`,
-`run_dir`, `effort_requested`, `effort`, `effort_note`, `mode` (`review`, or
-`edit` with `--edit`), `warnings`; `spec review confirm --json` has `mode`
+`run_dir`, `effort_requested`, `effort`, `effort_note`, `mode` (`review`,
+`edit` with `--edit`, or `consistency` with `--consistency`), `warnings`; `spec review confirm --json` has `mode`
 `confirm` and adds `confirms_spec_review_id` and `proposed_sha256`
 (Breaking change (RJ-1): `auto`, `auto_reasons` and `live_quota_refresh` are
 gone).
@@ -1711,7 +1999,8 @@ change anyway).
 `spec review show --json` always has the same keys: `task_id`, `risk`,
 `task_status`, `spec_sha256` (the current spec's), `review_count`,
 `required_before_dispatch`, `approved`, `revise_streak`, `stalled`,
-`pending_edits` (SR-3, below), and
+`pending_edits` (SR-3, below), `brief`, `consistency` (see "Consistency
+check" below), and
 `newest` (`null`, or `spec_review_id`, `verdict`, `spec_sha256`, `current`,
 `created_at`, `seq`, `source`, `reviewer_run_id`, `document`, and SR-3's
 `mode`, `edit_count`, `proposed_sha256`). `record --json`
@@ -1840,7 +2129,31 @@ revise`). The human `spec review show` prints `brief: ...` under its first
 line and keeps every criterion, finding, edit line and author answer below it
 whole.
 
+### Consistency check
+
+```
+thoth spec review start TASK --profile PROFILE --model MODEL [--effort EFFORT] --consistency [--json]
+```
+
+A cheap routine check of a spec, for two things only: two acceptance criteria
+that cannot both be met, and a non-goal that rules out something a criterion
+requires. The reviewer reads the spec file and nothing else; it does not check
+that names exist, that a criterion can be verified or how the steps are
+written. Its report is the spec review document in which every finding's
+`check` is `consistent`; any other check refuses the review
+(`spec_review_invalid`, stage `schema`).
+
+It does not replace the gated review. A `consistency` APPROVE does not let an
+`important` or `high` task be dispatched, its REVISE does not count toward the
+three-REVISE stall, and it does not get between an edit review and
+`spec review confirm`. `spec review show` lists the newest one apart, under
+`consistency` (`consistency: VERDICT (current|old spec)` in the human output),
+and `wait --run` reports its verdict. `--consistency` and `--edit` cannot be
+given together.
+
 ## Running a task to the end
+
+Additive (REVSTD-1): the pipeline's review step runs `review start`, which reads the review standard file. When that file is unusable, the pipeline stops at once with `review_start_refused` (the error in `stop.summary` and `stop.evidence.error`, waiting on the commander), tries no other reviewer entry and starts no reviewer run; start the pipeline again once the file is repaired or the setting is unset, and it continues with the same candidate. No other step reads the setting.
 
 New (AUTO-1a). `thoth pipeline start` walks one task through the loop above
 in the background and comes back with a short conclusion: mergeable, out of
@@ -1857,6 +2170,16 @@ thoth pipeline start 01J... \
 thoth pipeline show 01J... --wait 30m
 ```
 
+- (IMP-A2e) Every `--json` document of this loop (`pipeline new/start/show/stop`,
+  `status`, `wait`, `events`, `verify`, the review and spec review commands,
+  `checks`, `task` and the others listed in `docs/adapter-usage.md`,
+  Conventions) carries `headline`, one sentence saying the state and who
+  acts next, and `next_commands`, the whole commands to run next with the
+  real ids (`[]` when nothing is to be done). `pipeline start` gives the
+  `thoth watch --task TASK --since WATCH_SINCE --json` to run; a stopped
+  pipeline gives its stop's commands, a restart written out in full from
+  the recorded settings (only `--reason TEXT` is left for you), and a
+  stopped run's recovery command. Human output is unchanged.
 - The lists are ordered and kept as given, and (AUTO-1b) walked forward in
   that order: see "Rework and rotation" below. Thoth does not pick, rank or
   reorder an entry. Encode your own order in the lists: another provider at
@@ -1879,6 +2202,96 @@ thoth pipeline show 01J... --wait 30m
   `CARGO_BUILD_JOBS=2` and `RUST_TEST_THREADS=2` in the shell that starts it
   (Thoth does not look at the machine). On Windows verify runs at
   below-normal priority.
+- (VBASE-1a) A red verify whose `base_comparison.decision` is
+  `no_new_failures` (every failing check fails only tests the base commit
+  fails too; see "Failures the base has too" under "Selective
+  verification") goes on to the review at once, without the second try.
+  Anything else red (an introduced test, a check that could not be compared)
+  is tried once more and then stops `verify_failed` as before. The verify
+  step's `result.base` shows the comparison and its `ok` stays false;
+  `pipeline.log` says the pipeline went on. A `pass` (or
+  `merge_target_unavailable`) after such a verify has
+  `stop.evidence.base_failures` (check, failing tests, both evidence codes),
+  and its summary and notice say verify is red at the base commit too: read
+  those failures before you merge. A `verify_failed` stop's attempts carry
+  `base`, its summary names the introduced tests or why a check was not
+  compared, and its notice says how many tests the candidate introduced.
+
+### Waiting for a stop: thoth watch
+
+New (IMP-A2c). Instead of calling `pipeline show --wait` every few
+minutes, start one watch as a **background command** right after the
+launch, and act when it exits:
+
+```
+thoth pipeline start 01J... --implementer ... --reviewer ... --reason "..." --json
+thoth watch --task 01J... --since WATCH_SINCE --json     # as a background command
+```
+
+- `WATCH_SINCE` is `watch_since` from `pipeline start --json` (inside
+  `pipeline_start` for `pipeline new --json`): the seq of the pipeline's
+  own `pipeline_started` event. Handing it over means a pipeline that
+  stops in the seconds before the watch begins is still returned, and the
+  stale stop of an older pipeline settled by that same start is not.
+- The watch looks at the events once a second and exits `0` as soon as a
+  watched task has a `pipeline_stopped` or `notice_opened` event after the
+  cursor, or a running pipeline stops answering in two looks in a row
+  (an entry of type `pipeline_stale`). Its `--json` lists them in `events` with each stop's
+  reason, `waits_on`, `what` and `next`, a one-sentence `headline`, and the
+  commands to run in `next_commands`.
+- With nothing running and nothing new it exits `0` at once with `idle`
+  true. Without `--since` the cursor is the newest event when it starts,
+  so an old stop is never returned again; that is why the launch hands its
+  cursor over.
+- At `--timeout` (default `110m`) it exits `3` with `timed_out` true.
+  Only a look that begins at or after the timeout can end it that way,
+  so a stop committed before the timeout is always returned; a pipeline
+  that this last look is the first to see stale gets one more look, a
+  second later, and is returned as `pipeline_stale`.
+  While a pipeline still runs, `next_commands` ends with the next
+  `thoth watch --since LAST_SEQ --json`, starting where this one ended.
+- `--since` takes a whole number of at least 0; a negative value is a
+  usage error (exit `2`).
+- Without `--task` it watches every task of the repository. It is
+  read-only and has no MCP tool: an MCP call blocks the turn just as a
+  foreground wait does.
+
+### Who a stop waits on, and its notice
+
+(IMP-A2b) Every stop says who has to act: `pipeline show --json` has
+`stop.waits_on` (`commander`, `human` or `nobody`) and `stop.what`, one
+sentence naming the decision (null when nobody has to act); the
+`pipeline_stopped` event has `waits_on` too. `attempts_exhausted`,
+`stuck` and `spec_review_stalled` wait on the human, `stopped` and
+`task_cancelled` on nobody, and every other reason on the commander.
+
+A stop that waits on the commander or the human opens a notice:
+
+```
+thoth notices --json
+thoth notices close 01J... --reason "merged by hand" --json
+```
+
+- `thoth notices` lists what waits in every registered repository, oldest
+  first, with each notice's `what`, `headline`, the stop's `next` and the
+  commands among them (`next_commands`). It reads the databases read-only
+  and works from any directory.
+- A notice closes by itself when a new `pipeline start` (or `pipeline new`)
+  for its task is recorded, or when `thoth task close` closes the task;
+  `thoth notices close` closes one by hand (a reason is required; refused
+  inside a run).
+- Each open notice is also a file `THOTH_HOME/notices/NOTICE_ID.json`, so
+  another tool can watch the folder without opening a database. The
+  databases are the record; the folder is a copy that the next notice
+  change of the same repository repairs (a stray file is removed, a missing
+  one is written back), so `thoth notices` is the exact list.
+- The status page (`thoth report`) starts with a "Waiting" section listing
+  the open notices, or `Nothing is waiting`. An existing page is rewritten
+  after each pipeline stop and after `thoth notices close`.
+- Events: `notice_opened` (the notice) and `notice_closed` (`notice_id`,
+  `task_id`, `reason`).
+
+Nothing is sent outside Thoth: no notification, no other program.
 
 ### Stored default lists
 
@@ -1909,7 +2322,7 @@ thoth pipeline defaults clear --only reviewer
   exactly as stored. Thoth never picks, ranks, reorders or shortens it.
 - Only at low or normal risk. An important or high risk task takes the
   heavy path: a start without a list flag is refused, give both lists for
-  that task.
+  that task (and `--spec-reviewer` for its spec review, below).
 - A stored entry that no longer passes here (its profile is not registered
   on this machine, its model is no longer accepted) refuses the start, and
   `defaults show` lists it under `invalid`. Store a new list or give the
@@ -1946,13 +2359,18 @@ thoth pipeline show TASK --wait 9m --json
   before anything is created: a spec lint error, a docs, research or review
   task, a list with nothing given or stored, an invalid entry, a missing
   `--reason`, and the rest. No task, event or cleanup comes of it.
-- An important or high risk spec is refused as well: a new task has no
-  APPROVE spec review, so the pipeline's first dispatch would be refused.
-  The error lists the heavy-path commands in order: `thoth task create`,
+- An important or high risk spec is accepted when `--implementer`,
+  `--reviewer` and `--spec-reviewer` are all given as flags: the pipeline
+  runs the spec review first (see "The spec review as pipeline steps"
+  below), and the `--json` document is the same as for a normal spec.
+  Without `--spec-reviewer` it is refused: a new task has no APPROVE spec
+  review, so the pipeline's first dispatch would be refused. The error
+  lists the heavy-path commands in order: `thoth task create`,
   `thoth spec review start TASK --edit ...`, `thoth wait --run RUN`,
   `thoth spec review confirm TASK ...` when the review proposed edits, and
-  once it is approved `thoth pipeline start TASK` with your flags. There is
-  no `--skip-spec-review` here.
+  once it is approved `thoth pipeline start TASK` with your flags, and a
+  last line naming `--spec-reviewer` and `--spec-author`. There is no
+  `--skip-spec-review` here.
 - `--json` has `task_id`, `pipeline_id`, the two commands' own documents
   (`task_create`, `pipeline_start`), their `warnings` together, and
   `pipeline_show` (with `--wait`, the `pipeline show` document; else null).
@@ -1964,6 +2382,56 @@ thoth pipeline show TASK --wait 9m --json
   the task stays `queued` and the error says to run `thoth pipeline start
   TASK ...` again.
 - For a task that already exists, keep using `thoth pipeline start TASK`.
+
+### The spec review as pipeline steps
+
+New (IMP-A2d). An important or high risk task needs an APPROVE of its
+current spec before its first dispatch. Give the pipeline the spec
+reviewers and spec authors, in your order, and it runs the heavy path
+itself:
+
+```
+thoth pipeline new -f spec.json \
+  --implementer claude-b:sonnet:medium --reviewer codex-a:gpt-5.6-luna:medium \
+  --spec-reviewer codex-a:gpt-5.6-luna:medium --spec-reviewer claude-a:opus:high \
+  --spec-author claude-b:sonnet:medium \
+  --reason "important change; codex reviews the spec, the author confirms its edits" --json
+```
+
+`thoth pipeline start TASK` takes the same two flags.
+
+- The steps run only when the task is `queued`, its risk is important or
+  high, it has no implementer run, its current spec has no APPROVE, and
+  `--spec-reviewer` was given. Otherwise nothing changes: low and normal
+  tasks, an approved spec or a task already dispatched go straight to
+  dispatch, and without `--spec-reviewer` an unapproved important task still
+  stops `dispatch_refused`.
+- The first usable `--spec-reviewer` entry (the same preflight as for
+  reviewers) runs `thoth spec review start TASK --edit`; the pipeline waits
+  for it (`step` `wait_spec_review`) and reads `thoth spec review show TASK
+  --json` before it launches anything else. An APPROVE dispatches and three
+  REVISE in a row stop, even when the run itself stopped on quota or auth;
+  otherwise a quota or auth stop moves to the next entry.
+- APPROVE: it dispatches. A REVISE with edits waiting: the first usable
+  `--spec-author` entry runs `thoth spec review confirm TASK` (`step`
+  `wait_spec_confirm` while it runs); the author's APPROVE replaces the spec
+  and the pipeline dispatches.
+- Each launch's reason starts `pipeline ID step N: spec review` and ends
+  with your `--reason`. `steps[]` shows them as kinds `spec_review` and
+  `spec_confirm`; `settings` keeps `spec_reviewers` and `spec_authors`
+  (`[]` when not given).
+- Stops: `spec_revise` (a REVISE without edits, an author's REVISE, a run
+  that left no verdict, a spec reviewer or author run you cancelled with
+  `thoth cancel RUN` while the task stayed `queued`, or edits with no
+  usable author): rewrite the spec with `thoth task update-spec`, then
+  start again; its `next` gives the whole `pipeline start` with your four
+  lists, each entry in double quotes when it is not a plain word.
+  `task_cancelled` only when the task itself was cancelled. `spec_review_stalled` (three
+  REVISE in a row, checked before the first launch and after every review
+  or confirm) waits on the human. `spec_reviewers_exhausted`: no usable
+  spec reviewer entry is left.
+- The pipeline only runs the ordinary commands: it never records a spec
+  review itself and never skips the gate.
 
 The steps: dispatch (from `queued`), wait for the run, the protected-change
 gate, verify (queued behind other pipelines' verify by the `verify-slots`
@@ -1982,11 +2450,45 @@ What comes back to you:
 - `spec_rewrite_needed`, `repeated_reject`, `stuck`, `attempts_exhausted`,
   `implementers_exhausted`, `reviewers_exhausted`: the rework or rotation
   below came to an end that needs you.
+- `spec_revise`, `spec_review_stalled`, `spec_reviewers_exhausted`: the
+  spec review steps above need a rewritten spec, the human, or more spec
+  reviewers.
 - `needs_approval`: the candidate changed protected tests, inline tests or
   check-word files. Read `thoth review packet TASK`, approve with
   `thoth checks approve --run RUN --reason TEXT`, then run the same
   `pipeline start` again: from `in_review` it continues that candidate
-  without dispatching again. The pipeline never approves for you.
+  without dispatching again. The pipeline approves only what the spec's
+  `protected_changes_allowed` lists (below); everything else is yours.
+
+Approving planned test changes in advance (additive, IMP-A2a). When a spec
+asks the worker to change existing tests, name each file in the spec's
+optional `protected_changes_allowed`: a list of `{"path": "...", "why":
+"..."}`. `path` is one exact repository-relative path (`/` separators, no
+`*`, no `..` segment, not absolute); `why` names, as a whole word, the
+acceptance criterion that asks for the change (for example `"AC4 extends the
+exact key list of assert_new_doc"`). `thoth spec lint` refuses a malformed
+allowance (rule `protected_allowance_invalid`) and lists the allowed paths
+as a warning (rule `protected_allowance`), so you see what the spec
+pre-approves before the task exists.
+
+Before the gate stops `needs_approval`, it reads the task's spec as it is at
+that moment and approves by itself every uncovered change of the
+implementer candidate whose path equals an allowed path (case and `\`
+ignored), whose kind is `test` or `inline_test` and whose status is
+`modified`. Never by allowance: a deleted or added file, a `check_word`
+file, a path not listed, and anything of a reviewer's fix (an edit review
+run) or `review confirm`'s gate. The approval is one
+`protected_change_approved` event with `approved_by`
+`pipeline_spec_allowance` and a reason quoting each applying `why`, the
+first 12 characters of the spec's sha256 and the pipeline id; `review
+packet` lists it under "Approvals during this task". It approves protected
+changes only, never a catalogue check (it does not run `checks approve`).
+`pipeline show` records a step of kind `auto_approve` with what it approved
+and what it left. When every uncovered change was approved the pipeline goes
+on to verify and review; otherwise it stops `needs_approval` listing only
+what is left and saying how many changes the allowance approved. The
+reviewer still judges whether the change is right: the allowance only says
+it was planned.
 - `needs_fix_confirmation`: an edit review left a pending fix. The
   pipeline's own review starts with neither `--edit` nor `--no-edit`, so a
   code task's review is in edit mode (RFIX-2) and its reviewer may leave one;
@@ -1995,6 +2497,19 @@ What comes back to you:
   `edit`. Run `thoth verify EDIT_RUN`,
   then `thoth review confirm TASK --profile P --model M --effort E --reason
   TEXT`. Nothing is confirmed, discarded or adopted automatically.
+- `fix_incomplete` (IMP-A1a): a pending fix that does not cover every
+  behaviour finding, or sits next to a spec_error finding (only a fix
+  applied before the `behaviour_coverage` stage existed can be one).
+  `stop.evidence.unbound` lists the behaviour findings without an edit.
+  Review the candidate again without a fix (`thoth review start TASK ...
+  --no-edit`, whose verdict replaces the fix) or close the task.
+- `process_reject_repeated` (IMP-A1a): the same candidate was rejected twice
+  in a row for process, format or evidence findings only and the spec's
+  content has not changed since. Rewrite the spec (`thoth task update-spec`)
+  and start the pipeline again, or close the task. No new attempt is ever
+  started for such a REJECT.
+- `reopen_refused` (IMP-A1a): the `reopen` step's `thoth review reopen` was
+  refused; `stop.evidence.error` says why.
 - `run_interrupted` (for example a quota stop), `run_failed`, `runner_lost`
   (reached only when a run is still `running` with a stale heartbeat that
   `thoth status` could not settle; behaviour change, SMALL-11: a dead runner's
@@ -2029,13 +2544,22 @@ for that entry; and an account `recommend` has no current reading for
 a threshold. The pipeline never refreshes quota itself and never waits for
 a reset.
 
+A REJECT is routed by its findings first (IMP-A1a; `thoth review show TASK
+--json`'s `triage`, see "Routing a REJECT" under "Rework after a REJECT"):
+the rows below that say "REJECT, low/normal" or "important/high" are route
+`rework`, a REJECT with at least one behaviour finding.
+
 | what happened | what the pipeline does |
 |---|---|
+| REJECT with process, format or evidence findings only (route `process_only`) | never a new attempt: a `reopen` step (`thoth review reopen`), a verify only when a check the spec lists did not run on the candidate, then the same candidate is reviewed again; `attempts_used` does not change |
+| a second such REJECT right after the first, same candidate, spec content unchanged | stops `process_reject_repeated` with both review ids and the findings |
+| REJECT with a spec_error finding (route `spec_error`), any risk, spec content unchanged | stops `spec_rewrite_needed` with `stop.evidence.route` `spec_error` and the spec_error findings; never folded, whatever `--fold-on-reject` says |
+| REJECT with a spec_error finding, spec content changed since | no behaviour finding: reviewed again as for `process_only`; otherwise reworked as below |
 | REJECT, low/normal risk | the next implementer entry reworks it as a new attempt; dispatch folds the findings as always |
 | REJECT, important/high, spec rewritten after it | the next entry reworks it; dispatch takes your rewrite (`task update-spec`, or an author's APPROVE through `spec review confirm`) |
-| REJECT, important/high, spec unchanged, no `--fold-on-reject` | stops `spec_rewrite_needed`: rewrite the spec, then start the pipeline again (from `reject` it starts at the first entry) |
+| REJECT, important/high, spec unchanged, no `--fold-on-reject` | stops `spec_rewrite_needed` (`stop.evidence.route` `rework`): rewrite the spec, then start the pipeline again (from `reject` it starts at the first entry) |
 | REJECT, important/high, `--fold-on-reject` | appends the findings unchanged to the spec's constraints after a marker line, replaces the spec with `task update-spec` (step `update_spec`), then reworks; a refused update stops `spec_rewrite_needed` |
-| the next attempt would pass `--max-attempts` | stops `attempts_exhausted` with the unmet criteria and the review brief |
+| the next attempt would pass `--max-attempts` (route `rework` only, see below) | stops `attempts_exhausted` with the unmet criteria and the review brief |
 | three REJECTs in a row share an unmet criterion (important/high with `--fold-on-reject`) | stops `repeated_reject` with that criterion and the three review ids |
 | dispatch refuses as stuck | stops `stuck` with dispatch's own diagnostic |
 | implementer stopped by quota or auth | the next entry continues the same attempt with a handoff (`.agent/handoff.md`) |
@@ -2045,13 +2569,22 @@ a reset.
 | reviewer has the implementer run's model and effort (requested or lowered) | skipped |
 | reviewer stopped by quota or auth, or refused by the login check or the reserve | the next reviewer entry |
 | reviewer crashed / timed out | that entry once more (a timeout at twice its limit), then the next |
-| a reviewer left a pending fix | stops `needs_fix_confirmation`; never folded or reworked, even with `--fold-on-reject` |
+| a reviewer left a pending fix | stops `needs_fix_confirmation`; never folded or reworked, even with `--fold-on-reject`; when the fix does not cover every behaviour finding (route not `reviewer_fix`), stops `fix_incomplete` instead |
 | invalid review verdict | stops `review_unverified` (an UNVERIFIED review is yours to judge) |
 | no usable entry left | stops `implementers_exhausted` / `reviewers_exhausted`, listing every entry tried or skipped and why, and keeping what sent it there: the REJECT's brief, review and reviewer run, or the stopped run's reason, error, `next_step` and its next command |
 
 `--max-attempts` is the ceiling you authorise: when the next attempt is
 above the task's own cap but within it, the rework dispatch gets
-`--allow-attempt`; it is never raised beyond what you gave. The findings
+`--allow-attempt`; it is never raised beyond what you gave. One cap rule
+for every path (IMP-A1a): after a REJECT, `--max-attempts` and dispatch's
+attempt cap stop only what starts a new implementer attempt (route
+`rework`, a `spec_error` REJECT going on as `rework`, or a REJECT with no
+`triage`). They never stop the `reopen` step, route `spec_error`'s
+`spec_rewrite_needed` stop, or the protected gate, verify and review of a
+candidate that exists, whatever its attempt: the check on entry (a task
+whose attempt is above `--max-attempts` stops `attempts_exhausted`) skips a
+task at `reject` or `in_review`, so a REJECT of attempt 2 started with
+`--max-attempts 1` is still reviewed again or stopped for its spec. The findings
 appended by `--fold-on-reject` are exactly the lines ordinary rework gives
 the worker (`ID: NOTE (evidence CODES)`, `SEVERITY: NOTE (evidence
 CODES)`), under `REJECT REVIEW_ID (attempt A), folded as-is by pipeline
@@ -2083,8 +2616,9 @@ from before this change has no start and keeps the old rule: it counts as
 alive while its pid runs this thoth's program.
 
 While a pipeline runs, it owns its task: `dispatch`, `review start`,
-`review confirm`, `review record`, `resume`, `task update-spec`,
-`task close`, `spec review confirm` and `submit` for that task are refused
+`review confirm`, `review record`, `review reopen`, `resume`,
+`task update-spec`, `task close`, `spec review confirm` and `submit` for that
+task are refused
 with the pipeline's id and `thoth pipeline stop TASK`. `cancel`,
 `checks approve`, `verify` and reading stay available.
 
@@ -2096,7 +2630,57 @@ with `thoth task accept`.
 ```
 thoth dispatch <task> --profile <id> --model <m> --effort <level> [--allow-attempt N]
 thoth task update-spec <task> -f new-spec.json [--json]
+thoth review reopen <task> --reason TEXT [--json]
 ```
+
+### Routing a REJECT
+
+New (IMP-A1a). Not every REJECT is reworked. Thoth sorts the newest REJECT's
+findings by their `category` alone (severity and size never move one) and
+shows the result as `thoth review show TASK --json`'s `triage`: a
+`spec_error` finding is a spec contradiction (`spec_errors`); a
+`check_not_run` finding or an advisory one (`test_incomplete`,
+`test_interface`, `docs`, `evidence`, `other`) is a process finding
+(`process`); anything else, no category included, is a behaviour finding
+(`behaviour`). A confirm's REJECT takes the categories of the edit review it
+confirms, and what the confirm added about the dropped fix is process. The
+route, the same in `dispatch`, `review confirm`, `review reopen` and the
+pipeline, with no override:
+
+- `process_only`, process findings only (or none): never a new attempt.
+  `dispatch` refuses it and names `thoth review reopen TASK --reason TEXT`,
+  which puts the task back to `in_review` (event `review_reopened`) so that
+  `review start` judges the same candidate again. When the REJECT repeats the
+  one just before it on the same candidate (`triage.repeat`), reopen is
+  refused too until the spec's content changes: rewrite the spec or close the
+  task.
+- `spec_error`, a spec contradiction: nothing goes on until the spec's
+  content changes (`triage.spec_rewritten`). Then, with no behaviour finding,
+  the same candidate is reviewed again (`review reopen`); with one, the task
+  is reworked.
+- `reviewer_fix`: a pending reviewer fix that binds an edit to every
+  behaviour finding of a review with no spec_error finding: verify it and
+  `review confirm` it as before. `review confirm` refuses a pending fix of any
+  other route and names `thoth review start TASK ... --no-edit`.
+- `rework`, any other behaviour finding: a new implementer attempt, as below.
+
+`spec_rewritten` compares the spec's content, not its bytes and not the
+order of events: `task update-spec` and an author's APPROVE record
+`spec_canonical_from` and `spec_canonical_to` on their `spec_updated` event,
+the SHA-256 of the spec parsed as JSON with keys sorted and every string
+trimmed and its whitespace runs made one space. Sending the same spec again,
+pretty-printed, with its keys in another order or with extra spaces inside a
+sentence is no rewrite; changing a word is.
+
+The same `spec_updated` event (IMP-A1b, additive) also records what changed:
+`criteria_changed` (`{added, changed, removed}` criterion ids), `fields_changed`
+(the sorted names of the other top-level keys whose value differs, `goal` when
+the goal changed) and `fold_of` (the REJECT's review id when the update is
+exactly the pipeline's `--fold-on-reject` fold of it: only `constraints`
+changed, and they gained exactly the fold's marker for that review, its
+attempt and one of this task's pipelines, then its folded lines; otherwise
+null). All three are null when the old spec is not a JSON object. The next
+review's `## Review round` section reads them.
 
 `dispatch` now accepts a task in `reject`, and that is the one entry status that
 **increments `attempt`**:
@@ -2145,10 +2729,21 @@ thoth task update-spec <task> -f new-spec.json [--json]
   Instead, once the task's newest `spec_updated` event is newer than the newest
   REJECT `verdict` event it is meant to answer, `dispatch` proceeds exactly like
   a low/normal rework — attempt + 1, a new worktree from the previous
-  candidate, the attempt cap and `--allow-attempt` still apply — but folds no
-  findings, because the Supervisor's rewrite replaces them rather than sitting
-  alongside them (the excluded alternative: folding on top of a rewrite could
-  put back a finding the Supervisor dropped on purpose). A REJECT recorded
+  candidate, the attempt cap and `--allow-attempt` still apply — but the
+  newest REJECT's findings are reference only, never required fixes, because
+  the Supervisor's rewrite replaces them rather than sitting alongside them
+  (the excluded alternative: folding them into the rewritten spec as required
+  fixes could put back a finding the Supervisor dropped on purpose). The run's
+  `rework` object still carries the newest REJECT's `unmet`, `extra_findings`
+  and `advisory` lists, plus `spec_rewrite: true`. The worker prompt lists them
+  in its `## Previous attempt was rejected` section under a sentence saying the
+  spec above was rewritten after that review, that the rewritten spec wins
+  wherever a finding conflicts with it, and that the findings are for
+  reference; the advisory ones sit under the usual `### Advisory findings (not
+  required)` heading. That section has neither the failing-test sentence nor
+  "Fix exactly these". `folded_findings` and `folded_advisory` count the lines
+  the section lists, as on the `control_plane` path (both `0` only when the
+  REJECT had no finding of that kind). A REJECT recorded
   *after* that `spec_updated` (a second rejected attempt) refuses `dispatch`
   again until the next `update-spec` answers it in turn. `dispatch --json`
   reports which of the two happened in `folded_by`: `"control_plane"` for the
@@ -2159,8 +2754,13 @@ thoth task update-spec <task> -f new-spec.json [--json]
   still dispatches — it is not worth refusing over, the Supervisor may have
   rewritten the spec instead — but it prints a warning (to stderr in human
   mode, in `--json`'s `warnings` array otherwise) so it does not happen
-  silently. A `spec_rewrite` rework folds zero findings by design and does not
-  warn;
+  silently. A `spec_rewrite` rework never warns, whatever its REJECT held;
+- (IMP-C2) a rework section carries the failing-test sentence and "Fix exactly
+  these." only when it lists at least one required finding (an unmet criterion
+  or an other finding) the worker must fix. A `control_plane` rework section
+  that lists only advisory findings, or nothing, carries neither, and its
+  advisory note then does not refer to "Fix exactly these" above; a
+  `spec_rewrite` section never carries them;
 - **the rework needs `--model` and `--effort`.** Breaking change (RJ-1): the
   rework no longer steps up one level from the previous run on its own. It is
   a new attempt, so like a first dispatch it is refused without `--model` and
@@ -2191,6 +2791,12 @@ Dispatch refuses a stuck `reject` or `unverified` task before creating a run or
 worktree. Rewrite it with `thoth task update-spec TASK -f new-spec.json`, or
 close it with `thoth task close TASK --reason ...`; the newer `spec_updated`
 event resets the counter. `--allow-attempt` cannot bypass this guard.
+(IMP-A1a) From `reject`, the routing refusal comes first: a REJECT of route
+`process_only`, or `spec_error` without a rewrite or without a behaviour
+finding, is refused naming its ways on (`thoth review reopen`,
+`thoth task update-spec`, `thoth task close`) before the stuck rule or the
+attempt cap is looked at; they judge only a dispatch the routing lets
+through.
 
 ## Abandoning a task
 
@@ -2343,9 +2949,20 @@ stays unmatched. The same reading serves the baseline sweep, the `--exe-pin
 path` refusal of `checks add` and `checks approve`, and the branch cleanup's
 check for checked-out branches. A folder that
 list does not have is never handed to git, which removes only a worktree it
-lists, and, unless it is the leftover of a failed removal described below, it
-is kept as `git_error` and left untouched: the sweep runs only `git status
---porcelain` in it, to choose the detail, which is git's message when that
+lists. (SMALL-22) When such a folder has no entry named `.git` directly inside
+it (no file, folder or link of that name; one that cannot be inspected counts
+as present), it is no repository and no worktree, git cannot remove it, and
+the task's commits are on its branch in the main repository: unless a removal
+of it failed on record (then the rules for such a leftover below apply), every
+sweep deletes it, running no git command in or on it, and never where it
+stands: it moves the folder aside first and checks it there (see "Moving a
+folder aside" below). A running verify keeps it as any other worktree, and it
+is reported as a removal with `head` and `branch` null (the human line then
+ends `(task T, head unknown)`). A folder
+that does have a `.git` entry, unless it is the leftover of a failed removal
+described below, is kept as `git_error` and left untouched: the sweep runs only `git status
+--porcelain` in it, read-only (with `GIT_OPTIONAL_LOCKS=0`, so git refreshes no
+index and writes nothing there), to choose the detail, which is git's message when that
 fails (git cannot read the folder, for example because its registration was
 deleted by hand) or `git does not list it as a worktree of this repository`
 when it works (a repository of its own, such as a clone put there; changes
@@ -2373,25 +2990,213 @@ with the folder still there, and the list read again right after the failure
 no longer has it (git stopped part way and had already taken the worktree off
 its list and deleted its administration, so git can no longer remove what is
 left). Thoth then removes the directory links inside again, the same way, and
-deletes the folder; that is reported as a normal removal. In a later sweep,
-for a folder the list does not have, on the newest `remove_failed` record of
-that folder (with no `worktree_removed` after it; other kept reasons in
-between do not matter), which must be one of two: one that says git had
-dropped it (`git_dropped` true), while the folder holds no repository of its
-own (no `.git`, or a `.git` file naming a folder that does not exist); or one
-written by a thoth before WTLEFT-1 (no `git_dropped`), while the folder's
-`.git` is a file naming a folder that does not exist directly in this
-repository's worktree administration (`.git/worktrees`), the shape a part-way
-removal leaves. Such a sweep runs no git command on the folder: it removes
-the directory links inside and deletes it, reported as a removal whose
-`head` and `branch` come from the record (both null when the record has none;
-the human line then ends `(task T, head unknown)`). A record with
-`git_dropped` false (git still listed the folder after the failure, as for a
-locked worktree, or could not be asked) never lets a sweep delete it, even
-once its registration has been removed by hand. Removing a
+deletes the folder; that is reported as a normal removal. Such a failed
+removal records, in its `remove_failed` event, the exact text of the folder's
+`.git` file as Thoth read it right before git ran (`git_file`, see "Events"
+below). In a later sweep, for a folder the list does not have, on the newest
+`remove_failed` record of that folder (with no `worktree_removed` after it;
+other kept reasons in between do not matter), the folder may go only when
+that record says git had dropped it (`git_dropped` true) and the folder has
+no `.git` entry, or a `.git` file whose bytes are exactly that record's
+`git_file` while the folder that text names does not exist (the `.git` rule,
+step 4 of "Moving a folder aside" below; a folder with no `.git` needs no
+record, as above). Such a sweep runs no git command on the folder and deletes
+it through the aside folder as well; it is reported as a removal whose `head`
+and `branch` come from the record (both null when the record has none; the
+human line then ends `(task T, head unknown)`). Any other record never lets a
+sweep delete the folder: one with `git_dropped` false (git still listed the
+folder after the failure, as for a locked worktree, or could not be asked),
+even once its registration has been removed by hand, and one a thoth before
+WTLEFT-1 wrote (no `git_dropped`). A `.git` file on a record written before
+`git_file` existed matches no record, so that folder is kept as `git_error`
+and is yours to look at (see "Windows file locks"). Removing a
 directory never deletes its branch (merged branches go separately, see
 "Branch cleanup" below). A directory that no longer exists is skipped without
 an event; every sweep runs `git worktree prune`, so git forgets it.
+
+**One sweep at a time.** Sweeps of one repository never run at the same
+time. Every sweep (the runner when a task settles, `review record` after a
+PASS, `task close`, `task accept`, `task create`, a `thoth verify` that ends,
+and `thoth worktrees prune`) first takes the repository's sweep lock: an
+exclusive operating-system file lock on the empty file `sweep.lock` directly
+in the repository's state folder (`<THOTH_HOME>/repos/<repo>/sweep.lock`,
+beside `verify-holds/`, not in it), the same kind of lock as the verify holds
+and the worktree's lock, which the system lets go of when the process ends
+however it ends. A sweep takes it before it reads its first task, record or
+folder and holds it until its last event is written, so the finishing of
+aside folders, every step of "Moving a folder aside" below, the deletes of
+folders git lists, the final `git worktree prune` and the branch cleanup all
+run under it; `worktrees prune` takes it before its baseline sweep. The file
+is never deleted or replaced and nothing in it is read (no pid, no time): a
+sweep that was killed holds nothing, and the next sweep takes the lock and
+finishes what was left. The worktree's lock and the verify holds are taken
+inside it as before; a `thoth verify` takes no sweep lock for its hold. A
+sweep that finds the lock held tries again for at most 5 seconds. Then, or
+when the file cannot be opened or locked, it does not sweep at all: it looks
+at, moves, deletes and records nothing. CAUSE below is `another worktree
+sweep of this repository is running`, or `could not take the sweep lock: `
+and the system's error:
+
+- `thoth worktrees prune` refuses: exit 1, nothing on stdout, the error on
+  stderr (with `--json` one `{"ok":false,"error":...}` line), starting with
+  CAUSE.
+- `task close` and `task accept`: `worktrees` with empty `removed` and `kept`
+  and `error` `skipped: CAUSE` (human line `worktree cleanup skipped: CAUSE`).
+- `task create`: one `warnings[]` entry `worktree cleanup skipped: CAUSE`.
+- `review record`: one stderr line `warning: worktree cleanup skipped: CAUSE`;
+  `thoth verify`: one stderr line `thoth: warning: worktree cleanup skipped:
+  CAUSE`.
+- the runner: one line `worktree sweep skipped: CAUSE` in the run's
+  `runner-error.log`.
+
+Each command still does its own work; its exit code, its other keys and the
+run's outcome do not change. What a skipped sweep left, a later sweep
+handles: run `thoth worktrees prune` from the main working tree once the other
+sweep has ended.
+
+**Moving a folder aside.** Thoth deletes a folder git does not list only after
+moving it, whole, out of the worktree path. Both such deletes (a folder with no
+`.git` entry and no record, and a leftover on a `remove_failed` record) go
+through `removing`, a folder directly inside the repository's worktrees
+directory as the file system resolves it, so it is on the same volume. Thoth
+makes it when first needed, uses it for nothing else, and never uses a file,
+symlink or junction in its place. The steps, in this order:
+
+0. The sweep lock (above), held for the whole sweep.
+1. The look described above decides whether the folder goes this way: a
+   running verify's hold, the worktrees-directory check, git's list, then the
+   `.git` rule of step 4 applied at the worktree path with the newest
+   `remove_failed` record of that path. A folder the rule refuses there is
+   kept as `git_error`, untouched, as described above. A worktree path that is
+   itself a link is not moved; it is kept as `link_unremovable`.
+2. The worktree's lock, taken shared (waiting at most 5 seconds), and the
+   second look at the verify holds, with the three `verify_running` outcomes
+   described below.
+3. One rename moves the whole folder to `removing/KEY.ID`: KEY is the
+   lowercase hexadecimal SHA-256 of the stored worktree path (the key of its
+   `.sweep` lock file), ID a new ULID. The rename never replaces anything,
+   never copies, and fails rather than cross volumes.
+4. The check, made on the moved folder and only reading. It passes only when
+   all three hold:
+   - the moved entry is a directory itself: not a link (a symlink, a
+     junction, or on Windows any other reparse point) and not a file;
+   - the `.git` rule, on the newest `remove_failed` record of the worktree
+     path with no `worktree_removed` after it, read from the events right
+     before the rule is applied: with no record, no `.git` entry at all (no
+     file, folder or link); on a record with `git_dropped` true, no `.git`
+     entry, or a regular `.git` file of at most 64 KiB whose bytes equal the
+     record's `git_file` byte for byte while the folder it names is absent (a
+     null or missing `git_file` equals nothing); any other record (`git_dropped`
+     false, or none at all as a thoth before WTLEFT-1 wrote it) fails the rule,
+     `.git` or not;
+   - git's worktree list, read again now in the main tree, does not have the
+     worktree path (two spellings of that path match although nothing may be
+     at it now; a list that cannot be read fails the check).
+
+   How the `.git` rule reads: the `.git` entry directly inside is opened once
+   without following a link, and its type and content both come from that one
+   handle; an open or inspection that fails, and a system other than Windows
+   or Linux (which has no such open), fail the rule unless the entry is not
+   found. `git_file` names a folder only when it is exactly `gitdir: `, an
+   absolute path and at most one line ending. That folder counts as absent
+   only when one lookup of the path as written, not following a link at its
+   last component, gets the system's "not found" answer; a spelling that
+   cannot be looked up that way (one ending in a separator, for example)
+   fails the rule. That one lookup is the only use of the text as a path:
+   nothing read from a `.git` file or from `git_file` is resolved, walked
+   component by component, canonicalised or checked for containment. The
+   first look of step 1 applies the same rule, with its own open and its own
+   lookup.
+5. The directory links inside the moved folder are removed as link entries,
+   `.git` skipped. The walk opens each folder without following links and
+   stays inside the moved folder even when a process working in it puts a
+   link in place of a folder meanwhile.
+6. The moved folder is deleted: one `removed[]` entry and one
+   `worktree_removed` event, both with the worktree path, `head` and `branch`
+   from the record (null when it has none). A delete that fails while the
+   aside entry is then not found counts as a removal; an error looking at it
+   does not.
+7. When the check, the link walk or the delete fails, the folder is moved
+   back with one rename that fails when anything at all is at the worktree
+   path; it never replaces or merges into what is there, not even an empty
+   folder.
+
+Then the worktree's lock is let go. The sweep never deletes, unlinks or
+changes anything at the worktree path itself: it only looks there, renames the
+folder away and renames it back, and runs no git command in a moved folder.
+Each folder is recorded at once: when a folder is finished (removed, moved back
+or kept), its `removed[]` or `kept[]` entry and its event are written before
+the sweep reads a record for, checks or looks at the next folder. So the
+`worktree_removed` of a folder deleted on a record retires that record, and
+the next folder of that path is checked without it. What it reports (`ok` and
+the exit code of `worktrees prune` follow the reason, as everywhere:
+`remove_failed` and `git_error` make `ok` false and exit 1, `link_unremovable`
+and `verify_running` alone leave `ok` true and exit 0, also under an aside
+name):
+
+- Check failed, folder moved back: kept as `git_error` with the worktree path,
+  nothing in it deleted or changed (nor by a later sweep while it fails). For
+  a `.git` entry the detail is the one above (git's message, or `git does not
+  list it as a worktree of this repository`); otherwise it names the cause.
+  Once the move back has succeeded this entry and its event are always
+  written, also when the folder has left the worktree path again a moment
+  later.
+- Link walk failed, folder moved back: `link_unremovable`, the detail naming
+  the failing entry where it is now, and the error.
+- Delete failed, folder moved back: `remove_failed` with `git does not list it
+  as a worktree and it holds no .git; deleting the directory failed: ` (on a
+  record, `git no longer lists it as a worktree after an earlier removal
+  failed; deleting the directory failed: `) and the error, recorded with
+  `git_dropped` true; later sweeps retry by the same route.
+- Not moved back (something is at the worktree path by then, or the system
+  cannot rename without replacing): the folder stays under its aside name and
+  is kept with the same reason, `path` the aside folder's path and a detail
+  naming the worktree path it came from and the cause.
+- Rename aside failed because the rename's own error says nothing is at the
+  worktree path (the source was not found): someone else removed the folder,
+  and nothing is reported; `ok` and the exit code are not affected. The
+  rename's error alone decides this: whatever arrives at the path afterwards
+  gets no entry from it. The same holds when an earlier step (the first look's
+  reading of the folder, taking the worktree's lock, the `git status` for a
+  detail, making `removing`) fails or is refused and one look right after it
+  finds nothing at the worktree path. A keep that a step decided after it
+  succeeded is reported as usual.
+- Rename aside failed otherwise (on Windows a file inside held open or a
+  process working in the folder; crossing volumes; `removing` cannot be made
+  or is not a folder; any other error the system reports): the folder stays
+  whole at the worktree path, with no fallback of any kind, and is kept as
+  `remove_failed`: the start above, then `moving it aside ... failed: ` and
+  the system's error. That is the record; every later sweep tries again.
+
+Before a sweep looks at a worktree path, also when nothing is there, it
+finishes every `removing/KEY.ID` of that path, oldest first, as a folder just
+moved: only when no running verify holds the path (otherwise none of them is
+touched in that sweep), with the worktree's lock taken and the holds looked at
+again, then the check (with the record and the list as that sweep reads them),
+then the delete or the move back. A lock it does not get, or a hold it sees
+then, keeps the aside folder as `verify_running` with the aside folder's path
+and the usual detail followed by `; moved aside from ` and the worktree path.
+Only names of exactly that form whose KEY belongs to a path the sweep covers
+are touched or reported; a `removing` folder that cannot be read is skipped. A
+sweep killed at any moment so leaves the folder whole at its worktree path, or
+under one aside name (partly deleted only after it passed its check), and the
+next sweep that covers that path goes on from there. A one-task sweep covers
+that task's worker and spec review paths only. A worktree path that got its
+folder back is not looked at again in that sweep, and one sweep may name the
+same worktree path twice (a finished aside folder, and the folder now at the
+path). While a folder is aside, a process that works in it by its old path
+finds nothing there, and a registered worktree moved for that time can lose
+its registration to a `git worktree prune` running meanwhile (its files,
+branch and commits stay).
+
+For a folder kept under an aside path: inspect that folder, the worktree path
+it came from and the `detail` before you intervene. When the worktree path is
+taken or the reason is unclear, preserve the contents of both; do not delete
+either by hand. Once the worktree path is free, the next `thoth worktrees
+prune` moves the folder back (or deletes it, when it now passes its check);
+one kept as `verify_running` is handled by the first sweep that gets the
+worktree's lock with no verify holding the path. Thoth reports `removing` only
+through `kept[]`; an empty `removing` folder may stay.
 
 **Branch cleanup.** `thoth worktrees prune` and `task create` then look at
 every local branch named exactly `thoth/TASK/aN` of each finished task they
@@ -2450,6 +3255,11 @@ worktrees when the task is `pass`, `cancelled` or `accepted`; until then each
   code. (SWEEP-1.) Every prune, also when no task is finished, first sweeps
   the leftover baseline checkouts (below) and lists them after its other
   lines (`--json`: `baseline_sweep`); they never change `ok` or the exit code.
+  It refuses while another sweep of the repository holds the sweep lock (see
+  "One sweep at a time").
+
+Every one of these sweeps takes the repository's sweep lock first, and skips
+itself, reporting why, when it cannot get it (see "One sweep at a time").
 
 **Leftover baseline checkouts** (SWEEP-1). `thoth verify RUN --at-base` and
 `thoth suite run` check out a commit in
@@ -2549,10 +3359,26 @@ adds no new event. Branches work the same way: each deletion writes
 `kept_branches` show what is waiting for you. (WTLEFT-1) A `remove_failed`
 event also records `git_dropped` (true when git had dropped the folder from
 its worktree list after the failed removal), and the `head` and `branch` the
-folder had. That `git_dropped` (for an event of a thoth before WTLEFT-1, which
-has none, the folder's shape) is what lets a later sweep finish the removal.
-A `remove_failed` is written again when its `git_dropped` differs from the
-newest record's, so a `git_dropped` true is never hidden behind an older one.
+folder had. (SMALL-22c) It also records `git_file`. One written after `git
+worktree remove --force` ran (a folder git listed, or one whose first list
+could not be read) has the exact text of the folder's `.git` file, read once
+with the worktree's lock held right before git ran, the same way the `.git`
+rule opens it, when that is a regular file of at most 64 KiB read in full
+and valid UTF-8; otherwise null. One for a folder git did not list carries
+the `git_file` of the record it was retried on, null without one. That
+`git_dropped` true, with `git_file` for a leftover that still has its `.git`
+file, is what lets a later sweep finish the removal; a record of a thoth
+before WTLEFT-1 (no `git_dropped`) no longer does. A `remove_failed` is
+written again when its `git_dropped` differs from the newest record's, so a
+`git_dropped` true is never hidden behind an older one; `git_file` does not
+change when an event is written.
+A folder deleted through the aside folder is recorded with its worktree path;
+one kept under its aside name, whatever its reason, has that folder's path in
+`path` (the worktree path is in `detail`), and the once-per-path-and-reason
+rule counts that path on its own. Each folder's event is written as soon as
+that folder is finished, before the sweep turns to the next folder, so a
+removal on a record retires the record at once. A skipped sweep (see "One
+sweep at a time") writes no event.
 
 **Windows file locks.** (WTLEFT-1) A file still held open (an editor, a dying
 process), or a process working in the folder, makes `git worktree remove
@@ -2565,14 +3391,34 @@ what is left; until WTLEFT-1 later sweeps then kept that folder as
 `git_error` for ever. Now the same sweep deletes the folder itself; when that
 fails too (the file is still held), it is kept as `remove_failed` with both
 errors (git's message, then `; deleting the directory failed: ` and the
-error), and every later sweep tries to delete it again and reports it as
-removed once it can. Close whatever holds the files, then run `thoth
-worktrees prune`. What is left for you: a folder kept as `git_error` that git
-does not list is one Thoth will not delete, because no removal of it failed
-on record, its record says git still listed it after the failure, its record
-is an older thoth's and the folder no longer has the `.git` file such a
-leftover has (git deleted it before it stopped), or it is a repository of its
-own. Look inside and delete it yourself.
+error), and every later sweep tries to delete it again, through the aside
+folder, and reports it as removed once it can. A folder git does not list
+that the system cannot rename (a file inside held open, a process working in
+it, which on Windows stops the rename of the whole folder) stays whole at its
+worktree path, kept as `remove_failed` with `moving it aside ... failed: ` and
+the system's error in the detail; nothing in it is deleted. Release the handle
+(close the editor, let the process end) or wait out a passing blocker such as
+a virus scan, then run `thoth worktrees prune` from the main working tree.
+What is left for you: a folder kept as `git_error` that git does not list is
+one Thoth will not delete now. It is one of these. It has a `.git` entry the
+`.git` rule does not accept (see "Moving a folder aside"): no removal of it
+failed on record, its record says git still listed it after the failure or
+comes from a thoth before WTLEFT-1, its `.git` is not exactly the file the
+record saw (a record from before `git_file` existed matches none), the folder
+that file names exists, or it is a repository of its own; the `detail` is
+git's message or `git does not list it as a worktree of this repository`. Or
+it has no `.git` entry, but its record is one of those that do not allow
+deleting it (`git_dropped` false, or no `git_dropped` at all). Or its check
+after the move failed for the cause its `detail` names, with or without a
+`.git` entry (git's list could not be read, or listed the worktree path
+again; the moved entry was not a plain folder; a record that does not allow
+deleting it). Before you do anything, look at the
+folder, its `.git` entry and the `detail`: it may be someone's clone or a
+worktree whose registration was removed. Delete it yourself only once you
+know nothing in it is needed; when the reason is unclear, keep its contents
+(move it somewhere else instead). A folder kept under an aside path in
+`removing` is never yours to delete without the inspection described under
+"Moving a folder aside".
 
 **Uncommitted changes.** Commit them on the task's branch, delete them, or
 drop them together with the directory with `git worktree remove --force PATH`.
@@ -2615,7 +3461,9 @@ a deliberate decision:
 - **A verdict is only applied to the state it judged** — see "The reviewer"
   above.
 - **The reviewer writes only under `.agent/`.** A Claude reviewer's Write and
-  Edit are pre-approved only for `./.agent/**`, its Bash only for the
+  Edit are pre-approved only for `//P/.agent/**`, the worktree's `.agent/` as
+  an absolute path (a relative rule follows the session's current directory,
+  which a Bash `cd` moves), its Bash only for the
   `thoth evidence show` command its prompt gives, `--permission-mode dontAsk`
   refuses everything else, and `--setting-sources=` keeps the profile's and the
   worktree's settings files from adding rules (see "Claude reviewer write
@@ -2928,12 +3776,70 @@ operating-system lock on until it returns, so a kill leaves a checkout the next
 sweep can tell is no longer in use. `--json` then gains `baseline_sweep`
 (what that sweep removed and kept; its stderr has one line per removed
 leftover and per failure); the `verify_ran` event does not carry it. A plain
-`verify`, `--at-base --dry-run` and the `no_approved_checks` result neither
+`verify` never has the top-level key (when it checks out the base to compare a
+failing check, the sweep it ran is `base_comparison.baseline_sweep`, below);
+`--at-base --dry-run` and the `no_approved_checks` result neither
 sweep nor have the key. `--at-base --dry-run` lists the checks and the
 path they would run in, and executes and records nothing (its `fingerprint_ok`
 is `false`: there is no checkout to compare yet). Use it when a reviewer must
 judge "this failure was already there before the worker started": cite the
 `verify@base: ` codes next to the plain `verify: ` ones.
+
+**Failures the base has too (VBASE-1a, additive).** A plain `verify` compares
+each failing `cargo test` check with the same check at the task's base commit
+and records the result as `base_comparison` in `--json` and in its
+`verify_ran` event (null when no check failed, with `--dry-run`, with
+`--at-base` and on `no_approved_checks`; `--dry-run` and `no_approved_checks`
+write no event). It never changes `ok`, `failures`, the exit code or the task's status:
+a failure the base also has is still a failure. `base_comparison` is
+`{base_commit, decision, checks, baseline_sweep}`, one `checks` entry per
+failing row in `results` order: `{check_id, comparison, reason,
+candidate_evidence, base_evidence, base_exit_code, base_reused, failing,
+introduced}`. `decision` is `no_new_failures` when every entry is
+`same_as_base`, `new_failures` when one is `introduced`, `undecided`
+otherwise. The human output adds a `  base: CHECK COMPARISON` line per entry,
+with the introduced names or the reason.
+
+- Only a check whose approved command runs cargo's `test` subcommand (the rule
+  of the `checks add` hint) is compared, and only with `--no-fail-fast`
+  (without it cargo stops at the first failing target, so the rest is
+  unknown). Its tests are read from the stored stdout, per test binary (the
+  names libtest lists and which failed), and must add up: every binary that
+  started printed its `test result:` line with as many name lines and failed
+  lines as it counts (counts Thoth cannot hold, or whose sum it cannot hold,
+  do not add up), a red row has a failed test, and the targets cargo reports
+  as failed on the stored stderr are as many as the binaries that list a
+  failed test (a binary that died without a report leaves the row
+  unreadable). A name is what libtest prints between `test ` and the last
+  ` ... `, less a trailing mode label (` - should panic`, ` - compile fail`,
+  ` - compile`), so a test whose mode changed keeps its name; a name one
+  binary shows failed on two lines is in `failing` once for that binary. An
+  outcome printed with terminal colour codes is not read, so such a row is
+  not readable.
+- A test is its name, and a name counts only when exactly one binary lists it.
+  A failing name is the base's failure when one binary lists it in each run
+  and it failed in both; any other failing name is `introduced` (a new or
+  renamed test, a name two binaries list, every name when the base passed).
+  The target a test lives in is never compared: the stored output does not
+  say which target a binary is.
+- `undecided` comes with a `reason`: `not_comparable` (not a cargo test
+  check), `fail_fast`, `did_not_complete` (the candidate row refused, failed
+  to run, timed out, incomplete or truncated), `no_failing_test` (its tests
+  are not readable: a compile error, a binary that died, counts that do not
+  add up), `base_did_not_complete`, `base_unreadable`. For the first four
+  nothing runs at the base.
+- The base runs only for a comparable failing check, after verify's own
+  checks, by the rules of `--at-base` (one temporary checkout shared by those
+  checks, the scope rule's targets less those missing at the base), and is
+  recorded as a `verify@base: ` row of the same run; no second `verify_ran`
+  is written. It runs only when no reusable result is recorded: a
+  `verify@base: ` row of this task at its base commit, of the same check, made
+  under the check's newest approval, with the same appended arguments, that
+  completed with an exit code and untruncated output. The newest such row is
+  used (`base_reused` true), so the pipeline's second try, a restart and a
+  reviewer fix's verify are all judged against the same base result. `checks
+  add` and a new approval make the base run again; a `verify --at-base` by
+  hand records a newer row that the next verify uses.
 
 **Per-check timeout.** `--timeout` (same duration syntax as `dispatch` /
 `review start`, default `600s`). A check still running at its deadline is
@@ -3124,10 +4030,11 @@ thoth checks remove py
   section tells the worker to run the tests the spec names before it finishes
   (its `verification_requests` are kept for reference only), and then
   (TESTS-1) that the evidence for the whole test suite comes from the control
-  plane's verify of those checks, not from the worker: it runs the tests the
-  spec names, each as its own foreground command, never starts a whole-suite
-  run that cannot finish within one command's time limit, and when the spec
-  asks for the whole suite runs it in parts that each finish, keeping each
+  plane's verify of those checks, not from the worker. (IMP-C2) The suite note
+  says the whole suite is the control plane's verify: the worker runs only the
+  tests the spec names, each as its own foreground command, does not run the
+  whole test suite unless the spec asks for the whole suite in so many words,
+  and when it does ask runs it in parts that each finish, keeping each
   part's output. The same two sentences are in the Claude, agy and codex
   prompts; they name no tool, since Thoth serves any language's repo. Right
   after them the implementer prompt carries the reviewers' interface test rule
@@ -3364,6 +4271,8 @@ job. A list Thoth cannot read is never taken for an empty one.
 
 ## New event types
 
+Additive (REVSTD-1): the `review_started` detail of every `review start` and `review confirm` has `review_standard`: `null` when the setting `review-standard-file` is unset or for a research task's source check, else `{path, sha256, bytes}` (the configured path, the lowercase hex SHA-256 of the raw bytes read and their count). No new event type is added.
+
 `check_added`, `check_approved`, `check_removed` (written by `thoth checks`;
 `check_approved` names no task, and its detail carries `approved_by`,
 `reason` (or `null`) and `live_runs` besides the check's fingerprint),
@@ -3398,6 +4307,26 @@ implementer or reviewer run used; detail: `window`, `start_percent`,
 `end_percent`, `points`, `source`, and since DT-1 `seven_day` (`start_percent`,
 `end_percent`, `points`), `reliable`, `unreliable_reasons`; a rough estimate;
 see "Worker tool lock, and the usage events"),
+`first_turn` (IMP-A5: how much context the run's first model call carried,
+written by the runner as that line is read, at most once per run; detail:
+`harness` (`claude-code` or `antigravity`), `context_tokens`, `input_tokens`,
+`cache_read_tokens`, `cache_write_tokens` (null for agy) and `prompt_bytes`
+(the size of the run's `prompt.txt`, null when it cannot be read). The first
+model call is the first Claude Code `assistant` line of the main thread
+(`parent_tool_use_id` null, `message.model` not `<synthetic>`) or the first
+agy model step with usage, across the launches of the runner that started
+the run (the first launch, agy's relaunch without `--effort`, FC-2's
+transient relaunches). `context_tokens` is the whole call, prompt included:
+Claude's `input_tokens` plus both cache kinds, agy's `input_tokens` (which
+already holds the cached part); no tokens-per-byte conversion is made. A run
+whose first model call reports no usage (no `input_tokens`, or a total of 0)
+records none, and no later line is used instead; nor does a run that ends
+before its first model call, a `thoth resume` launch, or a codex run (codex
+reports usage only on `turn.completed`, summed over the whole turn, so it
+gives no first-call figure). An agy prompt moved to `.agent/prompt.md`
+leaves only one sentence in agy's first call; the event shows what agy
+reported. Read by `status TASK --json` (`runs[].first_turn`) and
+`thoth doctor`'s `first_turn` item),
 `handoff_written` (a dispatch continued a stopped run and wrote
 `.agent/handoff.md`; detail: `previous_run`, `reason`, `from_profile`,
 `from_provider`, `from_harness`, `from_model`, `to_profile`, `to_provider`,
@@ -3439,7 +4368,13 @@ removing it does not delete its branch; detail: `task_id`, `path`, `kind` (`work
 `source` (`runner`, `review_record`, `task_close`, `task_accept`,
 `task_create`, `worktrees_prune` or, SMALL-11, `verify`); see "Worktree cleanup"; (WTLEFT-1)
 `head` and `branch` are both null for a leftover deleted on a
-`remove_failed` record that has none, one a thoth before WTLEFT-1 wrote),
+`remove_failed` record that has none (one a sweep wrote for a folder git did
+not list) and (SMALL-22) for a folder with no `.git` that has no such record;
+`path` is
+the stored worktree path also for a folder deleted under its aside name in
+`removing`, and the event is written as soon as that folder is deleted, before
+the sweep looks at the next folder, so it retires the record a deletion on a
+record was made on),
 `worktree_kept` (WT-1: a finished task's worktree directory was kept; detail:
 `task_id`, `path`, `kind`, `reason` (`outside_worktrees_dir`,
 `uncommitted_changes`, `unreachable_head`, `git_error`, `remove_failed`,
@@ -3448,11 +4383,19 @@ removing it does not delete its branch; detail: `task_id`, `path`, `kind` (`work
 and reason, not on every sweep; (WTLEFT-1) a `remove_failed` one also has
 `git_dropped` (true when git listed the folder when the sweep met it and no
 longer did after the failed removal, or when a later sweep could not delete a
-leftover whose record already said so; false when git still listed it or
+leftover whose record already said so, or (SMALL-22) a folder with no `.git`
+that git does not list; false when git still listed it or
 could not be asked), `head` (the head read before git ran; a later sweep's
 copies the record's, null when that has none) and `branch` (null for a
-detached worktree), and is written again when its `git_dropped` differs from
-the newest record's),
+detached worktree), and (SMALL-22c) `git_file` (after `git worktree remove
+--force` ran, the exact text of the folder's `.git` file read right before
+git ran when that is a regular UTF-8 file of at most 64 KiB, else null; for a
+folder git did not list, its record's `git_file`, null without one; see
+"Events" under "Worktree cleanup"), and is written again when its
+`git_dropped` differs from the newest record's; for a folder kept under its
+aside name, whatever its
+`reason` (`verify_running` too), `path` is that folder's path in `removing`
+and `detail` names the worktree path it came from),
 `branch_deleted` (a finished task's merged local branch was deleted by
 `worktrees prune` or `task create`; detail: `task_id`, `branch`, `tip`,
 `merged_by` (`ancestor` or `cherry`), `task_status`, `source`; see "Branch
@@ -3780,7 +4723,9 @@ tools), plus `--strict-mcp-config` with no `--mcp-config`, so the account's
 claude.ai connectors are not loaded. A Claude reviewer or spec reviewer gets
 two different lists instead — `--tools Read,Glob,Grep,Bash,Write,Edit` and an
 `--allowedTools` of Read, Glob and Grep plus one Bash rule for the
-`thoth evidence show` command and Write and Edit rules for `./.agent/**` —
+`thoth evidence show` command and Write and Edit rules for `//P/.agent/**`, the
+worktree's `.agent/` as an absolute path (a relative rule follows the session's
+current directory, which a Bash `cd` moves) —
 with `--permission-mode dontAsk` and `--setting-sources=` (see "Claude
 reviewer write scope"); an implementer gets neither flag. Without this a worker
 could launch subagents (the `Agent` tool), browse (`WebFetch`, `WebSearch`),
@@ -4059,6 +5004,8 @@ Known limits:
   same account.
 
 ### Codex reviewers
+
+Additive (REVSTD-1): a Codex reviewer and confirmer get the review standard section at the end of the prompt on stdin, as the other vendors do.
 
 For research tasks this is a source check with the source-check schema and
 `-c web_search="live"`, retaining the read-only sandbox (see "Source check for research tasks").
@@ -4536,6 +5483,8 @@ Known limits:
   backstop.
 
 ### Antigravity reviewers
+
+Additive (REVSTD-1): an agy reviewer and confirmer get the review standard section at the end of the prompt; it travels with the prompt on the command line, or in `.agent/review-input/prompt.md` when the whole command line would pass the 30,000-unit cap.
 
 For research tasks this is a source check with `search_web,read_url_content`
 added and the source-check schema in `--json-schema` (see "Source check for research tasks").
@@ -5099,7 +6048,8 @@ the automatic refresh asks only agy and codex; Thoth stores the readings). A win
   and difficulty; the reason, 沒寫 when none was given; the outcome; newest
   30), and each score source's fetch date,
   marked 過期 at 48 hours, every task by repo (open ones first; at most 30
-  closed ones per repo), and what REJECT / UNVERIFIED reviews caught. Times
+  closed ones per repo; each task row shows its newest review's verdict and
+  who gave it), and what REJECT / UNVERIFIED reviews caught. Times
   are in the machine's time zone. `--open` opens it in the default browser;
   failing to open is a warning, not an error. `--section decision-table`
   with `--open` opens the page at that section (a `file://` URL with a
@@ -5111,11 +6061,12 @@ the automatic refresh asks only agy and codex; Thoth stores the readings). A win
   `task update-spec`, `task close`, `dispatch`, `resume`, `cancel`, `submit`,
   `review start`, `review record`, and (REVFIX-1) `thoth status` when it
   settles the run of a dead runner, with or without a TASK, in human or
-  `--json` output, and so the MCP tool `thoth_status` too) and by the runner
-  after it settles a run. A `thoth status` that settles nothing (no running
-  run, a runner that is alive, a run an earlier status already settled, or
-  status outside a repository) leaves the page alone: same bytes, same
-  modification time. The rewrite is best effort: it never creates the file,
+  `--json` output, and so the MCP tool `thoth_status` too, and (REVFIX-5)
+  `thoth wait TASK` and `thoth wait --run RUN`, and so `thoth_wait`, when
+  they settle one) and by the runner after it settles a run. A `thoth status`
+  or `thoth wait` that settles nothing (no running run, a runner that is
+  alive, a run an earlier status or wait already settled, or status outside a
+  repository) leaves the page alone: same bytes, same modification time. The rewrite is best effort: it never creates the file,
   prints nothing, and cannot change the command's exit code or output.
   `thoth hook` never does it (the hook opens no database), and neither do
   read-only commands (`profile usage`, `recommend` and the live quota refresh
@@ -5152,7 +6103,10 @@ a parked antigravity account with its group, `撞到額度（GROUP）` (still
 prints the next step for the task's newest run, by its reason: quota, login,
 temporary problem, crash, timeout or a plain failure, with the `thoth resume`
 or `thoth profile login` command to run, or "重新派工" when there is no session
-to resume.
+to resume. Every task row, open or closed, shows its newest review as
+`審查：LABEL（PROFILE MODEL EFFORT）`, naming the reviewer's account, model and
+requested effort (`沒記` when none was recorded), as `審查：LABEL（手動記錄）` for a
+review recorded with `thoth review record`, or as `審查：—` without a review.
 
 ## Automatic dispatch
 
@@ -5326,11 +6280,18 @@ Two kinds of secret are recognised:
   `thoth:secrets.json` for any other key), each also in its JSON-escaped form.
   A value shorter than 8 characters after trimming, or made only of digits, is
   not matched: it would mask ordinary text. (GITENV-1) git's configuration
-  group, `GIT_CONFIG_COUNT` whose value is a decimal number N with
+  group, `GIT_CONFIG_COUNT` whose value git reads as a count N from 1 up with
   `GIT_CONFIG_KEY_n` and `GIT_CONFIG_VALUE_n` for every n from 0 to N-1, is
   one unit, and the values of its `GIT_CONFIG_KEY_n` are git setting names,
   not exact values; a `GIT_CONFIG_KEY_` variable outside a group is matched
-  as before.
+  as before. (REVFIX-6) The count is read as git reads it: leading white
+  space, one `+` and leading zeros are allowed (` 2`, `+2` and `02` are 2);
+  an empty count, `0` or `-0` is no group, and trailing text, a negative
+  count or one above 2147483647 is refused by git and is no group either. n
+  is written as git writes it, plain decimal with no sign or leading zero.
+  On Windows, where git reads the three names in any case, a name in any
+  case (`git_config_count`, `Git_Config_Key_0`) belongs to the group; on
+  Linux only the upper-case names do. Each name keeps its own spelling.
 
 Each secret becomes `[redacted:KIND]`. KIND says which kind of secret it was
 and nothing about the value: no piece of it, no length.
@@ -5395,14 +6356,23 @@ leaves a piece of the secret.
 Workers (RD-3). A worker, reviewer or spec reviewer starts without the two
 score key variables (`AISTUPIDLEVEL_API_KEY`, `ARTIFICIALANALYSIS_API_KEY`)
 and without any other variable the masking takes for a secret: a name with
-`KEY`, `TOKEN`, `SECRET` or `PASSWORD` and a value it would match, or a value
-holding one of the seven formats. (RD-4) Nor does it get a variable, whatever
+`KEY`, `TOKEN`, `SECRET` or `PASSWORD` (in any case), or a value holding one
+of the seven formats. (REVFIX-5) The name alone decides: such a variable is
+withheld whatever its value, also one shorter than 8 characters after
+trimming, one made only of digits, one of spaces only, an empty one or one
+that is not valid UTF-8, although the masking still matches none of those
+(so a plain-named copy of such a short value still reaches the worker). git's
+group below is the one exception; a `GIT_CONFIG_KEY_n` outside a group is
+withheld by its name like any other. (RD-4) Nor does it get a variable, whatever
 its name, whose whole value is a known exact value (an environment value the
 masking takes by its name, or a value in `secrets.json`); a variable that only
 contains one, such as PATH, still reaches it. (GITENV-1) git's group (see the
 exact values above) reaches it whole, or not at all when any of its values is
 a known exact value or holds one of the seven formats: never a count without
-its keys, which makes every git command fail. Every other variable still
+its keys, which makes every git command fail. (REVFIX-6) That holds for every
+count and every spelling of the names git reads (see the exact values above):
+a count such as ` 2`, `+2` or `02`, and on Windows the names in any case,
+spelled as the runner got them. Every other variable still
 reaches it, and the runner itself keeps them all, so it can mask with them.
 
 Specs (RD-3). `thoth task create` and `thoth task update-spec` refuse a spec
@@ -5453,7 +6423,9 @@ Known limits:
 
 ## Settings
 
-`thoth config list [--json]`, `thoth config get KEY [--json]`, `thoth config set KEY VALUE [--json]` and `thoth config unset KEY [--json]` manage 18 settings (additive, AUTO-1a: `verify-slots`, last in the list): the three switches `live-quota`, `scores-auto-refresh` and `require-reason` (default off; Breaking change (RJ-1): `same-provider-rotation` is gone: a `same_provider_rotation` left in config.json has no effect and is not reported as unknown, and `config get`, `set` or `unset` of it exits 1 saying it was removed), the screen `language`, the three CLI paths `claude-bin`, `codex-bin` and `agy-bin`, `live-quota-timeout-ms`, (SMALL-9a) `quota-reserve-percent` (a whole number 0 to 99, default `0`, off; no environment variable), the three score addresses `scores-url`, `aa-url` and (RJ-2) `arena-url` (`THOTH_ARENA_URL`, default `https://huggingface.co`: the Hugging Face Hub the Agent Arena dataset is fetched from), the two shared-records settings `machine-name` (default: this computer's host name, sanitised to `A-Z a-z 0-9 . _ -`) and `records-dir` (an absolute path; default `unset`), one that can only be read, `home` (`THOTH_HOME`), and the two API keys, stored with `thoth config set-secret KEY` (the value is typed at a hidden prompt or piped on stdin, never given on the command line) into `$THOTH_HOME/secrets.json`, removed with `thoth config unset-secret KEY`, and shown everywhere only as set or unset. The environment variables of the shared-records settings are `THOTH_MACHINE_NAME` and `THOTH_RECORDS_DIR`. Stored values live in `$THOTH_HOME/config.json`; an environment variable beats config.json, which beats the default, and `config list` shows each value's source and, at the end, what is kept elsewhere (profiles, checks). Setting a switch on prints its behavior and the relevant terms reminder. `config list` and `config get` are read-only. Agents must not change these settings themselves; ask the human operator to run `thoth config set` or `thoth config unset` (`thoth config set-secret` or `thoth config unset-secret` for the API keys). The pipeline's stored default lists (`thoth pipeline defaults`, `THOTH_HOME/pipeline-defaults.json`, LIGHT-1) are not a setting: the commander stores them, and `config list` does not show them.
+Additive (REVSTD-1): `review-standard-file` holds the absolute path of a UTF-8 text file (at most 16384 bytes) with your review standard: what a reviewer may block on and what is only a note. It has no environment variable, kind `text`, default `unset`, and is shared by every repository that uses the same state directory. `config set` refuses a path that is not absolute or a file that cannot be used (the error names the setting, the path and the reason word) and leaves the stored value as it was; `config unset review-standard-file` goes back to the standard built into Thoth. Every code review and fix confirm reads the file when it starts (see "Starting and reading a review"), so editing the file takes effect at the next review. `config list --json` gains the top-level key `review_standard_file` (`null` while unset, else `path`, `usable`, `reason`, `error`, `bytes`, `sha256`), and its human output ends with one warning line while the file cannot be used; `thoth doctor`'s config item warns about it too.
+
+`thoth config list [--json]`, `thoth config get KEY [--json]`, `thoth config set KEY VALUE [--json]` and `thoth config unset KEY [--json]` manage 21 settings (additive, REVSTD-1: `review-standard-file`, last in the list, 20 before it; additive, IMP-A5: `first-turn-warn-tokens`, before it; additive: `spec-warn-bytes`, before it; additive, AUTO-1a: `verify-slots`, before that): the three switches `live-quota`, `scores-auto-refresh` and `require-reason` (default off; Breaking change (RJ-1): `same-provider-rotation` is gone: a `same_provider_rotation` left in config.json has no effect and is not reported as unknown, and `config get`, `set` or `unset` of it exits 1 saying it was removed), the screen `language`, the three CLI paths `claude-bin`, `codex-bin` and `agy-bin`, `live-quota-timeout-ms`, (SMALL-9a) `quota-reserve-percent` (a whole number 0 to 99, default `0`, off; no environment variable), the three score addresses `scores-url`, `aa-url` and (RJ-2) `arena-url` (`THOTH_ARENA_URL`, default `https://huggingface.co`: the Hugging Face Hub the Agent Arena dataset is fetched from), the two shared-records settings `machine-name` (default: this computer's host name, sanitised to `A-Z a-z 0-9 . _ -`) and `records-dir` (an absolute path; default `unset`), one that can only be read, `home` (`THOTH_HOME`), and the two API keys, stored with `thoth config set-secret KEY` (the value is typed at a hidden prompt or piped on stdin, never given on the command line) into `$THOTH_HOME/secrets.json`, removed with `thoth config unset-secret KEY`, and shown everywhere only as set or unset. The environment variables of the shared-records settings are `THOTH_MACHINE_NAME` and `THOTH_RECORDS_DIR`. Stored values live in `$THOTH_HOME/config.json`; an environment variable beats config.json, which beats the default, and `config list` shows each value's source and, at the end, what is kept elsewhere (profiles, checks). Setting a switch on prints its behavior and the relevant terms reminder. `config list` and `config get` are read-only. Agents must not change these settings themselves; ask the human operator to run `thoth config set` or `thoth config unset` (`thoth config set-secret` or `thoth config unset-secret` for the API keys). The pipeline's stored default lists (`thoth pipeline defaults`, `THOTH_HOME/pipeline-defaults.json`, LIGHT-1) are not a setting: the commander stores them, and `config list` does not show them.
 `live-quota` permits Thoth to query official Antigravity agy and the official
 codex CLI's app-server at two times: `profile usage --refresh` calls, which
 also ask Claude Code's own `/usage` command, and the automatic refresh that
@@ -5492,6 +6464,22 @@ this change (no `started`) is judged by whether its pid still runs thoth.
 Lowering it applies to the next acquisition and deletes no live slot. A `thoth verify`
 you start by hand takes no slot, so on the main machine keep 1 and do not
 run a manual full suite or a worker's heavy tests while a pipeline verifies.
+
+`spec-warn-bytes` is the size in bytes over which spec lint reports the warning
+`spec_warn_bytes` (see "Spec lint"): a whole number of at least 1, default
+15000, no environment variable (`thoth config unset spec-warn-bytes` restores
+it). It belongs to this computer's state directory, so it applies to every
+repository there.
+
+`first-turn-warn-tokens` (IMP-A5, last in the list) is how many tokens of
+context a run's first model call may carry before `thoth doctor`'s
+`first_turn` item warns (see "New event types", `first_turn`): a whole number
+of at least 1, default 60000, no environment variable, stored in config.json
+as `first_turn_warn_tokens` (`thoth config unset first-turn-warn-tokens`
+restores it; any other value exits 1 with `a whole number of tokens, at least
+1`). The default sits above the 50,482-token first call of a recorded Claude
+run and below the 60,000 tokens measured for a repository whose 124,794-byte
+CLAUDE.md was loaded before every prompt.
 
 Secrets. `thoth config set-secret aistupidlevel-api-key` and `thoth config
 set-secret artificialanalysis-api-key` keep the two score API keys in
@@ -5553,8 +6541,12 @@ a process group of its own on Linux. Thoth waits for `agy` to exit until the
 limit minus a fifth of the limit (that fifth is at most one second). Then,
 whether it exited or not, everything still in the container is killed
 (`TerminateJobObject` on Windows; `SIGKILL` to the process group on Linux,
-sent while `agy` itself has not yet been reaped, so the group's number cannot
-have been reused), and Thoth waits, until the limit, for `agy` and every
+sent while `agy` itself has not yet been reaped; Thoth leaves SIGCHLD at its
+default, so an unreaped `agy` keeps the group's number reserved. A Thoth
+started with SIGCHLD ignored is not supported: the kernel then reaps `agy`
+itself, the group's number can be reused once its other original members are
+gone, so the kill can find no group or another one, and Thoth's waits for its
+children fail), and Thoth waits, until the limit, for `agy` and every
 process in the container to be gone (on Windows the job counts no active
 process; on Linux no process outside the zombie state is left in the group).
 So nothing the check started is still running when the next profile is read

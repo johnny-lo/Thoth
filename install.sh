@@ -1,11 +1,4 @@
 #!/bin/sh
-# THOTH_INSTALL_VERSION: vX.Y.Z release tag; unset selects latest.
-# THOTH_INSTALL_DIR: destination directory; default $HOME/.local/bin.
-# THOTH_INSTALL_NO_SETUP: 1 skips guided setup.
-# THOTH_INSTALL_BASE_URL: releases URL or local release-layout directory.
-# Do not set THOTH_LOGIN_SKIP_TTY_CHECK; setup needs a real terminal.
-# Offline: put the asset and SHA256SUMS in RELEASE/latest/download, then run
-# THOTH_INSTALL_BASE_URL=./RELEASE THOTH_INSTALL_DIR=./BIN THOTH_INSTALL_NO_SETUP=1 sh install.sh
 set -eu
 
 unsupported() {
@@ -18,7 +11,6 @@ unsupported() {
 base=${THOTH_INSTALL_BASE_URL:-https://github.com/johnny-lo/Thoth/releases}
 version=${THOTH_INSTALL_VERSION:-}
 if [ -n "$version" ]; then
-    # A tag cannot introduce path components into either download source.
     case "$version" in *[!v0-9.]*) echo 'Expected THOTH_INSTALL_VERSION=vX.Y.Z' >&2; exit 1 ;; esac
     printf '%s\n' "$version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || {
         echo 'Expected THOTH_INSTALL_VERSION=vX.Y.Z' >&2
@@ -78,11 +70,9 @@ case ":$PATH:" in
     *)
         case "${SHELL:-}" in */bash) rc='~/.bashrc' ;; */zsh) rc='~/.zshrc' ;; *) rc='~/.profile' ;; esac
         if [ "$dir" = "$HOME/.local/bin" ]; then
-            # Print a literal command for the user's next shell.
             # shellcheck disable=SC2016
             echo 'Add to PATH: export PATH="$HOME/.local/bin:$PATH"'
         else
-            # Escape single quotes so a custom path is safe to paste into sh.
             quoted=$(printf '%s' "$dir" | sed "s/'/'\\\\''/g")
             printf "Add to PATH: export PATH='%s':\"\$PATH\"\n" "$quoted"
         fi

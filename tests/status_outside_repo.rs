@@ -9,7 +9,6 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 const NOTE: &str = "not inside a git repository: open tasks of every registered repository are \
                     listed; run dispatch, verify and review inside a repository";
 
-/// A temporary folder git does not see as a repository.
 fn outside() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let out = Command::new("git")
@@ -21,7 +20,6 @@ fn outside() -> tempfile::TempDir {
     dir
 }
 
-/// A git repo with two commits, built the way `common::fixture` builds one.
 fn other_repo() -> tempfile::TempDir {
     let repo = tempfile::tempdir().unwrap();
     let r = repo.path();
@@ -54,8 +52,6 @@ fn create_in(f: &Fixture, dir: &Path, title: &str) -> String {
     v["task_id"].as_str().unwrap().to_string()
 }
 
-/// Repo A (the fixture) with a1, repo B with b1 and closed b2, repo C
-/// registered but with its state.db gone; B and C are kept alive here.
 struct World {
     f: Fixture,
     _b: tempfile::TempDir,
@@ -181,8 +177,6 @@ fn commands_that_need_a_repository_still_refuse_outside_one() {
     }
 }
 
-/// `thoth mcp` with the environment `Fixture::cmd` clears, minus the plugin
-/// root so the plugin version check does not refuse state-changing tools.
 struct Server {
     child: Child,
     input: ChildStdin,

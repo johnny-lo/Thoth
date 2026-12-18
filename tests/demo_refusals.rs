@@ -1,8 +1,3 @@
-//! DEMO-1 (AC8): what `thoth demo`, the hidden `thoth demo-agent` and
-//! `profile add --harness demo` refuse before anything is created, through
-//! the CLI. No test here starts a runner, so the file is in the CI list of
-//! test files that run without a systemd user manager.
-
 mod common;
 
 use assert_cmd::Command;
@@ -14,7 +9,6 @@ const IN_A_RUN_EN: &str = "demo refuses to run with THOTH_RUN_ID set: it is for 
 const IN_A_RUN_ZH: &str = "THOTH_RUN_ID 有設定時 demo 不執行：它是給終端機前的人用的，不是給 run 用的";
 const BY_HAND: &str = "demo-agent is started only by the runs of thoth demo; run thoth demo";
 
-/// An empty HOME, state directory and system temporary folder for one test.
 struct Folders {
     root: tempfile::TempDir,
 }
@@ -44,8 +38,6 @@ impl Folders {
         self.root.path().join("cwd")
     }
 
-    /// `thoth ARGS` with these folders, tests/common's OPERATOR_ENV and
-    /// THOTH_LANG removed.
     fn thoth(&self, args: &[&str]) -> Command {
         let mut c = common::scrubbed_assert(Command::new(EXE));
         c.args(args).env_remove("THOTH_LANG").env("THOTH_HOME", self.state());
@@ -71,8 +63,6 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// Exit 1, nothing on stdout, `error: MESSAGE` as the whole of stderr, and
-/// no folder made in the temporary folder.
 fn assert_refused(f: &Folders, out: &std::process::Output, message: &str) {
     let stderr = text(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "stderr: {stderr}");
@@ -136,15 +126,11 @@ fn demo_refuses_without_a_systemd_user_session() {
     assert!(entries(&f.tmp()).is_empty(), "the temporary folder: {:?}", entries(&f.tmp()));
 }
 
-/// REVFIX-2 (AC2 c): the names the systemd user manager holds that every
-/// unit of the round would keep, sorted by byte value.
 #[cfg(target_os = "linux")]
 const KEPT_NAMES: &str = "GIT_CONFIG_KEY_0, THOTH_PIPELINE_ID, thoth_machine_name";
 #[cfg(target_os = "linux")]
 const KEPT_WORDS: &str = "GIT_CONFIG_KEY_0 THOTH_PIPELINE_ID thoth_machine_name";
 
-/// A stand-in `name`: an sh script with `body`, in a temporary folder of its
-/// own (returned, so it lives as long as the test).
 #[cfg(target_os = "linux")]
 fn stand_in(name: &str, body: &str) -> tempfile::TempDir {
     use std::os::unix::fs::PermissionsExt;
@@ -155,12 +141,6 @@ fn stand_in(name: &str, body: &str) -> tempfile::TempDir {
     dir
 }
 
-/// REVFIX-2 (AC2 c): a user manager whose environment holds a variable the
-/// demo drops that no unit of the round would drop or set (any other THOTH_
-/// variable, a GIT_CONFIG_KEY_n, a differently spelled name of the list) is
-/// refused before anything is made, naming those variables and never a
-/// value. Both stand-ins answer themselves: systemctl prints that
-/// environment, and systemd-run fails, so no unit can start.
 #[cfg(target_os = "linux")]
 #[test]
 fn demo_refuses_when_the_user_manager_holds_a_variable_its_units_keep() {
@@ -238,20 +218,17 @@ fn profile_add_refuses_the_demo_harness_outside_a_demo_folder() {
     assert!(out.status.success());
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["profiles"], serde_json::json!([]), "{v}");
-    // `profile login` never offers it: a usage error.
     let out = f.thoth(&["profile", "login", "demo-worker", "--harness", "demo"]).output().unwrap();
     assert_eq!(out.status.code(), Some(2), "stderr: {}", text(&out.stderr));
 }
 
 #[test]
 fn demo_agent_run_by_hand_refuses_and_writes_nothing() {
-    // No run id at all.
     let f = Folders::new();
     let out = f.thoth(&["demo-agent"]).write_stdin("You are an implementer.").output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty(), "stdout: {}", text(&out.stdout));
     assert_eq!(text(&out.stderr).trim_end(), format!("error: {BY_HAND}"));
-    // A run id, but a state directory thoth demo did not make.
     let out = f
         .thoth(&["demo-agent"])
         .env("THOTH_RUN_ID", "01RUNOFAREALTASK")

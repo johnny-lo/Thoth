@@ -1,24 +1,3 @@
-//! Linux process control: systemd `--user` units and cgroup v2.
-//!
-//! Design, and the decisions behind it: docs/post-phase2/linux-support-scope-2026-09-26.md §3.
-//! In one paragraph: the runner (`spawn_detached`) runs as a transient systemd
-//! `--user` service with `Delegate=yes`, its own process in the unit's
-//! `runner` subgroup. Each worker (`spawn_child`) joins its own sibling cgroup,
-//! `worker-<pid>`, between `fork` and `exec`, so nothing it ever starts is
-//! outside it - not even a `setsid`/double-forked grandchild, because a
-//! process cannot leave a cgroup by changing session or parent.
-//! `KillMode=control-group` + `KillSignal=SIGKILL` on the unit is the Linux
-//! counterpart of the Windows Job Object's `KILL_ON_JOB_CLOSE`: when the
-//! runner exits or dies, systemd kills everything still in the unit's cgroup,
-//! worker trees included. Writing `cgroup.kill` is the counterpart of
-//! `TerminateJobObject`, and the deterministic `worker-<pid>` name is the
-//! counterpart of the `thoth-job-<pid>` job name, so a different thoth
-//! process (`cancel`) can find the same group.
-//!
-//! No fallback when systemd is not there (decision 2 in the scope document):
-//! `spawn_detached`/`ensure_supervised` fail on a missing `systemd-run`, and
-//! `spawn_child` refuses to start a worker anywhere but inside a runner unit.
-
 use super::{ChildSpec, ProcessController};
 use anyhow::{anyhow, bail, Context, Result};
 use std::ffi::OsString;
@@ -28,29 +7,11 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const CGROUP_FS: &str = "/sys/fs/cgroup";
-/// Every runner unit is placed here, so `systemctl --user status
-/// thoth.slice` lists every live run at once, and a worker group can be
-/// found by name under it (`worker_cgroup_for`).
 const SLICE: &str = "thoth.slice";
 const UNIT_PREFIX: &str = "thoth-";
-/// The `DelegateSubgroup=` the runner's own process lives in. Workers are its
-/// siblings, never its children: cgroup v2 does not let a cgroup that has
-/// processes of its own also enable controllers for children, and keeping the
-/// runner in a leaf keeps that door open.
 const RUNNER_SUBGROUP: &str = "runner";
 const WORKER_PREFIX: &str = "worker-";
 
-/// The unit properties every runner unit gets, `spawn_detached` and
-/// `ensure_supervised` alike.
-///
-/// - `Type=exec`: `systemd-run` returns only once the unit's main process has
-///   `exec`'d, so a start that fails is reported by `systemd-run` itself.
-/// - `Delegate=yes` + `DelegateSubgroup=runner`: the unit's cgroup subtree
-///   belongs to this user, so the runner may create `worker-<pid>` beside its
-///   own `runner` leaf and move a process into it.
-/// - `KillMode=control-group` + `KillSignal=SIGKILL`: the moment the main
-///   process (the runner) ends, for any reason, everything left in the unit is
-///   killed outright - Windows' `KILL_ON_JOB_CLOSE`, which is a hard kill too.
 const UNIT_PROPERTIES: &[&str] = &[
     "Type=exec",
     "Delegate=yes",
@@ -59,62 +20,12 @@ const UNIT_PROPERTIES: &[&str] = &[
     "KillSignal=SIGKILL",
 ];
 
-/// The variables systemd sets for each unit itself. Forwarding the caller's
-/// copies (when the caller is itself running in some unit) would make the new
-/// unit claim someone else's identity to journald and to `sd_notify`, or -
-/// `--setenv` wins over the manager's own values - point it at someone else's
-/// resources. Review finding 5: a desktop session's shell inherits
-/// `MEMORY_PRESSURE_WATCH` from gnome-shell's unit, which would have aimed the
-/// runner at gnome-shell's `memory.pressure`.
-const SYSTEMD_OWN_ENV: &[&str] = &[
-    "INVOCATION_ID",
-    "JOURNAL_STREAM",
-    "SYSTEMD_EXEC_PID",
-    "MANAGERPID",
-    "MAINPID",
-    "NOTIFY_SOCKET",
-    "LISTEN_PID",
-    "LISTEN_FDS",
-    "LISTEN_FDNAMES",
-    "WATCHDOG_PID",
-    "WATCHDOG_USEC",
-    "MEMORY_PRESSURE_WATCH",
-    "MEMORY_PRESSURE_WRITE",
-    "LOG_NAMESPACE",
-    "CREDENTIALS_DIRECTORY",
-    "RUNTIME_DIRECTORY",
-    "STATE_DIRECTORY",
-    "CACHE_DIRECTORY",
-    "LOGS_DIRECTORY",
-    "CONFIGURATION_DIRECTORY",
-    "FDSTORE",
-    "SERVICE_RESULT",
-];
-
-/// Prefixes of per-unit variable families systemd sets (`TRIGGER_UNIT`,
-/// `TRIGGER_PATH`, ...; `MONITOR_SERVICE_RESULT`, `MONITOR_UNIT`, ...).
-const SYSTEMD_OWN_ENV_PREFIXES: &[&str] = &["TRIGGER_", "MONITOR_"];
-
-/// `spawn_detached`'s wrapper: writes its own pid to `$0`, then becomes the
-/// real program (`exec` keeps the pid), so the pid file names the runner even
-/// if it exits a millisecond later. Runs with `--expand-environment=no`: by
-/// default systemd would rewrite `$$`/`$0`/`$@` in the command line itself
-/// before `sh` ever saw them (measured 2026-09-26, systemd 255).
 const PIDFILE_WRAPPER: &str = r#"echo $$ > "$0" && exec "$@""#;
 
-/// How long `spawn_detached` waits for the wrapper's pid file. `systemd-run`
-/// has already returned once the wrapper `exec`'d, so this is normally a
-/// single poll.
 const PIDFILE_WAIT: Duration = Duration::from_secs(5);
 
 pub struct LinuxProcessController;
 
-/// The cgroup v2 path of a process, from the `0::` line of `/proc/<who>/cgroup`
-/// (`who` is a pid or `self`). The path is relative to `/sys/fs/cgroup`,
-/// starting with `/`. `Ok(None)`: no such process. A process whose cgroup
-/// directory has already been removed (the kernel appends ` (deleted)` to the
-/// path) reports the path it was in; the directory may be gone, which every
-/// reader here already treats as empty.
 fn cgroup_path_of(who: &str) -> Result<Option<String>> {
     match std::fs::read_to_string(format!("/proc/{who}/cgroup")) {
         Ok(text) => Ok(parse_cgroup_v2(&text)),
@@ -132,14 +43,10 @@ fn parse_cgroup_v2(text: &str) -> Option<String> {
         })
 }
 
-/// A process that has exited between listing and reading reports `ESRCH`
-/// rather than `ENOENT` for some `/proc` files; both mean "gone".
 fn is_gone(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH)
 }
 
-/// If `cgroup` is the `runner` subgroup of a thoth runner unit, the unit's
-/// own cgroup directory (absolute).
 fn runner_unit_dir(cgroup: &str) -> Option<PathBuf> {
     let (parent, last) = cgroup.rsplit_once('/')?;
     if last != RUNNER_SUBGROUP {
@@ -152,10 +59,6 @@ fn runner_unit_dir(cgroup: &str) -> Option<PathBuf> {
     Some(PathBuf::from(format!("{CGROUP_FS}{parent}")))
 }
 
-/// The user manager's cgroup directory (`.../user@<uid>.service`): read off
-/// `own` (this process's cgroup) when this process is somewhere under it,
-/// otherwise systemd's standard layout. `cancel` run from an SSH session is
-/// the "otherwise": that lives in `session-N.scope`, outside the manager.
 fn user_manager_dir_from(own: Option<&str>, uid: u32) -> PathBuf {
     let marker = format!("user@{uid}.service");
     if let Some(own) = own {
@@ -178,14 +81,6 @@ fn user_manager_dir() -> PathBuf {
     user_manager_dir_from(own.as_deref(), uid)
 }
 
-/// The worker group `kill_tree`/`is_alive` act on for `pid`, if `pid` roots
-/// one: its own `worker-<pid>` directory.
-///
-/// A live `pid` is looked up by its own `/proc/<pid>/cgroup` only - if it is
-/// alive but not in `worker-<pid>`, it is not a worker root, whatever
-/// directories exist. Only once `pid` is gone (the orphaned-descendants case
-/// the Job Object name exists for on Windows) are runner units searched for a
-/// `worker-<pid>` directory by name.
 fn worker_cgroup_for(pid: u32) -> Option<PathBuf> {
     let name = format!("{WORKER_PREFIX}{pid}");
     if let Ok(Some(cg)) = cgroup_path_of(&pid.to_string()) {
@@ -200,10 +95,6 @@ fn worker_cgroup_for(pid: u32) -> Option<PathBuf> {
         .find(|candidate| candidate.is_dir())
 }
 
-/// If `pid` is the main process of a thoth runner unit, that unit's
-/// cgroup directory. "Main" means: in the unit's `runner` subgroup, and
-/// started by something outside it (systemd) - the runner's own `git`
-/// children share its subgroup but have the runner as their parent.
 fn runner_unit_of_main(pid: u32) -> Option<PathBuf> {
     let cg = cgroup_path_of(&pid.to_string()).ok()??;
     let unit = runner_unit_dir(&cg)?;
@@ -212,8 +103,6 @@ fn runner_unit_of_main(pid: u32) -> Option<PathBuf> {
     (parent_cg.as_deref() != Some(cg.as_str())).then_some(unit)
 }
 
-/// Whether anything is left in the cgroup at `dir`. A directory that is gone
-/// is empty by definition (systemd removes a stopped unit's cgroup).
 fn populated(dir: &Path) -> Result<bool> {
     match std::fs::read_to_string(dir.join("cgroup.events")) {
         Ok(text) => Ok(text.lines().any(|l| l.trim() == "populated 1")),
@@ -222,9 +111,6 @@ fn populated(dir: &Path) -> Result<bool> {
     }
 }
 
-/// Kills every process in the cgroup at `dir` and its descendants (kernel
-/// 5.14+; this machine's is far newer). Returns as soon as the kill is
-/// issued - `populated` says when it has landed.
 fn cgroup_kill(dir: &Path) -> std::io::Result<()> {
     std::fs::write(dir.join("cgroup.kill"), "1")
 }
@@ -232,12 +118,9 @@ fn cgroup_kill(dir: &Path) -> std::io::Result<()> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProcState {
     Running,
-    /// Exited, not yet reaped. Treated as dead everywhere, the way `tasklist`
-    /// stops listing an exited process even while handles to it are open.
     Zombie,
 }
 
-/// `(state, ppid)` from `/proc/<pid>/stat`. `Ok(None)`: no such process.
 fn proc_stat(pid: u32) -> Result<Option<(ProcState, u32)>> {
     match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         Ok(text) => parse_stat(&text)
@@ -248,8 +131,6 @@ fn proc_stat(pid: u32) -> Result<Option<(ProcState, u32)>> {
     }
 }
 
-/// `pid (comm) S ppid ...`: `comm` may itself contain spaces and `)`, so the
-/// fields are read after the *last* `)`.
 fn parse_stat(text: &str) -> Option<(ProcState, u32)> {
     let rest = &text[text.rfind(')')? + 1..];
     let mut fields = rest.split_whitespace();
@@ -265,9 +146,6 @@ fn root_alive(pid: u32) -> Result<bool> {
     Ok(matches!(proc_stat(pid)?, Some((ProcState::Running, _))))
 }
 
-/// Every live descendant of `pid`, found by walking `/proc`'s parent links -
-/// the Linux spelling of `taskkill /T`'s tree walk, with the same limit: a
-/// descendant already reparented away from the tree is not found this way.
 fn descendants(pid: u32) -> Vec<u32> {
     let mut links: Vec<(u32, u32)> = Vec::new();
     if let Ok(entries) = std::fs::read_dir("/proc") {
@@ -295,30 +173,22 @@ fn descendants(pid: u32) -> Vec<u32> {
     found
 }
 
-/// `pid` as a `pid_t` that is safe to hand `kill`: `None` for 0 and 1 (the
-/// caller's own group; init) and for anything above i32::MAX, which `as`
-/// would turn negative - and a negative pid means a process group, `-1`
-/// every process this user owns.
 fn signal_target(pid: u32) -> Option<libc::pid_t> {
     libc::pid_t::try_from(pid).ok().filter(|&p| p > 1)
 }
 
-/// `SIGKILL` to `pid`, its live descendants, and - when `pid` leads a process
-/// group of its own that is not this process's (`run_shell`'s `sh`) - that
-/// whole group. Never signals this process itself.
 fn kill_live_tree(pid: u32) {
-    // Review finding 2: converted with a check, never `as`. A u32 above
-    // i32::MAX would come out negative, and `kill(-1, SIGKILL)` signals every
-    // process this user owns. No real pid is that large; a corrupt one from
-    // the database must still not get that far.
     let Some(root) = signal_target(pid) else {
         return;
     };
     let me = std::process::id();
+    // SAFETY: getpgid takes the pid by value and has no memory-safety
+    // preconditions; on failure it returns -1, which never equals `root`, so
+    // no group is signalled below.
     // Read before anything is killed: a reaped leader no longer has a pgid.
-    // SAFETY: getpgid/getpgrp have no memory-safety preconditions; a stale or
-    // foreign pid just yields -1/ESRCH.
     let pgid = unsafe { libc::getpgid(root) };
+    // SAFETY: getpgrp takes no arguments, has no memory-safety preconditions
+    // and cannot fail.
     let own_pgid = unsafe { libc::getpgrp() };
     let mut targets = descendants(pid);
     targets.push(pid);
@@ -341,8 +211,6 @@ fn kill_live_tree(pid: u32) {
     }
 }
 
-/// Where the wrapper's pid file goes: the per-user runtime directory when
-/// there is one (`/run/user/<uid>`, not world-writable), else the temp dir.
 fn runtime_dir() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
@@ -354,66 +222,30 @@ fn new_unit_name() -> String {
     format!("{UNIT_PREFIX}{}.service", ulid::Ulid::generate())
 }
 
-/// `NAME=value` for every variable a runner unit must inherit.
-///
-/// A systemd service does not inherit its starter's environment at all, and
-/// the runner needs nearly all of it: `THOTH_HOME`, `THOTH_CLAUDE_BIN`,
-/// `PATH` (so `claude` and `git` resolve exactly as they did for the caller),
-/// `HOME`, the tests' `FAKE_*` switches, the session bus address. So
-/// everything is forwarded except:
-/// - names systemd rejects outright (it then refuses the whole unit, measured
-///   2026-09-26 with bash's exported-function `BASH_FUNC_x%%`): anything but
-///   `[A-Za-z_][A-Za-z0-9_]*`;
-/// - values that are not UTF-8, which systemd also rejects;
-/// - systemd's own per-unit variables (`SYSTEMD_OWN_ENV`,
-///   `SYSTEMD_OWN_ENV_PREFIXES`).
 fn forwardable_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<String> {
-    let valid_name = |n: &str| {
-        let mut chars = n.chars();
-        matches!(chars.next(), Some(c) if c == '_' || c.is_ascii_alphabetic())
-            && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
-    };
-    vars.filter_map(|(k, v)| {
-        let k = k.into_string().ok()?;
-        let v = v.into_string().ok()?;
-        let systemds = SYSTEMD_OWN_ENV.contains(&k.as_str())
-            || SYSTEMD_OWN_ENV_PREFIXES.iter().any(|p| k.starts_with(p));
-        (valid_name(&k) && !systemds).then(|| format!("{k}={v}"))
-    })
-    .collect()
+    super::unit_env::forwarded(vars).into_iter().map(|(k, v)| format!("{k}={v}")).collect()
 }
 
-/// REVFIX-2: the `UnsetEnvironment=` property of a unit started while this
-/// process's state directory is one `thoth demo` made (it holds the
-/// `demo.json` that command writes); `None` for any other state directory,
-/// whose units get exactly the arguments they always had (an ordinary runner
-/// still gets what the user manager holds).
-///
-/// A unit does not start from the caller's environment but from the user
-/// manager's, with every `--setenv` on top, so a name the demo only drops
-/// from its own commands still reaches the runner when the manager holds it
-/// (a records folder, a machine name, an account folder, a git repository).
-/// systemd applies `UnsetEnvironment=` last, after the manager's environment
-/// and every `--setenv` (measured on systemd 259), so neither a value the
-/// manager holds nor one a stand-in adds survives, while what thoth forwards
-/// (THOTH_HOME, the round's git settings) is never named and stays. An empty
-/// value instead would not do: git takes an empty GIT_DIR or GIT_WORK_TREE as
-/// set (exit 128) and an empty GIT_INDEX_FILE as another index.
+pub fn manager_environment() -> Option<Vec<u8>> {
+    let out = Command::new("systemctl")
+        .args(["--user", "show-environment"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    out.status.success().then_some(out.stdout)
+}
+
 fn demo_unset_environment() -> Option<String> {
     let home = crate::config::Paths::from_env().ok()?.home;
     crate::adapter::demo::is_demo_home(&home)
         .then(|| format!("UnsetEnvironment={}", crate::commands::demo::unit_unset_names().join(" ")))
 }
 
-/// A `systemd-run` invocation that will start `unit` as a runner unit, with
-/// the caller's environment and `cwd`; the caller appends mode flags, `--` and
-/// the command.
 fn systemd_run(unit: &str, cwd: &Path) -> Result<Command> {
     let cwd = std::path::absolute(cwd)
         .with_context(|| format!("cannot make {} absolute", cwd.display()))?;
     let mut cmd = Command::new("systemd-run");
-    // `--collect`: a unit whose runner exited non-zero is unloaded anyway,
-    // instead of lingering as `failed` until someone runs `reset-failed`.
     cmd.args(["--user", "--quiet", "--collect", "--expand-environment=no"])
         .arg(format!("--unit={unit}"))
         .arg(format!("--slice={SLICE}"));
@@ -432,11 +264,6 @@ fn systemd_run(unit: &str, cwd: &Path) -> Result<Command> {
     Ok(cmd)
 }
 
-/// The program `spawn_detached` will hand the wrapper, made absolute when it
-/// is a path (the unit's working directory is `cwd`, not the caller's), and
-/// checked to exist and be executable. The wrapper's `exec` failing would
-/// otherwise go unnoticed - `systemd-run` only sees `sh` start - so this
-/// stands in for the `spawn()` error Windows reports for a missing program.
 fn resolve_program(program: &str) -> Result<OsString> {
     use std::os::unix::fs::PermissionsExt;
     let executable = |p: &Path| {
@@ -458,9 +285,6 @@ fn resolve_program(program: &str) -> Result<OsString> {
         .with_context(|| format!("cannot start {program}"))
 }
 
-/// Waits for the wrapper's pid file. Only a complete line counts: `echo`
-/// writes the pid and its newline in one `write`, so a read that lands between
-/// the redirect's truncation and that write sees nothing rather than a prefix.
 fn wait_for_pidfile(path: &Path, unit: &str) -> Result<u32> {
     let deadline = Instant::now() + PIDFILE_WAIT;
     loop {
@@ -480,8 +304,6 @@ fn wait_for_pidfile(path: &Path, unit: &str) -> Result<u32> {
     }
 }
 
-/// Best-effort `systemctl --user stop`, for a unit `spawn_detached` is giving
-/// up on. With `KillSignal=SIGKILL` this kills whatever is in it at once.
 fn stop_unit(unit: &str) {
     let _ = Command::new("systemctl")
         .args(["--user", "stop", unit])
@@ -491,16 +313,6 @@ fn stop_unit(unit: &str) {
         .status();
 }
 
-/// Makes sure the calling `run-worker` is inside a runner unit; see
-/// `process::ensure_supervised` for the contract. Outside one, it re-runs
-/// `args` under this same binary in a fresh runner unit, in the foreground
-/// (`--wait --pipe`: this process's stdin/stdout/stderr are the unit's, and
-/// `systemd-run` exits with the unit's exit status - measured 2026-09-26), and
-/// returns that status.
-///
-/// "Inside" is read off `/proc/self/cgroup`, never off an environment
-/// variable: the worker inherits the runner's environment, so a marker
-/// variable would also be true for anything the worker ran.
 pub fn ensure_supervised(args: &[String], already_rerun: bool) -> Result<Option<i32>> {
     let own = cgroup_path_of("self")?.unwrap_or_default();
     if runner_unit_dir(&own).is_some() {
@@ -533,11 +345,7 @@ pub fn ensure_supervised(args: &[String], already_rerun: bool) -> Result<Option<
     ))
 }
 
-/// Path bytes for `spawn_child`'s `pre_exec`, prepared before `fork` so the
-/// child never allocates: after `fork` in a process with other threads, only
-/// async-signal-safe calls are allowed until `exec`.
 struct WorkerCgroupJoin {
-    /// `<unit dir>/worker-`; the child appends its own pid.
     prefix: Vec<u8>,
 }
 
@@ -549,23 +357,12 @@ impl WorkerCgroupJoin {
         let mut prefix = unit_dir.as_os_str().as_bytes().to_vec();
         prefix.push(b'/');
         prefix.extend_from_slice(WORKER_PREFIX.as_bytes());
-        // pid (at most 10 digits) + "/cgroup.procs" + NUL
         if prefix.contains(&0) || prefix.len() + 10 + Self::PROCS.len() + 1 > Self::BUF {
             bail!("unusable cgroup path for a worker group: {}", unit_dir.display());
         }
         Ok(Self { prefix })
     }
 
-    /// Runs in the child between `fork` and `exec`: creates
-    /// `worker-<own pid>` and moves this process into it (writing `0` to
-    /// `cgroup.procs` moves the writer). Everything it starts from here on is
-    /// born inside, so there is no window like the Windows one between
-    /// `spawn()` and `AssignProcessToJobObject`.
-    ///
-    /// Refuses a `worker-<pid>` that already exists (`EEXIST` fails the
-    /// spawn): it can only be a group this unit never released, and joining it
-    /// would put this worker in with whatever is left there - the Linux
-    /// version of `create_and_assign_job` refusing a stale job name.
     fn join_as_self(&self) -> std::io::Result<()> {
         let mut buf = [0u8; Self::BUF];
         let mut n = self.prefix.len();
@@ -579,7 +376,11 @@ impl WorkerCgroupJoin {
         }
         buf[n..n + Self::PROCS.len()].copy_from_slice(Self::PROCS);
         buf[n + Self::PROCS.len()] = 0;
-        // SAFETY: as above; the fd is closed on every path below.
+        // SAFETY: `buf` is NUL-terminated just after "/cgroup.procs" and open
+        // only reads it; the fd is closed on every path below. open is
+        // variadic and reads a third, mode argument only when the flags
+        // include O_CREAT or O_TMPFILE; O_WRONLY | O_CLOEXEC has neither, so
+        // two arguments are enough.
         let fd = unsafe { libc::open(buf.as_ptr().cast(), libc::O_WRONLY | libc::O_CLOEXEC) };
         if fd < 0 {
             return Err(std::io::Error::last_os_error());
@@ -599,8 +400,6 @@ impl WorkerCgroupJoin {
     }
 }
 
-/// Writes `v` in decimal at the start of `out`, returning the length. No
-/// allocation: `WorkerCgroupJoin::join_as_self` runs after `fork`.
 fn write_decimal(out: &mut [u8], mut v: u32) -> usize {
     let mut digits = [0u8; 10];
     let mut len = 0;
@@ -618,10 +417,6 @@ fn write_decimal(out: &mut [u8], mut v: u32) -> usize {
     len
 }
 
-/// Best-effort cleanup after a failed `spawn_child`: the child may have
-/// created (and joined) its `worker-<pid>` before its `exec` failed, and the
-/// pid is not reported back. An empty directory is the only thing removed
-/// (`rmdir` refuses a populated cgroup), so this cannot touch a live worker.
 fn remove_empty_worker_cgroups(unit_dir: &Path) {
     let Ok(entries) = std::fs::read_dir(unit_dir) else {
         return;
@@ -637,13 +432,6 @@ fn remove_empty_worker_cgroups(unit_dir: &Path) {
     }
 }
 
-/// `/proc/<pid>/comm` is the executable's file name as `exec` was given it -
-/// `claude` for `~/.local/bin/claude`, even though that is a symlink whose
-/// target (`/proc/<pid>/exe`) is named after the version. The kernel keeps
-/// only 15 bytes of it, so a name that fills all 15 may be cut short; then the
-/// `exe` file name is used instead when it starts with those 15 bytes.
-/// `Ok(None)` for a pid that is gone or a zombie, as `tasklist` would not list
-/// either.
 pub fn image_name(pid: u32) -> Result<Option<String>> {
     if !root_alive(pid)? {
         return Ok(None);
@@ -666,14 +454,6 @@ pub fn image_name(pid: u32) -> Result<Option<String>> {
     Ok(Some(comm))
 }
 
-/// Kills whatever is left in this runner's `worker-<pid>` group and removes
-/// the directory - what dropping the last Job Object handle does on Windows,
-/// and the same contract: call it only once the run is over.
-///
-/// Looks only in this process's own unit, never searches: the runner calls
-/// this after reaping the worker, so `pid` is free again and may already
-/// belong to another runner's new worker, whose `worker-<pid>` a search could
-/// find.
 pub fn release_job(pid: u32) {
     let Some(unit_dir) = cgroup_path_of("self")
         .ok()
@@ -702,11 +482,6 @@ pub fn release_job(pid: u32) {
     }
 }
 
-/// CANCEL-1: the start of a just-started unit's main process `pid`, kept
-/// only when `pid` is, after the read, still the main process of `unit`: in
-/// that unit's `runner` subgroup. Read first, then checked, so a pid that
-/// passed to another process in between is never kept; a runner that has
-/// already exited (and was reaped by systemd) has no start to keep.
 fn start_in_unit(pid: u32, unit: &str) -> Option<super::start::Start> {
     let start = super::start::of_pid(pid)?;
     let cg = cgroup_path_of(&pid.to_string()).ok()??;
@@ -715,12 +490,6 @@ fn start_in_unit(pid: u32, unit: &str) -> Option<super::start::Start> {
 }
 
 impl ProcessController for LinuxProcessController {
-    /// Starts `program` as the main process of a new runner unit and returns
-    /// its pid once it has `exec`'d, with its start (`start_in_unit`). The
-    /// process is systemd's child, not this one's: nothing this process
-    /// holds (pipes a test harness is reading, a terminal) is inherited,
-    /// which is what `clear_std_handle_inheritance` has to arrange by hand
-    /// on Windows.
     fn spawn_detached_started(
         &self,
         program: &str,
@@ -732,9 +501,6 @@ impl ProcessController for LinuxProcessController {
         let pidfile = runtime_dir().join(format!("{unit}.pid"));
         let _ = std::fs::remove_file(&pidfile);
         let out = systemd_run(&unit, cwd)?
-            // stdout has nowhere useful to go; stderr goes to the journal so a
-            // runner panic is still findable (`journalctl --user -u <unit>`).
-            // Windows discards both; this is observability, not behaviour.
             .args(["-p", "StandardOutput=null", "-p", "StandardError=journal", "--"])
             .args(["/bin/sh", "-c", PIDFILE_WRAPPER])
             .arg(&pidfile)
@@ -763,18 +529,6 @@ impl ProcessController for LinuxProcessController {
             }
         };
         let start = start_in_unit(pid, &unit);
-        // Review finding 1: the whole design rests on the runner sitting in
-        // its unit's `runner` subgroup (that is what `ensure_supervised` and
-        // `spawn_child` check). A user manager that ignores `Delegate=`/
-        // `DelegateSubgroup=` would start it somewhere else; refuse here, so
-        // `dispatch` rolls the run back, instead of leaving a runner that
-        // cannot start a worker. A runner that has already finished is not an
-        // error: it ran. If `/proc/<pid>` is gone entirely (`Ok(None)`) there
-        // is nothing to check. One that has exited but is not yet reaped
-        // reports its `runner` subgroup with ` (deleted)` appended;
-        // `parse_cgroup_v2` drops that note, so it is checked like a live one
-        // (a manager that ignores Delegate= is still caught when the runner
-        // exits at once).
         if let Ok(Some(cg)) = cgroup_path_of(&pid.to_string()) {
             if runner_unit_dir(&cg).is_none() {
                 stop_unit(&unit);
@@ -789,11 +543,6 @@ impl ProcessController for LinuxProcessController {
         Ok((pid, start))
     }
 
-    /// Starts the harness child inside its own `worker-<pid>` group; see
-    /// `WorkerCgroupJoin::join_as_self`. Only possible from inside a runner
-    /// unit, which is where the runner always is (`ensure_supervised`); from
-    /// anywhere else this refuses rather than start a worker nothing could
-    /// fully kill.
     fn spawn_child(&self, spec: ChildSpec<'_>) -> Result<Child> {
         use std::os::unix::process::CommandExt;
         let own = cgroup_path_of("self")?.unwrap_or_default();
@@ -839,20 +588,6 @@ impl ProcessController for LinuxProcessController {
         }
     }
 
-    /// Kills the tree rooted at `pid` and confirms it is gone.
-    ///
-    /// - A worker root (`worker-<pid>`, found even after the root itself has
-    ///   exited): the whole group, through `cgroup.kill`.
-    /// - A runner unit's main process: the whole unit, runner and every
-    ///   worker group in it - on Windows `taskkill /T` on the runner reaches
-    ///   the worker as its child, and closing the job handle does the rest.
-    /// - Then, for any pid, belt and braces: `pid`'s live descendants and its
-    ///   own process group (`kill_live_tree`). For a pid in no group at all
-    ///   (`run_shell`'s `sh`) this is the whole mechanism, like `taskkill /T`
-    ///   alone for a pid with no job.
-    ///
-    /// Confirmed the Windows way: `is_alive` (plus, for a unit, the unit's
-    /// cgroup being empty) must turn false within 2 s.
     fn kill_tree(&self, pid: u32) -> Result<()> {
         let worker = worker_cgroup_for(pid);
         let unit = if worker.is_none() {
@@ -885,10 +620,6 @@ impl ProcessController for LinuxProcessController {
         }
     }
 
-    /// Whether `pid`'s tree is alive: `pid` itself is running (not a zombie),
-    /// or it rooted a worker group that still has a process in it - the
-    /// orphaned descendant a look at `pid` alone cannot see, like a Job
-    /// Object's active-process count.
     fn is_alive(&self, pid: u32) -> Result<bool> {
         if root_alive(pid)? {
             return Ok(true);
@@ -904,7 +635,6 @@ impl ProcessController for LinuxProcessController {
 mod tests {
     use super::*;
 
-    /// Kills the pids it holds if a test panics before cleaning up itself.
     struct Guard(Vec<u32>);
     impl Drop for Guard {
         fn drop(&mut self) {
@@ -935,7 +665,6 @@ mod tests {
         root_alive(pid).unwrap()
     }
 
-    /// Field 6 of `/proc/<pid>/stat`: the session id.
     fn session_of(pid: u32) -> u32 {
         let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
         let rest = &text[text.rfind(')').unwrap() + 1..];
@@ -957,12 +686,6 @@ mod tests {
             .collect()
     }
 
-    /// Runs the calling test's body inside a real runner unit. Returns `true`
-    /// when this process already is in one (run the body now); otherwise
-    /// re-runs just `test` of this same test binary inside a fresh unit,
-    /// asserts it passed, and returns `false` (the caller returns at once).
-    /// This is how a unit test can call `spawn_child` for real: it only works
-    /// from inside a unit, by design.
     fn inside_runner_unit(test: &str) -> bool {
         let own = cgroup_path_of("self").unwrap().unwrap_or_default();
         if runner_unit_dir(&own).is_some() {
@@ -985,8 +708,6 @@ mod tests {
             "{test} failed inside runner unit {unit}: {}\n{stdout}\n{stderr}",
             out.status
         );
-        // Review finding 7: a name libtest does not know runs zero tests and
-        // still exits 0, which would make this whole test a silent no-op.
         assert!(
             stdout.contains("test result: ok. 1 passed"),
             "{test} did not run exactly one test inside {unit}:\n{stdout}\n{stderr}"
@@ -994,20 +715,12 @@ mod tests {
         false
     }
 
-    /// The name libtest knows a test in this module by.
     fn test_path(name: &str) -> String {
         let module = module_path!();
         let module = module.split_once("::").map(|(_, m)| m).unwrap_or(module);
         format!("{module}::{name}")
     }
 
-    /// A worker with a grandchild that has escaped everything but the
-    /// cgroup: it is started by a `setsid`'d intermediate `sh` that exits at
-    /// once, so it is in another session and process group, and - reparented
-    /// to the user manager - no `/proc` walk from the root finds it either
-    /// (review finding 3: an earlier version left it a child of the root, so
-    /// the walk alone could explain its death). Returns the child, its worker
-    /// group, and the escaped grandchild's pid.
     fn spawn_escaping_tree(ws: &Path) -> (Child, PathBuf, u32) {
         let args = vec!["-c".to_string(), "setsid sh -c 'sleep 30 &'; sleep 30".to_string()];
         let child = LinuxProcessController
@@ -1024,11 +737,6 @@ mod tests {
         let root = child.id();
         let dir = worker_cgroup_for(root).expect("the root must be in its own worker group");
         let mut escaped = None;
-        // Only the `sleep` counts: the `setsid`'d intermediate `sh` also has
-        // another session, and it exits at once - under load it can pass the
-        // `running` check and be reaped before the `descendants` walk looks,
-        // so the walk no longer links it to the root and a dying process
-        // would be picked (seen once in a full-suite run on 2026-09-27).
         assert!(
             wait_until(5, || {
                 escaped = procs_in(&dir).into_iter().find(|&p| {
@@ -1072,7 +780,6 @@ mod tests {
         let mut out = String::new();
         std::io::Read::read_to_string(child.stdout.as_mut().unwrap(), &mut out).unwrap();
         child.wait().unwrap();
-        // `cat` read its own cgroup after exec: it was already inside.
         assert!(
             out.trim_end().ends_with(&format!("/{WORKER_PREFIX}{pid}")),
             "cat {pid} saw itself in {out:?}"
@@ -1102,9 +809,6 @@ mod tests {
         release_job(root);
     }
 
-    /// The Linux side of review finding 1: the root is killed alone, the
-    /// escaped grandchild lives on, `is_alive` still reports the tree through
-    /// the group, and `kill_tree` still reaches the grandchild through it.
     #[test]
     fn kill_tree_and_is_alive_reach_an_orphan_after_the_root_is_gone() {
         if !inside_runner_unit(&test_path(
@@ -1157,7 +861,7 @@ mod tests {
     fn spawn_child_refuses_to_start_a_worker_outside_a_runner_unit() {
         let own = cgroup_path_of("self").unwrap().unwrap_or_default();
         if runner_unit_dir(&own).is_some() {
-            return; // only meaningful from outside one
+            return;
         }
         let ws = tempfile::tempdir().unwrap();
         let err = LinuxProcessController
@@ -1175,11 +879,6 @@ mod tests {
         assert!(err.contains("runner unit"), "{err}");
     }
 
-    /// `spawn_detached` returns the runner's own pid (the wrapper `exec`'d
-    /// into it), fast, and `kill_tree` on that pid takes the whole unit -
-    /// including a process the "runner" started that has escaped its session,
-    /// process group and parentage, which only the unit's `cgroup.kill` can
-    /// still reach (review finding 3).
     #[test]
     fn spawn_detached_returns_the_main_pid_and_kill_tree_takes_the_whole_unit() {
         let ws = tempfile::tempdir().unwrap();
@@ -1198,7 +897,6 @@ mod tests {
         assert!(
             wait_until(5, || {
                 escaped = procs_in(&runner_group).into_iter().find(|&p| {
-                    // `sleep` only, for the reason given in `spawn_escaping_tree`.
                     p != pid
                         && comm_of(p) == "sleep"
                         && running(p)
@@ -1224,7 +922,6 @@ mod tests {
 
     #[test]
     fn kill_tree_on_a_pid_that_is_already_gone_succeeds() {
-        // Above any pid_max this kernel can be configured with (2^22).
         let gone = 0x7FFF_FFF0;
         assert!(!LinuxProcessController.is_alive(gone).unwrap());
         LinuxProcessController.kill_tree(gone).unwrap();
@@ -1243,10 +940,7 @@ mod tests {
     fn image_name_reads_comm_and_reports_a_missing_pid_as_none() {
         let me = image_name(std::process::id()).unwrap().unwrap();
         let exe = std::env::current_exe().unwrap();
-        // The test binary's name is longer than 15 bytes, so this is the
-        // `exe` fallback at work.
         assert_eq!(Some(me.as_str()), exe.file_name().unwrap().to_str());
-        // Above any pid_max this kernel can be configured with (2^22).
         assert_eq!(image_name(0x7FFF_FFF0).unwrap(), None);
     }
 
@@ -1257,7 +951,6 @@ mod tests {
             runner_unit_dir(&format!("{base}/thoth-01ABC.service/runner")),
             Some(PathBuf::from(format!("{CGROUP_FS}{base}/thoth-01ABC.service")))
         );
-        // a worker group, the unit itself, a foreign unit, a plain scope
         assert_eq!(runner_unit_dir(&format!("{base}/thoth-01ABC.service/worker-42")), None);
         assert_eq!(runner_unit_dir(&format!("{base}/thoth-01ABC.service")), None);
         assert_eq!(runner_unit_dir(&format!("{base}/other.service/runner")), None);
@@ -1274,11 +967,9 @@ mod tests {
             parse_cgroup_v2(&format!("12:memory:/foo\n0::{base} (deleted)\n")),
             Some(base.to_string())
         );
-        // the kernel's note always has the space; without it, it is the path
         assert_eq!(parse_cgroup_v2("0::/a/b(deleted)\n"), Some("/a/b(deleted)".to_string()));
         assert_eq!(parse_cgroup_v2("12:memory:/foo\n"), None);
         assert_eq!(parse_cgroup_v2(""), None);
-        // the path a runner that exited at once reported in verify
         assert_eq!(
             runner_unit_dir(&parse_cgroup_v2(&format!("0::{base} (deleted)\n")).unwrap()),
             Some(PathBuf::from(format!(
@@ -1293,7 +984,6 @@ mod tests {
             parse_stat("42 (sleep) S 7 42 42 0 -1"),
             Some((ProcState::Running, 7))
         );
-        // `comm` can hold spaces and parentheses of its own
         assert_eq!(
             parse_stat("42 (a) b) Z 9 42 42 0"),
             Some((ProcState::Zombie, 9))
@@ -1311,12 +1001,10 @@ mod tests {
             ),
             PathBuf::from(format!("{CGROUP_FS}/user.slice/user-1000.slice/user@1000.service"))
         );
-        // an SSH session is outside the manager
         assert_eq!(
             user_manager_dir_from(Some("/user.slice/user-1000.slice/session-3.scope"), 1000),
             PathBuf::from(format!("{CGROUP_FS}/user.slice/user-1000.slice/user@1000.service"))
         );
-        // a look-alike component is not the manager
         assert_eq!(
             user_manager_dir_from(Some("/x/user@1000.service.d/y"), 1000),
             PathBuf::from(format!("{CGROUP_FS}/user.slice/user-1000.slice/user@1000.service"))
@@ -1348,8 +1036,6 @@ mod tests {
         assert!(forwardable_env([(OsString::from("K"), non_utf8)].into_iter()).is_empty());
     }
 
-    /// Review finding 2, tested on the conversion alone: a regression here
-    /// must not be discovered by `kill(-1, SIGKILL)`-ing the test runner.
     #[test]
     fn signal_target_refuses_pids_kill_would_read_as_groups_or_init() {
         assert_eq!(signal_target(0), None);

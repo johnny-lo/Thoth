@@ -1,46 +1,12 @@
-//! RVI-1: the `review_delivery` reviewer scenario shared by fake-codex and
-//! fake-agy. It reads what thoth put in `.agent/review-input/` (packet.md,
-//! every `evidence/<CODE>.txt` and the delivered `result.json`), judges each
-//! acceptance criterion from those inputs and the prompt's instructions, and
-//! records what it consumed. Nothing here judges like a model: each criterion
-//! carries tags in its text that say what to look for.
-//!
-//! - `[mapping]`: the delivery must hold an `ac_test_map` object (anywhere in
-//!   result.json) naming a test for every criterion id, and each test's name
-//!   (after its last `::`) must appear in some evidence file. Absent: unmet.
-//!   A name no evidence file holds: unmet, the claim is not trusted.
-//! - `[check:TEXT]`: an index row labelled `verify: ` (not `verify@base: `)
-//!   for the run the packet's claims come from, whose label contains TEXT,
-//!   with `exit 0` and no recorded execution error (neither an
-//!   `execution error:` line under it in packet.md nor one at the top of its
-//!   evidence file: exit 0 alone is not a pass). An empty output counts only
-//!   when the prompt carries the
-//!   silent-check rule. `[output:TEXT]` also needs TEXT in that row's file;
-//!   `[scope:full-linux-suite]` is unmet when the prompt carries the
-//!   linux-container scope rule.
-//! - no tag: met, citing the first code in the index.
-//!
-//! REV-3: each entry of the prompt's `## Required checks not run` section
-//! becomes a `check_not_run` extra finding, and any makes the verdict REJECT,
-//! as the prompt's rule tells a reviewer.
-//!
-//! `FAKE_REVIEW_CAPTURE=<path>` writes one JSON object: the prompt, the
-//! packet, the evidence files and the result.json text as read, the parsed
-//! result, the mapping found and where, and each decision. Unset: nothing.
-
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 pub const SCENARIO: &str = "review_delivery";
 
-/// The phrase that marks the silent-check rule in a prompt.
 const SILENT_RULE_MARK: &str = "even when both its output streams are empty";
-/// The phrase that marks the linux-container scope rule in a prompt.
 const SCOPE_RULE_MARK: &str = "not the whole Linux cargo test suite";
-/// The phrase that marks the result-file guidance in a prompt.
 const RESULT_RULE_MARK: &str = "not only in the claims";
 
-/// What the fake read.
 pub struct Input {
     pub packet: String,
     pub evidence: Vec<(String, String)>,
@@ -51,8 +17,6 @@ fn input_dir() -> PathBuf {
     Path::new(".agent").join("review-input")
 }
 
-/// Reads packet.md, every evidence file the packet's index names and
-/// result.json through `read` (a harness's own file tool).
 pub fn read_with(mut read: impl FnMut(&Path) -> Option<String>) -> Input {
     let dir = input_dir();
     let packet = read(&dir.join("packet.md")).unwrap_or_default();
@@ -73,18 +37,12 @@ struct Row {
     run: String,
     label: String,
     no_output: bool,
-    /// The `execution error:` line under the entry, when there is one.
     error: Option<String>,
 }
 
-/// The line packet.md shows under a check that did not complete cleanly.
 const EXECUTION_ERROR_LINE: &str = "execution error: ";
-/// How a review-input evidence file of such a check begins.
 const EXECUTION_ERROR_FILE: &str = "[thoth: this check recorded an execution error";
 
-/// The evidence index lines: `- CODE | kind | exit N | run R | label`, and
-/// from the indented lines under each, whether it says `(no stored output)`
-/// and its `execution error:`, if any.
 fn index_rows(packet: &str) -> Vec<Row> {
     let lines: Vec<&str> = packet.lines().collect();
     let mut out = Vec::new();
@@ -113,14 +71,12 @@ fn index_rows(packet: &str) -> Vec<Row> {
             run: parts[3].trim_start_matches("run ").to_string(),
             label: parts[4].to_string(),
             no_output: under.contains(&"(no stored output)"),
-            // the packet puts it first, before any output
             error: under.first().and_then(|l| l.strip_prefix(EXECUTION_ERROR_LINE)).map(str::to_string),
         });
     }
     out
 }
 
-/// The run the packet's claims come from.
 fn claims_run(packet: &str) -> Option<String> {
     packet
         .lines()
@@ -128,8 +84,6 @@ fn claims_run(packet: &str) -> Option<String> {
         .map(|r| r.trim_end_matches(':').to_string())
 }
 
-/// The criterion ids from the prompt's `Every id in "criteria"` line, and
-/// each one's text from its `## Acceptance criteria` section.
 fn criteria(prompt: &str) -> Vec<(String, String)> {
     let ids: Vec<String> = prompt
         .lines()
@@ -155,7 +109,6 @@ fn tag<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     Some(&text[start..end])
 }
 
-/// The first `ac_test_map` object anywhere in `v`, with its JSON path.
 fn find_mapping(v: &Value, at: &str) -> Option<(String, Value)> {
     match v {
         Value::Object(map) => {
@@ -186,8 +139,6 @@ fn unmet(evidence: Vec<String>, note: String) -> Decision {
     Decision { met: false, evidence, note }
 }
 
-/// REV-3: the `CHECK_ID (REASON)` entries of the prompt's `## Required
-/// checks not run` section (`- ` lines), in order; none without it.
 fn required_not_run(prompt: &str) -> Vec<String> {
     prompt
         .lines()
@@ -199,7 +150,6 @@ fn required_not_run(prompt: &str) -> Vec<String> {
         .collect()
 }
 
-/// The review document, and the capture of what was consumed.
 pub fn judge(prompt: &str, input: &Input) -> (Value, Value) {
     let rows = index_rows(&input.packet);
     let candidate = claims_run(&input.packet);
@@ -252,9 +202,6 @@ pub fn judge(prompt: &str, input: &Input) -> (Value, Value) {
                 .filter(|r| r.label.contains(want))
                 .map(|r| r.code.clone())
                 .collect();
-            // exit 0 alone is not a pass: a recorded execution error, in the
-            // packet or at the top of the row's evidence file, means the
-            // check did not complete cleanly
             let error_of = |r: &Row| -> Option<String> {
                 r.error.clone().or_else(|| {
                     let file = file_of(&r.code);
@@ -298,8 +245,6 @@ pub fn judge(prompt: &str, input: &Input) -> (Value, Value) {
         decisions.push(json!({"id": id, "met": d.met, "evidence": c["evidence"], "note": c["note"]}));
         criteria_out.push(c);
     }
-    // REV-3: one check_not_run extra finding per check the prompt's
-    // `## Required checks not run` section lists, which makes it a REJECT.
     let not_run = required_not_run(prompt);
     let extras: Vec<Value> = not_run
         .iter()
@@ -323,7 +268,6 @@ pub fn judge(prompt: &str, input: &Input) -> (Value, Value) {
     (doc, capture)
 }
 
-/// Writes the capture to `FAKE_REVIEW_CAPTURE`, when set.
 pub fn record(capture: &Value) {
     if let Some(path) = std::env::var_os("FAKE_REVIEW_CAPTURE") {
         let _ = std::fs::write(path, serde_json::to_string_pretty(capture).unwrap_or_default());

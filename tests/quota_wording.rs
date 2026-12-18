@@ -1,19 +1,11 @@
-//! IMP-C9: every human-readable quota percentage says it is the used share:
-//! `profile usage` lines, recommend's reason for a reset window, and the
-//! report page's meters, extra-bucket lines and reset detail. Two profiles:
-//! an agy profile whose live reading is stored by `profile usage --refresh`
-//! from fake-agy, and a codex profile whose rollout has a general bucket with
-//! a reset five-hour window and a reserve bucket. Always the fakes and a
-//! temporary THOTH_HOME.
-
 mod common;
 
 use common::Fixture;
 use serde_json::{json, Value};
 use std::fs;
 
-const FAR_FUTURE: u64 = 4_102_444_800; // 2100-01-01T00:00:00Z
-const PAST: u64 = 1_000_000_000; // 2001-09-09T01:46:40Z
+const FAR_FUTURE: u64 = 4_102_444_800;
+const PAST: u64 = 1_000_000_000;
 const GEMINI: &str = "Gemini Models";
 
 fn token_count_line(ts: &str, rate_limits: Value) -> String {
@@ -22,11 +14,6 @@ fn token_count_line(ts: &str, rate_limits: Value) -> String {
         + "\n"
 }
 
-/// The fixture: init, `agy-a` with a stored live reading (Gemini group 25%
-/// used), `codex-a` with a rollout whose general five-hour window (30% used)
-/// reset in the past, its weekly window 8% used, and a reserve bucket 42%
-/// used. live-quota is off again at the end, so no automatic refresh
-/// replaces the reading.
 fn fixture() -> Fixture {
     let f = common::fixture();
     f.cmd().arg("init").assert().success();
@@ -75,7 +62,6 @@ fn stdout(c: &mut assert_cmd::Command) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
-/// The text from `line` start to its end, for the line containing `needle`.
 fn line_with<'a>(text: &'a str, needle: &str) -> &'a str {
     text.lines().find(|l| l.contains(needle)).unwrap_or_else(|| panic!("no line with {needle:?}:\n{text}"))
 }
@@ -93,12 +79,10 @@ fn profile_usage_says_used_after_every_window_and_extra_bucket_percentage() {
     assert!(week.trim_start().starts_with("seven_day: 8.0% used resets_at=2100-01-01T00:00:00Z"), "{week}");
     let extra = line_with(&text, "base_model_inference seven_day:");
     assert!(extra.trim_start().starts_with("base_model_inference seven_day: 42.0% used resets_at=2100-01-01T00:00:00Z"), "{extra}");
-    // every percentage of a window line is followed by `used`
     for l in text.lines().filter(|l| l.contains("resets_at=")) {
         let pct = l.find("% ").unwrap_or_else(|| panic!("{l}"));
         assert!(l[pct..].starts_with("% used resets_at="), "{l}");
     }
-    // the --json numbers are unchanged
     let v: Value = serde_json::from_str(&stdout(f.cmd().args(["profile", "usage", "codex-a", "--json"]))).unwrap();
     assert_eq!(v["profiles"][0]["windows"][0]["used_percent"], 30.0, "{v}");
     assert_eq!(v["profiles"][0]["extra_buckets"][0]["windows"][0]["used_percent"], 42.0, "{v}");
@@ -127,19 +111,15 @@ fn the_report_page_shows_every_percentage_as_used() {
     let block = |id: &str| *accounts.iter().find(|a| a.contains(id)).unwrap_or_else(|| panic!("no {id} block:\n{page}"));
 
     let codex = block("codex-a");
-    // the weekly window's meter
     assert!(codex.contains("<span class=\"pct\">已用 8%</span>"), "{codex}");
-    // the reset five-hour window's detail
     assert!(codex.contains("<span class=\"pct\">已重置</span>"), "{codex}");
     assert!(codex.contains("上次讀到已用 30%（"), "{codex}");
-    // the reserve bucket's line
     let extra = codex.split("<li class=\"extra\">").nth(1).expect("an extra line").split("</li>").next().unwrap();
     assert_eq!(extra, "gpt-reserve 一週：已用 42%", "{codex}");
 
     let agy = block("agy-a");
     assert!(agy.contains("<span class=\"pct\">已用 25%</span>"), "{agy}");
 
-    // no bare percentage left in a meter
     for pct in page.split("<span class=\"pct\">").skip(1) {
         let shown = pct.split("</span>").next().unwrap();
         assert!(shown == "已重置" || shown.starts_with("已用 "), "{shown}");

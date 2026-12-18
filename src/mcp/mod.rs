@@ -41,9 +41,6 @@ pub struct Options {
     pub plugin_root: Option<PathBuf>,
 }
 
-/// Tools that change state; refused while the installed plugin does not match
-/// this executable. (`Tool.read_only` cannot stand in: evidence_show and
-/// review_packet are not read-only there but change nothing.)
 pub const STATE_CHANGING: &[&str] = &[
     "thoth_init",
     "thoth_task_create",
@@ -68,11 +65,8 @@ pub const STATE_CHANGING: &[&str] = &[
     "thoth_pipeline_new",
 ];
 
-/// Set in the environment of `thoth_checks_approve`'s child only, so the
-/// approval it records says it came through MCP (`approved_by`).
 const VIA_MCP_ENV: &str = "THOTH_VIA_MCP";
 
-/// The plugin folder to compare: `--plugin-root`, else `CLAUDE_PLUGIN_ROOT`.
 fn plugin_root(flag: Option<PathBuf>) -> Option<PathBuf> {
     if let Some(p) = flag {
         if !p.to_string_lossy().contains("${") {
@@ -207,10 +201,6 @@ fn handle(
             return e;
         }
     };
-    // The 2026-07-28 spec requires `ttlMs` and `cacheScope` on list-style results
-    // (tools/list, server/discover); Claude Code rejects the list without them.
-    // Thoth's tool list is tied to the locally installed version and the state is
-    // per user, so 0 + "private" keeps "do not cache" while satisfying the schema.
     let cacheable = |mut v: Value| {
         if new {
             v["ttlMs"] = json!(0);
@@ -277,8 +267,6 @@ fn call(
         }
         None => execute(tool, &args, text, o, own, jobs, &masker),
     };
-    // After the mismatch warning: this server's tool list is no longer
-    // current, and handing calls to the new executable failed.
     if let Some(line) = replaced {
         prepend(&mut v, line.to_owned());
     }
@@ -292,9 +280,6 @@ fn call(
     result(id, v)
 }
 
-/// Masks a tool result (RD-1). A text that is the serialized
-/// structuredContent becomes the masked document's serialization, so it still
-/// parses as JSON; any other text is masked as text.
 fn mask_result(v: &mut Value, masker: &Masker) {
     let mut raw = None;
     let mut masked = None;
@@ -318,8 +303,6 @@ fn prepend(v: &mut Value, line: String) {
     }
 }
 
-/// The first line of each tool result answered here after a failed hand-over
-/// (src/mcp/forward.rs). `next_call` is true for `spawn_failed`.
 fn replaced_line(exe: &Path, code: &str, detail: &str, next_call: bool) -> String {
     let retry = if next_call {
         "It will try again on the next call."
@@ -344,8 +327,6 @@ fn tool_error(
     let d = json!({"ok":false,"exit_code":exit,"error":message,"error_document":errdoc,"stdout_document":outdoc});
     json!({"content":[{"type":"text","text":d.to_string()}],"structuredContent":d,"isError":true})
 }
-/// A successful document as a tool result; one over `--max-result-bytes` is
-/// saved under `mcp/out` and its path returned instead. Both are masked.
 fn success(mut doc: Value, paths: &crate::config::Paths, o: &Options, masker: &Masker) -> Value {
     masker.mask_value(&mut doc);
     let encoded = doc.to_string();
@@ -507,7 +488,6 @@ fn execute(
         "thoth_recommend" => {
             argv.push(format!("--role={}", a["role"].as_str().unwrap()));
             flag(&mut argv, a, "task", "task");
-            // CROSS-1: `tables` is a boolean switch, like SR-3's `edit`.
             if a.get("tables") == Some(&Value::Bool(true)) {
                 argv.push("--tables".into())
             }
@@ -648,9 +628,6 @@ fn execute(
             ] {
                 flag(&mut argv, a, n, f)
             }
-            // RFIX-1: `edit` is a boolean switch, not a valued flag. RFIX-2:
-            // false is `--no-edit` on review start; left out, the CLI's
-            // default for the task type applies.
             match a.get("edit") {
                 Some(Value::Bool(true)) => argv.push("--edit".into()),
                 Some(Value::Bool(false)) if t.name == "thoth_review_start" => argv.push("--no-edit".into()),
@@ -659,7 +636,6 @@ fn execute(
         }
         "thoth_review_show" => {
             pos!("task");
-            // BRIEF-1: `full` is a boolean switch, like `edit` below.
             if a.get("full") == Some(&Value::Bool(true)) {
                 argv.push("--full".into())
             }
@@ -684,7 +660,6 @@ fn execute(
             ] {
                 flag(&mut argv, a, n, f)
             }
-            // SR-3: `edit` is a boolean switch, not a valued flag.
             if a.get("edit") == Some(&Value::Bool(true)) {
                 argv.push("--edit".into())
             }
@@ -732,7 +707,6 @@ fn execute(
                 },
                 None => 0,
             };
-            // Reads the job's own files; no child process and no database.
             let job_id = a["job_id"].as_str().unwrap();
             return match jobs::status(jobs, &paths.home, job_id, wait) {
                 Ok(doc) => success(doc, &paths, o, masker),
@@ -753,16 +727,10 @@ fn execute(
             flag(&mut argv, a, "reason", "reason")
         }
         "thoth_checks_remove" => {
-            // SMALL-19: the one positional that may start with `-` (the CLI
-            // adds such a check after `--`), so it comes after `--`, and
-            // `--json` before it.
             let id = a["id"].as_str().unwrap().to_string();
             argv.extend(["--json".into(), "--".into(), id]);
         }
         "thoth_pipeline_start" | "thoth_pipeline_new" => {
-            // ONE-1: pipeline new takes exactly one of spec or file in place
-            // of the task; checked first, and the spec is written only after
-            // every other parameter passed, so a tool error leaves no file.
             let new_file = if t.name == "thoth_pipeline_new" {
                 match (a.get("spec"), a.get("file").and_then(Value::as_str)) {
                     (Some(_), None) => None,
@@ -791,8 +759,6 @@ fn execute(
                 pos!("task");
                 None
             };
-            // LIGHT-1: a list left out passes no flag, so the stored default
-            // applies (or the CLI refuses); an empty array is still an error.
             for (n, f) in [("implementers", "implementer"), ("reviewers", "reviewer")] {
                 if a.get(n).is_none_or(Value::is_null) {
                     continue;
@@ -802,6 +768,11 @@ fn execute(
                     return tool_error(format!("parameter {n} must not be empty"), None, None, None);
                 }
                 for item in items {
+                    argv.push(format!("--{f}={}", item.as_str().unwrap()))
+                }
+            }
+            for (n, f) in [("spec_reviewers", "spec-reviewer"), ("spec_authors", "spec-author")] {
+                for item in a.get(n).and_then(Value::as_array).into_iter().flatten() {
                     argv.push(format!("--{f}={}", item.as_str().unwrap()))
                 }
             }
@@ -916,8 +887,6 @@ fn execute(
         Ok(v) => v,
         Err(e) => return tool_error(e.to_string(), None, None, None),
     };
-    // Exit 1 from doctor means "some item failed", and from spec lint "the
-    // spec has an error"; either way stdout is still the full report.
     if out.status.success()
         || (matches!(t.name, "thoth_wait" | "thoth_pipeline_show") && out.status.code() == Some(3))
         || (matches!(t.name, "thoth_doctor" | "thoth_spec_lint") && out.status.code() == Some(1))
@@ -929,7 +898,12 @@ fn execute(
             }
         } else {
             match serde_json::from_slice::<Value>(&out.stdout) {
-                Ok(v) if v.is_object() => v,
+                Ok(Value::Object(mut fields)) => {
+                    if t.name == "thoth_spec_review_show" {
+                        fields.remove("consistency");
+                    }
+                    Value::Object(fields)
+                }
                 _ => return failure(out),
             }
         };
@@ -1066,7 +1040,6 @@ mod tests {
                 t.name
             );
         }
-        // No hard-coded total: the list only has to name each tool once.
         let mut names = STATE_CHANGING.to_vec();
         names.sort();
         names.dedup();

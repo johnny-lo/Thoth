@@ -44,20 +44,11 @@ fn hash(path: &Path) -> String {
         .collect()
 }
 
-// INST-2: on Windows the installer reads and writes the Path value of
-// THOTH_INSTALL_USER_ENV_KEY (test-only) instead of HKCU\Environment's. Every
-// fixture creates a fresh key under HKCU\Software and deletes it when it drops,
-// also after a failed assertion. The real HKCU\Environment Path is snapshotted
-// when the fixture is made and compared after every subprocess (before the
-// subprocess's own result is looked at) and once more when the fixture drops.
 #[cfg(windows)]
 const REAL_ENV_KEY: &str = r"HKCU\Environment";
 #[cfg(windows)]
 const TEST_KEY_PREFIX: &str = r"HKCU\Software\thoth-install-test-";
 
-/// Prints `missing`, or `present KIND HEX`: the Path value of
-/// HKCU\$env:THOTH_TEST_REG_KEY read without expanding %VAR% entries, one
-/// four-digit hex number per UTF-16 code unit, so no character is lost.
 #[cfg(windows)]
 const READ_PATH_VALUE: &str = r"$ErrorActionPreference = 'Stop'
 $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($env:THOTH_TEST_REG_KEY)
@@ -74,9 +65,6 @@ try {
     }
 } finally { $k.Close() }";
 
-/// `READ_PATH_VALUE` once for each key in $env:THOTH_TEST_REG_KEYS (one per
-/// line), so one powershell.exe reads several keys: one output line per key,
-/// in order.
 #[cfg(windows)]
 fn read_path_values() -> String {
     format!(
@@ -85,16 +73,10 @@ fn read_path_values() -> String {
     )
 }
 
-/// The Path value of a key under HKCU, compared losslessly: the exit status
-/// and raw output bytes of `reg query KEY /v Path`, plus the value as
-/// PowerShell reads it. reg.exe maps characters outside the console code page
-/// to look-alikes (`ü` prints as `u`), so its bytes alone could miss a change.
 #[cfg(windows)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RegSnapshot {
     reg_query: (Option<i32>, Vec<u8>, Vec<u8>),
-    /// `None` when the value is missing, else its kind (`REG_SZ`,
-    /// `REG_EXPAND_SZ`, ...) and its UTF-16 code units.
     value: Option<(String, Vec<u16>)>,
 }
 
@@ -104,17 +86,11 @@ impl RegSnapshot {
         Self::try_take(key).unwrap_or_else(|e| panic!("{e}"))
     }
 
-    /// Like `take`, without panicking: `Drop` uses it while a failed
-    /// assertion unwinds.
     fn try_take(key: &str) -> Result<Self, String> {
         let [snapshot] = Self::try_take_all([key]);
         snapshot
     }
 
-    /// `try_take` for several keys at one moment: `reg query` once per key,
-    /// then one powershell.exe that reads every key. Each key's result has
-    /// the same checks as `try_take`; a failure shared by all keys (for
-    /// example powershell.exe failing) is every key's error.
     fn try_take_all<const N: usize>(keys: [&str; N]) -> [Result<Self, String>; N] {
         match Self::read_all(&keys) {
             Ok(snapshots) => snapshots.try_into().expect("one result per key"),
@@ -167,8 +143,6 @@ impl RegSnapshot {
             .collect())
     }
 
-    /// One key's snapshot from its `reg query` output and the line
-    /// PowerShell printed for it.
     fn parse(key: &str, reg: Output, text: &str) -> Result<Self, String> {
         let fields: Vec<&str> = text.split(' ').collect();
         let value = match fields[..] {
@@ -188,7 +162,6 @@ impl RegSnapshot {
             }
             _ => return Err(format!("reading {key}'s Path printed {text:?}")),
         };
-        // reg.exe and PowerShell must agree on whether the value is there.
         if reg.status.success() != value.is_some() {
             return Err(format!(
                 "reg query {key} /v Path exited {:?} but PowerShell read {text:?}",
@@ -201,7 +174,6 @@ impl RegSnapshot {
         })
     }
 
-    /// The value for a person: unpaired surrogates shown as `\u{XXXX}`.
     fn describe(&self) -> String {
         match &self.value {
             None => "missing".to_string(),
@@ -218,7 +190,6 @@ impl RegSnapshot {
     }
 }
 
-/// The `value` of a snapshot that holds `raw` with kind `kind`.
 #[cfg(windows)]
 fn reg_value(kind: &str, raw: &str) -> Option<(String, Vec<u16>)> {
     Some((kind.to_string(), raw.encode_utf16().collect()))
@@ -233,7 +204,6 @@ fn reg(args: &[&str]) -> Output {
         .expect("reg.exe must run")
 }
 
-/// The 8.3 short spelling of an existing path, when it differs from `path`.
 #[cfg(windows)]
 fn short_spelling(path: &str) -> Option<String> {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -259,7 +229,6 @@ fn short_spelling(path: &str) -> Option<String> {
     (!short.eq_ignore_ascii_case(path)).then_some(short)
 }
 
-/// The long spelling of an existing path, without the `\\?\` prefix.
 #[cfg(windows)]
 fn long_spelling(path: &Path) -> String {
     let canonical = fs::canonicalize(path).unwrap().display().to_string();
@@ -280,7 +249,6 @@ struct Fixture {
 #[cfg(windows)]
 impl Drop for Fixture {
     fn drop(&mut self) {
-        // This also runs while a failed assertion unwinds: report, never panic then.
         let mut problems = Vec::new();
         if self.env_key.starts_with(TEST_KEY_PREFIX) {
             let deleted = Command::new("reg")
@@ -322,7 +290,6 @@ impl Fixture {
     fn new() -> Self {
         #[cfg(windows)]
         let real_path_before = RegSnapshot::take(REAL_ENV_KEY);
-        // A space in every fixture exercises quoting of local sources and targets.
         let root = tempfile::Builder::new()
             .prefix("install scripts ")
             .tempdir()
@@ -343,10 +310,6 @@ impl Fixture {
                     .write_all(b"\ninstaller test tagged release\n")
                     .unwrap();
             }
-            // Similar names must not match; accept coreutils text and binary markers,
-            // as well as uppercase hashes.
-            // Both assets have the same bytes in every fixture of this test
-            // process, so each is hashed once and the digest reused.
             static LATEST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
             static TAGGED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
             let cached = if release == "latest/download" { &LATEST } else { &TAGGED };
@@ -375,13 +338,11 @@ impl Fixture {
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
             );
-            // Fresh: never reuse (or later delete) a key this fixture did not make.
             assert!(
                 !reg(&["query", &env_key]).status.success(),
                 "{env_key} already exists"
             );
             let out = reg(&["add", &env_key, "/f"]);
-            // Made before any assertion, so `Drop` deletes the key and checks again.
             let f = Self { root, env_key, real_path_before };
             f.assert_real_user_path_unchanged();
             assert!(
@@ -396,8 +357,6 @@ impl Fixture {
         Self { root }
     }
 
-    /// Runs `cmd`; on Windows it must carry the isolated key, and the real
-    /// user PATH is compared before the caller sees the result.
     fn run(&self, cmd: &mut Command) -> Output {
         self.try_run(cmd).unwrap()
     }
@@ -410,8 +369,6 @@ impl Fixture {
         out
     }
 
-    /// Windows: HKCU\Environment's Path still has the presence, kind and raw
-    /// value it had when the fixture was made.
     fn assert_real_user_path_unchanged(&self) {
         #[cfg(windows)]
         self.assert_real_snapshot_unchanged(&RegSnapshot::take(REAL_ENV_KEY));
@@ -533,9 +490,6 @@ fn assert_succeeded(cmd: &Command, out: &Output) {
     );
 }
 
-/// `success`, also returning the isolated key's Path value read by the same
-/// powershell.exe that compares the real one after `cmd`. The read's error,
-/// if any, is left for the caller to raise where it looks at the value.
 #[cfg(windows)]
 #[track_caller]
 fn success_reading_user_path(
@@ -556,8 +510,6 @@ fn clean_install_prints_real_version_without_path_changes() {
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(stdout.contains(&format!("thoth {}", env!("CARGO_PKG_VERSION"))));
         assert!(!stdout.contains("PATH"), "{stdout}");
-        // The fixture's folder is first on the process PATH, so the isolated
-        // user Path stays absent.
         #[cfg(windows)]
         assert_eq!(f.user_path().value, None);
         f.assert_no_temps();
@@ -735,7 +687,6 @@ fn locked_windows_binary_is_renamed_then_cleaned_after_handle_closes() {
             .collect();
         assert_eq!(old.len(), 1);
         assert_eq!(hash(&old[0]), hash(&f.asset(false)));
-        // A still-open old file may be undeletable; another upgrade must succeed.
         success(&f, &mut cmd);
         drop(handle);
         success(&f, &mut cmd);
@@ -817,15 +768,10 @@ fn scripts_parse_with_platform_shells() {
 
 #[cfg(windows)]
 impl Fixture {
-    /// The isolated key's Path value, as the installer under test sees it.
     fn user_path(&self) -> RegSnapshot {
         RegSnapshot::take(&self.env_key)
     }
 
-    /// The real and the isolated Path values read at one moment (one
-    /// powershell.exe for both). The real one panics now if it cannot be
-    /// read, as `RegSnapshot::take` does; the isolated one's error is left to
-    /// the caller.
     fn take_real_and_user_path(&self) -> (RegSnapshot, Result<RegSnapshot, String>) {
         let [real, user] = RegSnapshot::try_take_all([REAL_ENV_KEY, &self.env_key]);
         (real.unwrap_or_else(|e| panic!("{e}")), user)
@@ -847,8 +793,6 @@ impl Fixture {
         );
     }
 
-    /// `run`, also reading the isolated key's Path value with the same
-    /// powershell.exe that compares the real one after `cmd`.
     fn run_reading_user_path(&self, cmd: &mut Command) -> (Output, Result<RegSnapshot, String>) {
         self.assert_isolated(cmd);
         let out = cmd.output();
@@ -857,12 +801,9 @@ impl Fixture {
         (out.unwrap(), user_path)
     }
 
-    /// Sets the isolated Path value (`None` removes it), checks the real one,
-    /// and returns the isolated value read back, which must be exactly `value`.
     fn set_user_path(&self, value: Option<(&str, &str)>) -> RegSnapshot {
         assert!(self.env_key.starts_with(TEST_KEY_PREFIX), "{}", self.env_key);
         let out = match value {
-            // Fails harmlessly when the value is already missing.
             None => reg(&["delete", &self.env_key, "/v", "Path", "/f"]),
             Some((kind, raw)) => {
                 reg(&["add", &self.env_key, "/v", "Path", "/t", kind, "/d", raw, "/f"])
@@ -882,7 +823,6 @@ impl Fixture {
         now
     }
 
-    /// The inherited PATH without any entry that is the fixture's install folder.
     fn path_without_install_dir(&self) -> std::ffi::OsString {
         let bin = fs::canonicalize(self.path("bin")).unwrap();
         let kept: Vec<PathBuf> =
@@ -910,13 +850,10 @@ fn path_update_appends_to_the_raw_user_path_as_expand_sz(mode: Mode) {
     {
         let f = Fixture::new();
         let bin = long_spelling(&f.path("bin"));
-        // Characters outside the console code page (cp950 here) and a surrogate
-        // pair: a lossy read of the stored value could not match exactly.
         let literal_dir = f.path("literal é ü 測試 😀 folder");
         fs::create_dir(&literal_dir).unwrap();
         fs::create_dir(f.path("bin-other")).unwrap();
         let literal = long_spelling(&literal_dir);
-        // Similarly named folders, existing or not, are not the install folder.
         let other = long_spelling(&f.path("bin-other"));
         let mut similar = vec![
             other.clone(),
@@ -929,15 +866,12 @@ fn path_update_appends_to_the_raw_user_path_as_expand_sz(mode: Mode) {
         let cases = [
             (Some(("REG_EXPAND_SZ", with_vars.clone())), format!("{with_vars};{bin}")),
             (Some(("REG_SZ", with_vars.clone())), format!("{with_vars};{bin}")),
-            // Trailing semicolons and empty entries are kept as they are.
             (Some(("REG_EXPAND_SZ", format!("{with_vars};;"))), format!("{with_vars};;;{bin}")),
             (Some(("REG_SZ", format!("{similar};;{with_vars};"))), format!("{similar};;{with_vars};;{bin}")),
-            // An empty or absent value becomes the install folder alone.
             (Some(("REG_EXPAND_SZ", String::new())), bin.clone()),
             (Some(("REG_SZ", String::new())), bin.clone()),
             (None, bin.clone()),
         ];
-        // The process PATH has the similar folders but not the install folder.
         let mut process_path = std::ffi::OsString::from(format!("{similar};"));
         process_path.push(f.path_without_install_dir());
         for (seed, expected) in cases {
@@ -978,7 +912,6 @@ fn path_holding_the_install_folder_in_another_spelling_is_left_alone(mode: Mode)
         let f = Fixture::new();
         let root = long_spelling(f.root.path());
         let long = long_spelling(&f.path("bin"));
-        // (THOTH_INSTALL_DIR, the PATH entry that names the same folder)
         let mut cases = vec![
             (long.clone(), long.to_uppercase()),
             (long.clone(), long.to_lowercase()),
@@ -996,12 +929,9 @@ fn path_holding_the_install_folder_in_another_spelling_is_left_alone(mode: Mode)
                 "{long} has no distinct 8.3 short spelling; the short-name case could not be exercised"
             ),
         }
-        // Unrelated entries that do not exist, are relative or are not valid
-        // paths come first: they must not break the comparison.
         let unrelated = r#"C:\thoth-no-such-dir\x;%THOTH_NO_SUCH_VAR%\y;;relative\dir;C:\thoth-bad|name;"C:\thoth-no-such-dir\quoted""#;
         for (install_dir, entry) in &cases {
             for in_user_path in [true, false] {
-                // The entry is in the PATH under test only.
                 let (kind, raw, process_path) = if in_user_path {
                     (
                         "REG_SZ",
@@ -1027,7 +957,6 @@ fn path_holding_the_install_folder_in_another_spelling_is_left_alone(mode: Mode)
                 let stdout = String::from_utf8_lossy(&out.stdout);
                 let case = format!("{mode:?} dir={install_dir} entry={entry} user={in_user_path}");
                 assert!(!stdout.contains("PATH updated"), "{case}: {stdout}");
-                // Value, kind and reg query's raw bytes, all unchanged.
                 let now = now.unwrap_or_else(|e| panic!("{e}"));
                 assert!(
                     now == saved,

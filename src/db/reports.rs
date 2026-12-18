@@ -1,21 +1,7 @@
-//! Data-layer reads behind the quota and model reports (SQL-2): `models`,
-//! `profile usage` / `recommend`, `report`, the live quota readers and the
-//! per-run quota points.
-//!
-//! Every function takes the caller's connection and only reads; the caller
-//! keeps the parsing, ranking and page assembly. Return types are plain
-//! values, tuples, `Option`, `Vec` or the structs defined here, so this
-//! module never depends on the command layer or the run quota module.
-
 use crate::model::event_type;
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
 
-// ------------------------------------------------------------ models
-
-/// `models`' `comparison_name`: the `ts` (empty when NULL) and `detail` of
-/// the newest `harness_init` event of a run of `account` with `model`, or
-/// `None` when there is none.
 pub fn newest_harness_init(
     conn: &Connection,
     account: &str,
@@ -28,9 +14,6 @@ pub fn newest_harness_init(
         .optional()?)
 }
 
-/// `models`' `thoth`: of the implementer runs of `profile` with `model`, how
-/// many there are, how many have a review, and how many reviews of them say
-/// PASS and REJECT.
 pub fn implementer_review_counts(
     conn: &Connection,
     profile: &str,
@@ -47,8 +30,6 @@ pub fn implementer_review_counts(
         )?)
 }
 
-/// `models`' `thoth`: the run ids of the implementer runs of `profile` with
-/// `model`.
 pub fn implementer_run_ids(conn: &Connection, profile: &str, model: &str) -> Result<Vec<String>> {
     let mut stmt = conn.prepare(
             "SELECT run_id FROM runs WHERE role='implementer' AND account=?1 AND model=?2",
@@ -57,8 +38,6 @@ pub fn implementer_run_ids(conn: &Connection, profile: &str, model: &str) -> Res
     Ok(ids.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-/// One implementer run as `models`' `thoth_breakdown` reads it; NULL reads
-/// as empty text or 0.
 pub struct BreakdownRun {
     pub run_id: String,
     pub status: String,
@@ -66,19 +45,14 @@ pub struct BreakdownRun {
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub task_spec: String,
-    /// cache_read, cache_write, reasoning and total tokens.
     pub kinds: [i64; 4],
 }
 
-/// `models`' `thoth_breakdown`: the implementer runs of `profile` with
-/// `model`, each with its task's spec.
 pub fn implementer_breakdown_runs(
     conn: &Connection,
     profile: &str,
     model: &str,
 ) -> Result<Vec<BreakdownRun>> {
-    // A repo not yet opened by a version with DT-1 is still v4: its
-    // `runs` has no token-kind columns, which then read as NULL.
     let col = |name: &str| {
         if crate::db::migrations::column_exists(conn, "runs", name).unwrap_or(false) {
             format!("r.{name}")
@@ -115,25 +89,18 @@ pub fn implementer_breakdown_runs(
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-/// `models`' `thoth_breakdown`: the verdict of the run's newest review.
-/// Any error, a missing row included, reads as `None`.
 pub fn latest_verdict(conn: &Connection, run_id: &str) -> Option<String> {
     conn.query_row(
                 "SELECT verdict FROM reviews WHERE target_run_id=?1 ORDER BY created_at DESC, review_id DESC LIMIT 1", [&run_id],
                 |r| r.get(0)).ok()
 }
 
-/// `models`' `thoth_breakdown`: the detail of the run's newest `run_quota`
-/// event. Any error, a missing row included, and a NULL detail read as
-/// `None`.
 pub fn latest_run_quota_detail(conn: &Connection, run_id: &str) -> Option<String> {
     conn.query_row(
                 "SELECT detail FROM events WHERE run_id=?1 AND type=?2 ORDER BY seq DESC LIMIT 1",
                 [run_id, event_type::RUN_QUOTA], |r| r.get::<_, Option<String>>(0)).ok().flatten()
 }
 
-/// `models`' `all_breakdowns`: every (account, model) with an implementer
-/// run that names both.
 pub fn implementer_pairs(conn: &Connection) -> Result<Vec<(String, String)>> {
     let mut stmt = conn.prepare(
             "SELECT DISTINCT account, model FROM runs
@@ -143,10 +110,6 @@ pub fn implementer_pairs(conn: &Connection) -> Result<Vec<(String, String)>> {
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-// ------------------------------------------------------------ usage
-
-/// `usage`'s `parked_group`: the detail of the profile's newest
-/// `rate_limited` quota event, or `None` when there is none.
 pub fn newest_rate_limited_detail(global: &Connection, profile_id: &str) -> Result<Option<String>> {
     let detail: Option<String> = global
         .query_row(
@@ -158,7 +121,6 @@ pub fn newest_rate_limited_detail(global: &Connection, profile_id: &str) -> Resu
     Ok(detail)
 }
 
-/// `usage`'s `registered_repos`: every repo id in global.db, sorted.
 pub fn repo_ids(conn: &Connection) -> Result<Vec<String>> {
     let mut stmt = conn.prepare("SELECT repo_id FROM repos ORDER BY repo_id")?;
     let rows = stmt
@@ -167,8 +129,6 @@ pub fn repo_ids(conn: &Connection) -> Result<Vec<String>> {
     Ok(rows)
 }
 
-/// `usage`'s `claude_windows`: the (`ts`, `detail`) of every
-/// `rate_limit_warning` event of a run of `profile`.
 pub fn account_rate_limit_warnings(conn: &Connection, profile: &str) -> Result<Vec<(String, String)>> {
     let mut stmt = conn.prepare(
             "SELECT e.ts, e.detail FROM events e JOIN runs r ON r.run_id=e.run_id
@@ -180,13 +140,6 @@ pub fn account_rate_limit_warnings(conn: &Connection, profile: &str) -> Result<V
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-/// `usage`'s `live_runs`: how many runs of `profile` are queued or running,
-/// leaving out a `running` run whose runner is gone (SMALL-11 (4): stale
-/// heartbeat and a recorded runner pid that no process holds, or - CANCEL-1 -
-/// that a process with another start than the recorded one now holds, or
-/// that is no thoth process when no start was recorded), which `thoth
-/// status` settles as `interrupted`. The connection may be read-only on a
-/// database without the start columns; such a run reads as having no start.
 pub fn live_run_count(conn: &Connection, profile: &str) -> Result<i64> {
     let rows = super::starts::queued_or_running_of(conn, profile)?;
     let now = crate::ids::now_rfc3339();
@@ -198,7 +151,6 @@ pub fn live_run_count(conn: &Connection, profile: &str) -> Result<i64> {
         .count() as i64)
 }
 
-/// `usage`'s `resolve_task`: every task id.
 pub fn task_ids(conn: &Connection) -> Result<Vec<String>> {
     let mut ids = Vec::new();
     {
@@ -211,22 +163,14 @@ pub fn task_ids(conn: &Connection) -> Result<Vec<String>> {
     Ok(ids)
 }
 
-/// `usage`'s `task_provider`: the provider and `started_at` (empty when
-/// NULL) of the task's newest implementer run, or `None` when it has none.
 pub fn newest_implementer_provider(conn: &Connection, task_id: &str) -> Result<Option<(String, String)>> {
     Ok(conn.query_row("SELECT provider, COALESCE(started_at,'') FROM runs WHERE task_id=?1 AND role='implementer' ORDER BY started_at DESC LIMIT 1", [task_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
 }
 
-/// `usage`'s `ranked_candidates`: the `ts` of the profile's newest
-/// `rate_limited` quota event, or `None` when there is none.
 pub fn newest_rate_limited_ts(global: &Connection, profile_id: &str) -> Result<Option<String>> {
     Ok(global.query_row("SELECT ts FROM quota_events WHERE profile_id=?1 AND kind='rate_limited' ORDER BY seq DESC LIMIT 1", [profile_id], |r| r.get::<_, String>(0)).optional()?)
 }
 
-// ------------------------------------------------------------ report
-
-/// `report`'s `Snapshot::load`: every (repo id, root path) in global.db, the
-/// root path empty when NULL, sorted by root path then repo id.
 pub fn repo_roots(global: &Connection) -> Result<Vec<(String, String)>> {
     let mut stmt = global.prepare(
                 "SELECT repo_id, COALESCE(root_path, '') FROM repos ORDER BY root_path, repo_id",
@@ -236,11 +180,8 @@ pub fn repo_roots(global: &Connection) -> Result<Vec<(String, String)>> {
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-/// A run's role (empty when NULL), `started_at` and `ended_at`.
 pub type RunTimes = (String, Option<String>, Option<String>);
 
-/// `report`'s `add_work`: the role, `started_at` and `ended_at` of every run
-/// of `id`.
 pub fn account_run_times(conn: &Connection, id: &str) -> Result<Vec<RunTimes>> {
     let mut stmt = conn
         .prepare("SELECT COALESCE(role, ''), started_at, ended_at FROM runs WHERE account = ?1")?;
@@ -254,33 +195,30 @@ pub fn account_run_times(conn: &Connection, id: &str) -> Result<Vec<RunTimes>> {
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-/// One task as `report`'s `load_tasks` reads it.
 pub struct ReportTask {
     pub id: String,
     pub title: String,
     pub status: String,
     pub risk: String,
     pub updated_at: String,
-    /// The largest implementer attempt.
     pub attempts: Option<i64>,
-    /// The verdict of the newest review of any of the task's runs.
     pub verdict: Option<String>,
-    /// The task's newest run (largest run id): run id, profile, model,
-    /// interrupted reason, and whether it has a session to resume.
+    pub reviewer: Option<(String, String, Option<String>)>,
     pub newest_run: Option<(String, String, String, Option<String>, bool)>,
 }
 
-/// `report`'s `load_tasks`: every task, each with its newest run. The
-/// newest-run statement is prepared once for the whole list.
 pub fn report_tasks(conn: &Connection) -> Result<Vec<ReportTask>> {
     let mut stmt = conn.prepare(
         "SELECT t.task_id, COALESCE(t.title, ''), COALESCE(t.status, ''), COALESCE(t.risk, ''),
                 COALESCE(t.updated_at, ''),
                 (SELECT MAX(r.attempt) FROM runs r
                   WHERE r.task_id = t.task_id AND r.role = 'implementer'),
-                (SELECT v.verdict FROM reviews v JOIN runs r ON r.run_id = v.target_run_id
-                  WHERE r.task_id = t.task_id ORDER BY v.created_at DESC LIMIT 1)
-         FROM tasks t",
+                v.verdict, rv.run_id, COALESCE(rv.account, ''), COALESCE(rv.model, ''), rv.spec
+         FROM tasks t
+         LEFT JOIN reviews v ON v.review_id =
+                (SELECT x.review_id FROM reviews x JOIN runs r ON r.run_id = x.target_run_id
+                  WHERE r.task_id = t.task_id ORDER BY x.created_at DESC LIMIT 1)
+         LEFT JOIN runs rv ON rv.run_id = v.reviewer_run_id",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok(ReportTask {
@@ -291,6 +229,10 @@ pub fn report_tasks(conn: &Connection) -> Result<Vec<ReportTask>> {
             updated_at: r.get(4)?,
             attempts: r.get(5)?,
             verdict: r.get(6)?,
+            reviewer: match r.get::<_, Option<String>>(7)? {
+                Some(_) => Some((r.get(8)?, r.get(9)?, r.get(10)?)),
+                None => None,
+            },
             newest_run: None,
         })
     })?;
@@ -308,11 +250,49 @@ pub fn report_tasks(conn: &Connection) -> Result<Vec<ReportTask>> {
     Ok(tasks)
 }
 
-/// A review's task id, task title, verdict, findings and `created_at`, each
-/// empty when NULL (the verdict excepted).
+pub struct TaskRunTokens {
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    pub total_tokens: Option<i64>,
+    pub run_quota: Option<String>,
+}
+
+pub fn task_run_tokens(conn: &Connection, task_id: &str) -> Result<Vec<TaskRunTokens>> {
+    let total = if super::migrations::column_exists(conn, "runs", "total_tokens").unwrap_or(false) {
+        "r.total_tokens"
+    } else {
+        "NULL"
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT r.input_tokens, r.output_tokens, {total},
+                (SELECT e.detail FROM events e
+                  WHERE e.task_id = r.task_id AND e.run_id = r.run_id AND e.type = ?2
+                  ORDER BY e.seq DESC LIMIT 1)
+         FROM runs r WHERE r.task_id = ?1"
+    ))?;
+    let rows = stmt.query_map([task_id, event_type::RUN_QUOTA], |r| {
+        Ok(TaskRunTokens {
+            input_tokens: r.get(0)?,
+            output_tokens: r.get(1)?,
+            total_tokens: r.get(2)?,
+            run_quota: r.get(3)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+pub fn task_review_findings(conn: &Connection, task_id: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT COALESCE(v.findings, '') FROM reviews v
+         JOIN runs r ON r.run_id = v.target_run_id
+         WHERE r.task_id = ?1",
+    )?;
+    let rows = stmt.query_map([task_id], |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
 pub type FindingRow = (String, String, String, String, String);
 
-/// `report`'s `load_findings`: every REJECT or UNVERIFIED review.
 pub fn rejected_reviews(conn: &Connection) -> Result<Vec<FindingRow>> {
     let mut stmt = conn.prepare(
         "SELECT COALESCE(r.task_id, ''), COALESCE(t.title, ''), v.verdict,
@@ -334,13 +314,6 @@ pub fn rejected_reviews(conn: &Connection) -> Result<Vec<FindingRow>> {
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-// ------------------------------------------------------------ live quota
-
-/// The live quota readers (`read_agy_windows`, `read_codex_live`,
-/// `read_claude_live`): walks the profile's `live_quota` events newest
-/// first, handing each (`ts`, `detail`) to `take`, and returns the first
-/// value `take` gives back. Rows after that one are not read, so a later
-/// row that fails to read is no error; `None` when no row was taken.
 pub fn newest_live_quota<T>(
     conn: &Connection,
     profile_id: &str,
@@ -357,10 +330,6 @@ pub fn newest_live_quota<T>(
     Ok(None)
 }
 
-// ------------------------------------------------------------ run quota
-
-/// `run_quota`'s `claude_readings`: the detail of each of the run's own
-/// `rate_limit_warning` events, in `seq` order.
 pub fn run_rate_limit_warning_details(conn: &Connection, run_id: &str) -> Result<Vec<Option<String>>> {
     let mut stmt =
         conn.prepare("SELECT detail FROM events WHERE run_id = ?1 AND type = ?2 ORDER BY seq")?;
@@ -372,8 +341,6 @@ pub fn run_rate_limit_warning_details(conn: &Connection, run_id: &str) -> Result
     Ok(details)
 }
 
-/// `run_quota`'s `overlapping_runs`: the run id, `started_at` and `ended_at`
-/// of every other run of `account` that has started.
 pub fn other_started_runs(
     conn: &Connection,
     account: &str,
@@ -395,12 +362,6 @@ pub fn other_started_runs(
     Ok(rows)
 }
 
-// ------------------------------------------------------------ task history, retro
-
-/// One run as `task_history` reads it: the verdict is the newest review of
-/// the run (of the run as reviewer for role `reviewer`, as target otherwise).
-/// `attempt` reads 0 when NULL; profile, provider, model and status are empty
-/// when NULL; `spec` and `verdict` stay optional.
 pub struct NewestRun {
     pub run_id: String,
     pub attempt: i64,
@@ -412,8 +373,6 @@ pub struct NewestRun {
     pub verdict: Option<String>,
 }
 
-/// `task_history`'s `newest_run`: the newest run of `role` of the task, or
-/// `None` when there is none.
 pub fn newest_run_of_role(conn: &Connection, task_id: &str, role: &str) -> Result<Option<NewestRun>> {
     let verdict_sql = if role == "reviewer" {
         "SELECT verdict FROM reviews WHERE reviewer_run_id=r.run_id ORDER BY created_at DESC, review_id DESC LIMIT 1"
@@ -443,8 +402,6 @@ pub fn newest_run_of_role(conn: &Connection, task_id: &str, role: &str) -> Resul
     Ok(row)
 }
 
-/// One review of a target run with its task, as `retro` reads it; the text
-/// columns are empty when NULL.
 pub struct ReviewWithTask {
     pub review_id: String,
     pub created_at: String,
@@ -453,7 +410,6 @@ pub struct ReviewWithTask {
     pub title: String,
 }
 
-/// `retro`'s `load_reviews`: every review joined to its target run and task.
 pub fn review_rows_with_task(conn: &Connection) -> Result<Vec<ReviewWithTask>> {
     let mut stmt = conn.prepare(
         "SELECT v.review_id, COALESCE(v.created_at, ''), COALESCE(v.findings, ''),
@@ -474,19 +430,13 @@ pub fn review_rows_with_task(conn: &Connection) -> Result<Vec<ReviewWithTask>> {
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-/// MEAS-1: one review with its task and the attempt of its target run, as
-/// `retro` reads them to tell which records had a REJECT to mark.
 pub struct ReviewAttempt {
     pub review_id: String,
     pub task_id: String,
-    /// `None` when the target run is not found.
     pub attempt: Option<i64>,
     pub verdict: String,
 }
 
-/// MEAS-1: every review in age order (the order `list_reviews_for_task`
-/// gives a task's reviews), with its task (through its target run, or its
-/// reviewer run when the target is empty) and its target run's attempt.
 pub fn review_attempts(conn: &Connection) -> Result<Vec<ReviewAttempt>> {
     let mut stmt = conn.prepare(
         "SELECT v.review_id, COALESCE(ru.task_id, ''), t.attempt, COALESCE(v.verdict, '')
@@ -506,11 +456,6 @@ pub fn review_attempts(conn: &Connection) -> Result<Vec<ReviewAttempt>> {
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-// ------------------------------------------------------------ records
-
-/// `records`' `latest_event`: the detail of the run's newest event of `kind`.
-/// A missing row and a NULL detail read as `None`; a database error is an
-/// error (the caller decides to swallow it).
 pub fn latest_event(conn: &Connection, run_id: &str, kind: &str) -> Result<Option<String>> {
     Ok(conn
         .query_row(
@@ -522,10 +467,6 @@ pub fn latest_event(conn: &Connection, run_id: &str, kind: &str) -> Result<Optio
         .flatten())
 }
 
-/// `records`' `latest_verdict`: the verdict of the newest review where the
-/// run is the reviewer (`role` is `reviewer`) or the target (any other role).
-/// A missing row and a NULL verdict read as `None`; a database error is an
-/// error. (Not `latest_verdict`: that name is the `models` read above.)
 pub fn latest_verdict_of_role(conn: &Connection, role: &str, run_id: &str) -> Result<Option<String>> {
     let column = if role == "reviewer" { "reviewer_run_id" } else { "target_run_id" };
     Ok(conn
@@ -540,8 +481,6 @@ pub fn latest_verdict_of_role(conn: &Connection, role: &str, run_id: &str) -> Re
         .flatten())
 }
 
-/// `records`' `collect_counted`: the `root_path` of a registered repository
-/// (global database); `None` for an unknown repository or a NULL path.
 pub fn repo_root_path(global: &Connection, repo_id: &str) -> Result<Option<String>> {
     Ok(global
         .query_row("SELECT root_path FROM repos WHERE repo_id=?1", [repo_id], |r| {
@@ -551,9 +490,6 @@ pub fn repo_root_path(global: &Connection, repo_id: &str) -> Result<Option<Strin
         .flatten())
 }
 
-/// One `runs` row left-joined with its task, as `records` reads it: the 23
-/// columns in the order of the statement; every one may be NULL. The token
-/// kinds a repository database from before DT-1 does not have read as `None`.
 pub struct RunWithTask {
     pub run_id: Option<String>,
     pub task_id: Option<String>,
@@ -574,16 +510,13 @@ pub struct RunWithTask {
     pub output_tokens: Option<i64>,
     pub reasoning_tokens: Option<i64>,
     pub total_tokens: Option<i64>,
-    /// `t.task_id`: `None` when the run has no task row.
     pub joined_task_id: Option<String>,
     pub task_title: Option<String>,
     pub task_spec: Option<String>,
     pub task_risk: Option<String>,
+    pub task_status: Option<String>,
 }
 
-/// `records`' `collect_counted`: every run of the repository with its task.
-/// A token-kind column the database does not have yet reads as NULL (asked
-/// once per call). The rows are read before the caller processes the first.
 pub fn runs_with_tasks(conn: &Connection) -> Result<Vec<RunWithTask>> {
     let col = |name: &str| {
         if super::migrations::column_exists(conn, "runs", name).unwrap_or(false) {
@@ -596,7 +529,7 @@ pub fn runs_with_tasks(conn: &Connection) -> Result<Vec<RunWithTask>> {
         "SELECT r.run_id, r.task_id, r.attempt, r.role, r.provider, r.account, r.model,
                     r.spec, r.status, r.interrupted_reason, r.exit_code, r.started_at, r.ended_at,
                     r.input_tokens, {}, {}, r.output_tokens, {}, {},
-                    t.task_id, t.title, t.spec, t.risk
+                    t.task_id, t.title, t.spec, t.risk, t.status
              FROM runs r LEFT JOIN tasks t ON t.task_id=r.task_id",
         col("cache_read_tokens"),
         col("cache_write_tokens"),
@@ -628,6 +561,7 @@ pub fn runs_with_tasks(conn: &Connection) -> Result<Vec<RunWithTask>> {
             task_title: r.get(20)?,
             task_spec: r.get(21)?,
             task_risk: r.get(22)?,
+            task_status: r.get(23)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)

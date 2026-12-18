@@ -1,8 +1,3 @@
-//! TESTS-1 (AC2): `evidence list TASK --json` carries `detail` (parsed as
-//! `show` parses it) and `blob_path` on every row, next to the keys it always
-//! had, writes no event, and the MCP tool `thoth_evidence_list` returns the
-//! same document.
-
 mod common;
 
 use serde_json::{json, Value};
@@ -21,7 +16,6 @@ fn last_seq(f: &common::Fixture) -> i64 {
     cli_json(f, &["events", "--json"])["last_seq"].as_i64().unwrap()
 }
 
-/// A `thoth mcp` server over stdio, the way tests/mcp.rs drives one.
 struct Server {
     child: Child,
     input: ChildStdin,
@@ -78,7 +72,6 @@ fn evidence_list_json_carries_detail_and_blob_path_and_writes_no_event() {
     let waited = cli_json(&f, &["wait", "--run", &run, "--timeout", "180s", "--json"]);
     assert_eq!(waited["status"], "completed", "{waited}");
 
-    // the list, with no event written by it
     let before = last_seq(&f);
     let doc = cli_json(&f, &["evidence", "list", &task, "--json"]);
     assert_eq!(last_seq(&f), before, "evidence list must write no event");
@@ -86,7 +79,6 @@ fn evidence_list_json_carries_detail_and_blob_path_and_writes_no_event() {
     let rows = doc["evidence"].as_array().unwrap();
     assert_eq!(rows.len(), 5, "three commands, the diff and the commit: {doc:#?}");
 
-    // every existing contract key, value and type
     let codes: Vec<&str> = rows.iter().map(|r| r["code"].as_str().unwrap()).collect();
     assert_eq!(codes, ["E001", "E002", "E003", "E004", "E005"]);
     let kinds: Vec<&str> = rows.iter().map(|r| r["kind"].as_str().unwrap()).collect();
@@ -105,7 +97,6 @@ fn evidence_list_json_carries_detail_and_blob_path_and_writes_no_event() {
         } else {
             assert!(r["exit_code"].is_null(), "{r}");
         }
-        // the additive keys
         assert!(r.get("detail").is_some(), "{r}");
         assert!(r.get("blob_path").is_some(), "{r}");
         assert!(r["detail"].is_object(), "{r}");
@@ -117,23 +108,18 @@ fn evidence_list_json_carries_detail_and_blob_path_and_writes_no_event() {
     assert_eq!(rows[0]["bytes"], 12);
     assert_eq!(rows[1]["exit_code"], 3);
 
-    // command rows: detail.exit_code is the row's exit_code, detail.cmd a string
     for r in rows.iter().filter(|r| r["kind"] == "command") {
         assert_eq!(r["detail"]["exit_code"], r["exit_code"], "{r}");
         assert!(r["detail"]["cmd"].is_string(), "{r}");
     }
     assert_eq!(rows[0]["detail"]["cmd"], "echo hello-stdout");
-    // the diff row: protected_changes is an array
     let diff = rows.iter().find(|r| r["kind"] == "diff").unwrap();
     assert!(diff["detail"]["protected_changes"].is_array(), "{diff}");
-    // the commit row: exactly the three detail keys the docs promise
     let commit = rows.iter().find(|r| r["kind"] == "commit").unwrap();
     let mut keys: Vec<&str> = commit["detail"].as_object().unwrap().keys().map(|k| k.as_str()).collect();
     keys.sort();
     assert_eq!(keys, ["author_date", "sha", "subject"], "{commit}");
 
-    // the human output has not changed: one line per row, code first,
-    // label last, nothing of the detail or the blob path
     let human = f
         .cmd()
         .args(["evidence", "list", &task])
@@ -153,7 +139,6 @@ fn evidence_list_json_carries_detail_and_blob_path_and_writes_no_event() {
     assert!(!human.contains("protected_changes"), "{human}");
     assert_eq!(last_seq(&f), before, "the human list writes no event either");
 
-    // the MCP tool returns the same document, and writes no event
     {
         let mut s = Server::start(&f);
         let listed = s.call(1, "thoth_evidence_list", json!({"task": task}));
@@ -162,8 +147,6 @@ fn evidence_list_json_carries_detail_and_blob_path_and_writes_no_event() {
     }
     assert_eq!(last_seq(&f), before, "thoth_evidence_list must write no event");
 
-    // only now `show`, which does write an event: its detail and blob_path
-    // are what list gave
     for r in rows {
         let code = r["code"].as_str().unwrap();
         let shown = cli_json(&f, &["evidence", "show", code, "--task", &task, "--json"]);

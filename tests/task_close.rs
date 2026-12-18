@@ -72,8 +72,6 @@ fn task_close_closes_each_accepted_status_with_a_task_closed_event() {
                 [&task_id],
             )
             .unwrap();
-        // A prefix only while this is the repo's one task: tasks created in
-        // the same millisecond share their ULID time part.
         let needle = if from == "failed" { &task_id[..8] } else { task_id.as_str() };
         let out = f
             .cmd()

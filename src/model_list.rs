@@ -1,25 +1,3 @@
-//! MODELS-1: the models each account can actually use, kept up to date by
-//! the login checks Thoth already runs.
-//!
-//! - An antigravity profile's list is what `agy models` printed on its last
-//!   login check (`profile check`, `profile login`, `dispatch`, `review
-//!   start`, `spec review start`), stored on the profile row
-//!   (`profiles.models`, `profiles.models_seen_at`). A launch whose model is
-//!   not in the list just read (or, failing that, the stored one) is refused
-//!   before anything is written; with no list at all it is let through with
-//!   a warning.
-//! - A claude-code profile's list is the fixed aliases, minus the models a
-//!   run proved the account cannot use: the runner records a
-//!   `model_unavailable` quota event when Claude answers
-//!   `model_requires_usage_credits`, and the launch commands refuse that model
-//!   until the account's plan changes or `thoth profile forget-model` writes
-//!   a `model_forgotten` event.
-//! - A codex profile's list is its own `models_cache.json`; only the text of
-//!   a refusal reads it, nothing is refused by it.
-//!
-//! Like `plan_label`, storing is best effort (a failed write is one
-//! `warning:` line on stderr) and reading never migrates a database.
-
 use crate::adapter::{AuthStatus, ModelEntry};
 use crate::db::global::{self, Profile, QuotaEvent, StoredModels};
 use anyhow::{bail, Result};
@@ -29,22 +7,15 @@ use std::path::Path;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
-/// The Claude Code aliases every claude-code profile is assumed to have.
 pub(crate) const CLAUDE_MODELS: &[&str] = &["haiku", "sonnet", "opus", "fable"];
 
-/// `quota_events.kind` of the runner's record that a model needs credits the
-/// account does not have, and of `profile forget-model`.
 pub(crate) const KIND_MODEL_UNAVAILABLE: &str = "model_unavailable";
 pub(crate) const KIND_MODEL_FORGOTTEN: &str = "model_forgotten";
 
-/// Claude's `api_error` for a model the account's plan cannot run.
 pub(crate) const API_ERROR_MODEL_REQUIRES_CREDITS: &str = "model_requires_usage_credits";
 
-/// A stored list is called old after this many hours (`thoth models` says so).
 const OLD_AFTER_HOURS: i64 = 24;
 
-/// The list a login check just read, with the time it was read. `stored`
-/// says whether the write succeeded; the list is used either way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Fresh {
     pub(crate) models: Vec<ModelEntry>,
@@ -52,9 +23,6 @@ pub(crate) struct Fresh {
     pub(crate) stored: bool,
 }
 
-/// Store the list a login check reported, when it reported one. Returns
-/// what was read (and whether the write succeeded); `None` when the check
-/// carried no list, in which case the stored one is kept and no SQL runs.
 pub(crate) fn remember(conn: &Connection, profile_id: &str, auth: &AuthStatus) -> Result<Option<Fresh>> {
     let Some(models) = auth.models.as_ref().filter(|m| !m.is_empty()) else {
         return Ok(None);
@@ -80,8 +48,6 @@ pub(crate) fn remember_unless_changed(
     Ok(Some(Fresh { models: models.clone(), seen_at, stored }))
 }
 
-/// `remember`, with a failure turned into one warning line on stderr; the
-/// list just read is still returned so the launch can check against it.
 pub(crate) fn remember_or_warn(conn: &Connection, profile_id: &str, auth: &AuthStatus) -> Option<Fresh> {
     match remember(conn, profile_id, auth) {
         Ok(fresh) => fresh,
@@ -96,14 +62,10 @@ pub(crate) fn remember_or_warn(conn: &Connection, profile_id: &str, auth: &AuthS
     }
 }
 
-/// The stored list of one profile, or `None`. A read error reads as none:
-/// nothing here fails a command for a list it cannot read.
 pub(crate) fn stored(conn: &Connection, profile_id: &str) -> Option<StoredModels> {
     global::profile_models(conn).ok()?.remove(profile_id)
 }
 
-/// `s` re-formatted as RFC 3339 in UTC (`…Z`), or `None` when it is not
-/// RFC 3339. The same instant whatever offset it was written in.
 fn rfc3339_utc(s: &str) -> Option<String> {
     OffsetDateTime::parse(s, &Rfc3339)
         .ok()?
@@ -112,11 +74,6 @@ fn rfc3339_utc(s: &str) -> Option<String> {
         .ok()
 }
 
-/// A codex account's `models_cache.json`: the slugs `thoth models` lists
-/// (`visibility` `list`, by `priority`) and when codex fetched it (the
-/// top-level `fetched_at` when it is RFC 3339, else the file's modification
-/// time, else nothing), as RFC 3339 UTC. `None` when the file is missing or
-/// unreadable.
 pub(crate) fn codex_cache(config_dir: &Path) -> Option<StoredModels> {
     let path = config_dir.join("models_cache.json");
     let text = std::fs::read_to_string(&path).ok()?;
@@ -144,20 +101,14 @@ pub(crate) fn codex_cache(config_dir: &Path) -> Option<StoredModels> {
     Some(StoredModels { models, seen_at })
 }
 
-/// The slugs of a list, comma-separated, in its order.
 pub(crate) fn slugs(models: &[ModelEntry]) -> String {
     models.iter().map(|m| m.model.as_str()).collect::<Vec<_>>().join(", ")
 }
 
-/// The sentence a refusal ends with when no list is stored.
 pub(crate) fn none_stored_text(profile_id: &str) -> String {
     format!("no model list stored; run `thoth profile check {profile_id}`")
 }
 
-/// What a model-rule refusal (`HarnessAdapter::check_model`) lists as the
-/// models to pass instead: an antigravity profile's stored slugs (or the
-/// sentence saying none is stored); a codex profile's cache slugs, else
-/// `CODEX_MODELS`; nothing for claude-code, whose rule never refuses.
 pub(crate) fn known_models_text(gconn: &Connection, profile: &Profile) -> String {
     match profile.harness.as_str() {
         crate::adapter::antigravity::HARNESS_NAME => match stored(gconn, &profile.profile_id) {
@@ -172,18 +123,11 @@ pub(crate) fn known_models_text(gconn: &Connection, profile: &Profile) -> String
     }
 }
 
-/// Whether `model` is in `models`, both sides trimmed and compared without
-/// regard to ASCII case.
 fn lists(models: &[ModelEntry], model: &str) -> bool {
     let wanted = model.trim();
     models.iter().any(|m| m.model.trim().eq_ignore_ascii_case(wanted))
 }
 
-/// The launch gate (AC3, AC5): after the login check passed and the list and
-/// plan were stored, refuse a model this account cannot use, before any run
-/// row, event or worktree. `fresh` is the list the login check just read
-/// (none for `resume`, which only has the stored one). Returns the warning
-/// to add when the model could not be checked.
 pub(crate) fn check_launch(
     gconn: &Connection,
     profile: &Profile,
@@ -241,12 +185,10 @@ pub(crate) fn check_launch(
     }
 }
 
-/// The profile's stored plan right now (`None` when none, or unreadable).
 pub(crate) fn current_plan(gconn: &Connection, profile_id: &str) -> Option<String> {
     global::profile_plans(gconn).ok()?.remove(profile_id).map(|p| p.plan)
 }
 
-/// What `thoth models` shows for a model a run proved unavailable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Unavailable {
     pub(crate) seen_at: String,
@@ -264,12 +206,6 @@ fn detail_model_is(detail: &Value, model: &str) -> bool {
         .is_some_and(|m| m.trim().eq_ignore_ascii_case(model.trim()))
 }
 
-/// Whether `model` counts as unavailable on this account now: the newest
-/// `model_unavailable` / `model_forgotten` event naming it (any letter case)
-/// is a `model_unavailable` whose recorded `plan` equals `current_plan`
-/// (null equals null). A later `model_forgotten`, or a plan that changed
-/// since, clears it. `events` are oldest first, as `list_quota_events` gives
-/// them.
 pub(crate) fn unavailable_now(events: &[QuotaEvent], current_plan: Option<&str>, model: &str) -> Option<Unavailable> {
     let newest = events
         .iter()
@@ -297,8 +233,6 @@ pub(crate) fn unavailable_now(events: &[QuotaEvent], current_plan: Option<&str>,
     })
 }
 
-/// `thoth profile forget-model`: one `model_forgotten` quota event, nothing
-/// else on the profile.
 pub(crate) fn forget(conn: &Connection, profile_id: &str, model: &str) -> Result<i64> {
     global::insert_quota_event(
         conn,
@@ -309,28 +243,19 @@ pub(crate) fn forget(conn: &Connection, profile_id: &str, model: &str) -> Result
     )
 }
 
-/// AGY-1 (second part): `quota_events.kind` of the runner's record that agy
-/// refused `--effort` for a model on this profile.
 pub(crate) const KIND_EFFORT_REFUSED: &str = "effort_refused";
 
-/// The text agy answers a refused `--effort` with (agy 1.5.14,
-/// 2026-11-23); the runner recognises the refusal by it, never by the name.
 pub(crate) const EFFORT_NOT_SUPPORTED: &str = "--effort is not supported for model";
 
-/// What `thoth models` and `recommend` show, and the launch commands read,
-/// for a model agy refused an effort for on this profile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NoEffort {
     pub(crate) seen_at: String,
     pub(crate) run_id: Option<String>,
-    /// The level that was sent and refused.
     pub(crate) effort: Option<String>,
-    /// agy's error text.
     pub(crate) reason: String,
 }
 
 impl NoEffort {
-    /// The `no_effort` value of `thoth models --json` and `recommend --json`.
     pub(crate) fn json(&self) -> Value {
         serde_json::json!({
             "seen_at": self.seen_at,
@@ -340,7 +265,6 @@ impl NoEffort {
         })
     }
 
-    /// The `effort_note` of a launch that sends no effort because of it.
     pub(crate) fn launch_note(&self, model: &str, profile_id: &str) -> String {
         format!(
             "{model} takes no effort on profile {profile_id}: agy refused --effort at {} (run {})",
@@ -350,9 +274,6 @@ impl NoEffort {
     }
 }
 
-/// Whether `model` counts as taking no effort on this profile: the newest
-/// `effort_refused` / `model_forgotten` event naming it (trimmed, any letter
-/// case) is an `effort_refused`. `events` are oldest first.
 pub(crate) fn no_effort_now(events: &[QuotaEvent], model: &str) -> Option<NoEffort> {
     let (event, detail) = events
         .iter()
@@ -370,15 +291,10 @@ pub(crate) fn no_effort_now(events: &[QuotaEvent], model: &str) -> Option<NoEffo
     })
 }
 
-/// `no_effort_now` for one antigravity profile, read from global.db; `None`
-/// for every other harness and when the events cannot be read (a launch is
-/// never failed for a record it cannot read).
 pub(crate) fn no_effort(gconn: &Connection, profile: &Profile, model: &str) -> Option<NoEffort> {
     no_effort_for(gconn, &profile.harness, &profile.profile_id, model)
 }
 
-/// `no_effort` by harness and profile id (the runner has no `Profile` row
-/// for the run's own account at hand).
 pub(crate) fn no_effort_for(gconn: &Connection, harness: &str, profile_id: &str, model: &str) -> Option<NoEffort> {
     if harness != crate::adapter::antigravity::HARNESS_NAME {
         return None;
@@ -387,7 +303,6 @@ pub(crate) fn no_effort_for(gconn: &Connection, harness: &str, profile_id: &str,
     no_effort_now(&events, model)
 }
 
-/// The runner's record of a refused effort: one `effort_refused` quota event.
 pub(crate) fn record_effort_refused(
     gconn: &Connection,
     profile_id: &str,
@@ -413,10 +328,6 @@ pub(crate) fn record_effort_refused(
     )
 }
 
-/// Test seam, debug builds only, so a release build has no such switch and
-/// ignores the variable. With `THOTH_TEST_FAIL_EFFORT_RECORD=1` in the
-/// runner's environment, recording a refused effort fails, so a test can see
-/// the runner log it and carry on.
 #[cfg(debug_assertions)]
 fn test_fail_effort_record() -> Result<()> {
     if std::env::var_os("THOTH_TEST_FAIL_EFFORT_RECORD").is_some_and(|v| v == "1") {
@@ -430,14 +341,11 @@ fn test_fail_effort_record() -> Result<()> {
     Ok(())
 }
 
-/// Whole hours between `seen_at` and now, or `None` when it does not parse.
 pub(crate) fn hours_since(seen_at: &str) -> Option<i64> {
     let seen = OffsetDateTime::parse(seen_at, &Rfc3339).ok()?;
     Some((OffsetDateTime::now_utc() - seen).whole_hours())
 }
 
-/// `thoth models`' note for an antigravity profile: none stored, or stored
-/// more than a day ago.
 pub(crate) fn agy_note(profile_id: &str, stored: Option<&StoredModels>) -> Option<String> {
     match stored {
         None => Some(format!("no model list stored yet; run `thoth profile check {profile_id}`")),
@@ -489,8 +397,6 @@ mod tests {
         QuotaEvent { seq: 0, ts: ts.into(), profile_id: "claude-b".into(), kind: kind.into(), detail: detail.to_string() }
     }
 
-    /// AC6 (t8): a v3 global.db (no `models` column), as a read-only open
-    /// would see it, reads as no list and nothing fails.
     #[test]
     fn model_list_reads_a_v3_table_as_no_list() {
         let conn = Connection::open_in_memory().unwrap();
@@ -536,17 +442,14 @@ mod tests {
         global::insert_profile(&conn, &profile("agy-a", "antigravity")).unwrap();
         let p = profile("agy-a", "antigravity");
         remember(&conn, "agy-a", &auth_with(&["a-model"])).unwrap();
-        // stored only
         assert_eq!(check_launch(&conn, &p, " A-MODEL ", None).unwrap(), None);
         let e = check_launch(&conn, &p, "c-model", None).unwrap_err().to_string();
         assert!(e.contains("'c-model' is not in its model list (read at 2"), "{e}");
         assert!(e.ends_with("a-model; run `thoth profile check agy-a` to read the list again"), "{e}");
-        // the fresh list wins over the stored one
         let fresh = Fresh { models: vec![entry("c-model")], seen_at: "2026-10-19T01:02:03Z".into(), stored: false };
         assert_eq!(check_launch(&conn, &p, "c-model", Some(&fresh)).unwrap(), None);
         let e = check_launch(&conn, &p, "a-model", Some(&fresh)).unwrap_err().to_string();
         assert!(e.contains("read at 2026-10-19T01:02:03Z"), "{e}");
-        // other harnesses: nothing to check
         assert_eq!(check_launch(&conn, &profile("codex-a", "codex"), "haiku", None).unwrap(), None);
     }
 
@@ -598,14 +501,12 @@ mod tests {
         assert!(e.contains("still use: haiku, sonnet, opus;"), "{e}");
         assert!(e.contains("thoth profile forget-model claude-b Fable"), "{e}");
         assert_eq!(check_launch(&conn, &p, "sonnet", None).unwrap(), None);
-        // the plan changed: the record no longer applies
         global::set_profile_plan(&conn, "claude-b", "max", "2026-10-19T00:00:02Z").unwrap();
         assert_eq!(check_launch(&conn, &p, "fable", None).unwrap(), None);
         global::set_profile_plan(&conn, "claude-b", "pro", "2026-10-19T00:00:03Z").unwrap();
         assert!(check_launch(&conn, &p, "fable", None).is_err());
         forget(&conn, "claude-b", "FABLE").unwrap();
         assert_eq!(check_launch(&conn, &p, "fable", None).unwrap(), None);
-        // what `profile forget-model` wrote: one event, the model as given
         let events = global::list_quota_events(&conn, "claude-b").unwrap();
         let forgotten: Vec<&QuotaEvent> = events.iter().filter(|e| e.kind == KIND_MODEL_FORGOTTEN).collect();
         assert_eq!(forgotten.len(), 1, "{events:?}");
@@ -630,8 +531,6 @@ mod tests {
         }).to_string()).unwrap();
         let c = codex_cache(dir.path()).unwrap();
         assert_eq!(slugs(&c.models), "gpt-5.6-luna, late");
-        // the real file's shape: already UTC; re-formatted, so the trailing
-        // zeros of the fraction go
         assert_eq!(c.seen_at.as_deref(), Some("2026-10-16T07:15:39.2448658Z"));
         std::fs::write(dir.path().join("models_cache.json"), serde_json::json!({
             "fetched_at": "yesterday", "models": []
@@ -645,8 +544,6 @@ mod tests {
         assert_eq!(codex_cache(dir.path()), None);
     }
 
-    /// AC2 (review 1): a `fetched_at` with a non-zero offset is the same
-    /// instant in UTC, not the offset form codex wrote.
     #[test]
     fn codex_cache_reports_fetched_at_in_utc_whatever_offset_it_was_written_in() {
         let dir = tempfile::tempdir().unwrap();

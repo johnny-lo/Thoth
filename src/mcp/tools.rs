@@ -192,7 +192,7 @@ pub static TOOLS: &[Tool] = &[
     },
     Tool {
         name: "thoth_review_confirm",
-        description: "Start the confirmer of the task's pending fix (an edit review's applied fix, verified first with thoth_verify_start on the edit review's run) and immediately return its run id. The confirmer only confirms the fix: ok or revise for each edit, no new review. APPROVE with a green verify passes the task on the fix branch (thoth_review_show's merge_branch); anything else rejects it, to be redone from the original candidate. Give profile, model and effort every time; the edit review's own model at its own effort is refused. Block on it with thoth_wait (run).",
+        description: "Start the confirmer of the task's pending fix (an edit review's applied fix, verified first with thoth_verify_start on the edit review's run) and return its run id. It answers ok or revise per edit, no new review. APPROVE with a verify green or red only with failures the base has too passes the task on the fix branch (thoth_review_show's merge_branch); anything else rejects it, to be redone from the original candidate. Give profile, model and effort every time; the edit review's own model at its own effort is refused. Block on it with thoth_wait (run).",
         read_only: false,
         params: &[
             p!("task", S, true),
@@ -334,7 +334,6 @@ pub static TOOLS: &[Tool] = &[
         params: &[REPO],
         command: &["config", "list"],
     },
-    // Before thoth_guide, which tests/guide.rs pins as the last tool.
     Tool {
         name: "thoth_doctor",
         description: "Read-only health check: state directory, the three CLIs, profile logins, this repository's init and approved checks, config.json, and the installed Claude Code plugin's version.",
@@ -365,12 +364,14 @@ pub static TOOLS: &[Tool] = &[
     },
     Tool {
         name: "thoth_pipeline_start",
-        description: "Run a code task (queued, in_review, reject, unverified, interrupted or failed) to a short conclusion in the background: dispatch, wait, protected gate, verify, review. implementers and reviewers are your ordered PROFILE:MODEL[:EFFORT] lists, walked forward, never ranked or reordered; one left out uses your stored default at low or normal risk. A REJECT is reworked on the next implementer, a quota/auth stop hands over, a crash resumes once, a timeout retries once at double. quota_threshold skips an entry whose quota window is that percent used; fold_on_reject lets important/high rework append the findings to the spec. reason goes with every launch. Returns at once; follow it with thoth_pipeline_show. Never approves protected changes or cancels a worker.",
+        description: "Run a code task (queued, in_review, reject, unverified, interrupted, failed) in the background: dispatch, wait, protected gate, verify, review. Lists: ordered PROFILE:MODEL[:EFFORT]; implementers/reviewers left out use your stored default at low/normal risk. Before an unapproved important/high task's first dispatch: spec review --edit (spec_reviewers), confirm (spec_authors). REJECT reworks; quota/auth hands over. quota_threshold: skip at that % used; fold_on_reject folds findings into the spec. Returns at once. Approves only tests protected_changes_allowed lists; never cancels a worker.",
         read_only: false,
         params: &[
             p!("task", S, true),
             p!("implementers", A, false),
             p!("reviewers", A, false),
+            p!("spec_reviewers", A, false),
+            p!("spec_authors", A, false),
             p!("reason", S, true),
             p!("quota_threshold", I, false),
             p!("fold_on_reject", B, false),
@@ -399,7 +400,7 @@ pub static TOOLS: &[Tool] = &[
     },
     Tool {
         name: "thoth_pipeline_new",
-        description: "Create a code task from spec or file (one of them) and start its pipeline in one call. A spec with a lint error creates nothing; a list left out uses the stored default at low or normal risk; an important or high risk spec is refused with the heavy-path commands. Returns at once: follow it with thoth_pipeline_show (wait_seconds).",
+        description: "Create a code task from spec or file (one) and start its pipeline. A lint error creates nothing; a list left out uses the stored default at low/normal risk. Important/high needs spec_reviewers, implementers and reviewers, else it is refused with the heavy-path commands. Returns at once.",
         read_only: false,
         params: &[
             p!("spec", O, false),
@@ -408,6 +409,8 @@ pub static TOOLS: &[Tool] = &[
             p!("base", S, false),
             p!("implementers", A, false),
             p!("reviewers", A, false),
+            p!("spec_reviewers", A, false),
+            p!("spec_authors", A, false),
             p!("reason", S, true),
             p!("quota_threshold", I, false),
             p!("fold_on_reject", B, false),
@@ -498,8 +501,6 @@ mod tests {
                     .collect()
             );
         }
-        // The known booleans and string arrays, found by tool and parameter
-        // name, are typed as such; a new one does not change the check.
         for known in [
             ("thoth_verify_start", "at_base"),
             ("thoth_verify_start", "dry_run"),

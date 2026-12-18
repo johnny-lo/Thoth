@@ -1,18 +1,3 @@
-//! `thoth setup` (setup scope SETUP-3): doctor's checks in order, asking one
-//! question before each change.
-//!
-//! Every step calls the same item function `thoth doctor` uses, prints it,
-//! asks when something can be done here, does it, then calls the item
-//! function again and prints its detail as a result line. Nothing already
-//! fine is asked about again, so running it twice is safe. It never installs
-//! claude, codex or agy and never reads credentials: logins go through
-//! `profile login`, login status through `profile::probe_auth_profile`.
-//!
-//! Only a person at a terminal may run it: it refuses inside a run
-//! (`THOTH_RUN_ID`) and without a terminal on stdin and stdout, before
-//! anything is opened, created or started. A Y typed here is the human's
-//! approval of the checks it lists.
-
 use crate::adapter::{antigravity, HARNESS_CLAUDE_CODE, HARNESS_CODEX};
 use crate::checks::{self, Check};
 use crate::commands::checks::{add_check, approve_checks, AddArgs};
@@ -36,16 +21,12 @@ use std::path::{Path, PathBuf};
 
 const PLUGIN_ID: &str = "thoth@thoth";
 
-/// The three CLIs, with the harness each one's profiles use and the name the
-/// "add an account" question shows.
 const HARNESSES: [(Cli, &str, &str); 3] = [
     (Cli::Claude, HARNESS_CLAUDE_CODE, "Claude"),
     (Cli::Codex, HARNESS_CODEX, "Codex"),
     (Cli::Agy, antigravity::HARNESS_NAME, "agy"),
 ];
 
-/// One answer: blanks around it and letter case ignored; empty is the
-/// default, `y`/`yes` yes, anything else no. `None` (end of input) is no.
 pub(crate) fn parse_answer(line: Option<&str>, default_yes: bool) -> bool {
     let Some(line) = line else {
         return false;
@@ -57,8 +38,6 @@ pub(crate) fn parse_answer(line: Option<&str>, default_yes: bool) -> bool {
     }
 }
 
-/// The checks a project of a known kind usually has, Rust, Node, Python in
-/// that order.
 pub(crate) fn detect_project_checks(root: &Path) -> Vec<(String, String)> {
     let file = |name: &str| root.join(name).is_file();
     let mut out = Vec::new();
@@ -75,8 +54,6 @@ pub(crate) fn detect_project_checks(root: &Path) -> Vec<(String, String)> {
     out
 }
 
-/// The screen: the language and shell, the questions asked so far, and the
-/// last status of every item.
 struct Session {
     c: Ctx,
     eof: bool,
@@ -96,7 +73,6 @@ impl Session {
         self.last.insert(item.id.clone(), item.status);
     }
 
-    /// The item again after a change, as one indented result line.
     fn result(&mut self, item: &Item) {
         println!("    {} {}", item.status.mark(), item.detail.local);
         self.last.insert(item.id.clone(), item.status);
@@ -110,8 +86,6 @@ impl Session {
         println!("  → {text}");
     }
 
-    /// Asks one question; after the end of input every later question is
-    /// shown and counted as no without reading.
     fn ask(&mut self, question: &str, default_yes: bool) -> bool {
         let tag = self.t(if default_yes { "setup.yn" } else { "setup.ny" }, &[]);
         print!("  → {question} {tag} ");
@@ -132,7 +106,6 @@ impl Session {
     }
 }
 
-/// The one way setup refuses: an error on stderr, nothing on stdout, exit 1.
 fn refuse(lang: Lang, key: &str, args: &[&str]) -> Result<i32> {
     output::emit_err(false, &lang::fill(lang::text(lang, key), args));
     Ok(1)
@@ -141,7 +114,6 @@ fn refuse(lang: Lang, key: &str, args: &[&str]) -> Result<i32> {
 pub fn run(cwd: &Path, shell_flag: Option<&str>) -> Result<i32> {
     let lang = Lang::from_env();
 
-    // Two gates, before any database, directory or child process.
     if std::env::var_os("THOTH_RUN_ID").is_some() {
         return refuse(lang, "setup.refuse.in_run", &[]);
     }
@@ -162,8 +134,6 @@ pub fn run(cwd: &Path, shell_flag: Option<&str>) -> Result<i32> {
     };
     let mut s = Session { c: Ctx { lang, shell }, eof: false, last: BTreeMap::new(), plugin_changed: false };
 
-    // The state directory: the old-directory cases stop here, since every
-    // other command would refuse.
     let probe = config::probe_state_dir()?;
     let item = state_dir_item(&s.c, &probe);
     s.show(&item);
@@ -193,8 +163,6 @@ pub fn run(cwd: &Path, shell_flag: Option<&str>) -> Result<i32> {
     Ok(if fails == 0 { 0 } else { 1 })
 }
 
-/// The three CLIs, printed only (setup installs none of them); returns the
-/// harnesses whose CLI is ok.
 fn step_clis(s: &mut Session, paths: &Paths) -> Vec<&'static str> {
     let profiles = read_profiles(paths);
     let mut ok = Vec::new();
@@ -208,7 +176,6 @@ fn step_clis(s: &mut Session, paths: &Paths) -> Vec<&'static str> {
     ok
 }
 
-/// `profiles_item` without its "log in to one" fix: setup asks instead.
 fn profiles_without_fix(s: &Session, profiles: &Profiles) -> Item {
     let mut item = profiles_item(&s.c, profiles);
     if item.status == Status::Fail {
@@ -217,8 +184,6 @@ fn profiles_without_fix(s: &Session, profiles: &Profiles) -> Item {
     item
 }
 
-/// Runs `profile login` until it logs in, the user stops retrying, or it
-/// fails outright; true once logged in.
 fn login_loop(s: &mut Session, paths: &Paths, id: Option<&str>, harness: Option<&str>) -> bool {
     loop {
         let args = LoginArgs { id, harness, provider: None, label: None, json: false };
@@ -248,7 +213,6 @@ fn step_accounts(s: &mut Session, paths: &Paths, cli_ok: &[&str]) {
         Profiles::Listed(list) => list.clone(),
     };
 
-    // Registered profiles: offer a login for an active one that is logged out.
     let labels = plan_label::read_only_labels(paths);
     let logins = crate::login_name::read_only_names(paths);
     let label_of = |labels: &std::collections::HashMap<String, String>, id: &str| labels.get(id).cloned();
@@ -268,7 +232,6 @@ fn step_accounts(s: &mut Session, paths: &Paths, cli_ok: &[&str]) {
             continue;
         }
         login_loop(s, paths, Some(&p.profile_id), None);
-        // Re-read after the login, which may have stored the tier.
         let fresh = plan_label::read_only_labels(paths);
         let fresh_logins = crate::login_name::read_only_names(paths);
         let again = profile_item(
@@ -280,7 +243,6 @@ fn step_accounts(s: &mut Session, paths: &Paths, cli_ok: &[&str]) {
         s.result(&again);
     }
 
-    // A CLI that works but has no account at all.
     for (_, harness, name) in HARNESSES {
         if !cli_ok.contains(&harness) || list.iter().any(|p| p.harness == harness) {
             continue;
@@ -315,8 +277,6 @@ fn step_accounts(s: &mut Session, paths: &Paths, cli_ok: &[&str]) {
     s.result(&item);
 }
 
-/// This repository; offers `thoth init` when it is not registered. Returns
-/// what the last `repo` item found and the repository root.
 fn step_repo(s: &mut Session, paths: &Paths, cwd: &Path) -> (RepoState, Option<PathBuf>) {
     let (item, state) = repo_item(&s.c, paths, cwd);
     s.show(&item);
@@ -337,7 +297,6 @@ fn step_repo(s: &mut Session, paths: &Paths, cwd: &Path) -> (RepoState, Option<P
     (state, root)
 }
 
-/// A check as `fingerprint` sees it, for a command not in the catalogue.
 fn probe_check(id: &str, cmd: &str) -> Check {
     Check {
         check_id: id.to_string(),
@@ -355,8 +314,6 @@ fn probe_check(id: &str, cmd: &str) -> Check {
     }
 }
 
-/// True when `checks_actions` is about to propose at least one check: a
-/// detected one that is not in the catalogue yet and whose program is on PATH.
 fn will_propose_checks(root: &Path, state_db: &Path) -> bool {
     let Ok(catalogue) = open_read_only(state_db).and_then(|conn| checks::list_checks(&conn)) else {
         return false;
@@ -373,8 +330,6 @@ fn step_checks(s: &mut Session, paths: &Paths, cwd: &Path, state: &RepoState) {
         s.show(&item);
         return;
     };
-    // With an empty catalogue the only fix is doctor's "add a check" hint;
-    // the proposal below says it better, so do not print both.
     if item.data["total"] == serde_json::json!(0) && will_propose_checks(root, state_db) {
         item.fix = None;
     }
@@ -395,13 +350,10 @@ fn step_checks(s: &mut Session, paths: &Paths, cwd: &Path, state: &RepoState) {
     }
 }
 
-/// Proposing detected checks, then approving pending or stale ones. True
-/// when something was done (or tried), so the result line is worth printing.
 fn checks_actions(s: &mut Session, paths: &Paths, cwd: &Path, root: &Path, state_db: &Path) -> Result<bool> {
     let mut acted = false;
     let catalogue = open_read_only(state_db).and_then(|conn| checks::list_checks(&conn))?;
 
-    // Detected checks not in the catalogue whose program is on PATH.
     let mut proposals = Vec::new();
     for (id, cmd) in detect_project_checks(root) {
         if catalogue.iter().any(|c| c.check_id == id || c.cmd == cmd) {
@@ -429,16 +381,13 @@ fn checks_actions(s: &mut Session, paths: &Paths, cwd: &Path, root: &Path, state
         }
     }
 
-    // Pending or stale checks: list them, then ask for the approval.
     let conn = open_read_only(state_db)?;
     let catalogue = checks::list_checks(&conn)?;
-    // Where `Paths::blobs_dir` keeps the approved copies of package files.
     let blobs_dir = state_db.parent().map(|d| d.join("blobs")).unwrap_or_default();
     let mut waiting = Vec::new();
     for c in catalogue {
         let fp = checks::fingerprint(&c, root)?;
         let all = checks::approvals(&conn, &c.check_id)?;
-        // The same judgement as `checks list`, `verify` and `doctor`.
         let (status, changed) = match all.first() {
             Some(newest) if c.approved_at.is_some() => {
                 match checks::match_approval(&c, &all, &fp, root, &blobs_dir, true) {
@@ -481,8 +430,6 @@ fn checks_actions(s: &mut Session, paths: &Paths, cwd: &Path, root: &Path, state
     }
     let listed: Vec<(String, String)> =
         waiting.iter().map(|(c, fp, _, _)| (c.check_id.clone(), fp.hex.clone())).collect();
-    // THOTH_LOGIN_SKIP_TTY_CHECK lets setup run without a terminal; then the
-    // approval is not a person's at a terminal, and says so.
     let (approved_by, reason) = if profile_login::stdio_is_terminal() {
         (crate::commands::checks::HUMAN_TERMINAL, None)
     } else {
@@ -526,8 +473,6 @@ fn step_live_quota(s: &mut Session, paths: &Paths) {
     }
 }
 
-/// Runs one `claude plugin …` command; `Err` carries the first line of its
-/// error output.
 fn claude_plugin(args: &[&str]) -> std::result::Result<(), String> {
     match run_cli(&config::claude_bin(), args) {
         Err(e) => Err(e),
@@ -543,7 +488,6 @@ fn claude_plugin(args: &[&str]) -> std::result::Result<(), String> {
     }
 }
 
-/// A failed plugin command: a ✗ result line, then the commands to run by hand.
 fn plugin_failed(s: &mut Session, failed: &str, why: &str, by_hand: &[String]) {
     s.result_line(Status::Fail, &s.t("setup.plugin.failed", &[failed, why]));
     for cmd in by_hand {
@@ -567,7 +511,6 @@ fn step_plugin(s: &mut Session, repo_root: Option<&Path>) {
         let source = plugin_marketplace_source(repo_root);
         let add = super::doctor::marketplace_add_command_for(s.c.shell, &source);
         let install = format!("claude plugin install {PLUGIN_ID}");
-        // The marketplace may already be there; only the install decides.
         let _ = claude_plugin(&["plugin", "marketplace", "add", &source]);
         match claude_plugin(&["plugin", "install", PLUGIN_ID]) {
             Ok(()) => s.plugin_changed = true,
@@ -616,7 +559,6 @@ fn step_plugin(s: &mut Session, repo_root: Option<&Path>) {
     }
 }
 
-/// Every message key setup uses, for the table test.
 #[cfg(test)]
 const KEYS: [&str; 28] = [
     "setup.refuse.in_run",
@@ -703,7 +645,6 @@ mod tests {
             assert_eq!(ids(detect_project_checks(&d)), ["pytest=pytest"], "{py}");
             std::fs::remove_file(d.join(py)).unwrap();
         }
-        // A directory with the name is not a project file.
         std::fs::create_dir(d.join("Cargo.toml")).unwrap();
         assert!(detect_project_checks(&d).is_empty());
         let _ = std::fs::remove_dir_all(&d);

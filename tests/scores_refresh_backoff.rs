@@ -1,9 +1,3 @@
-//! SMALL-11 (6): after the automatic score refresh of a source fails, the
-//! next hour of `models`, `report` and `recommend` calls does not try that
-//! source again and prints no new warning. `models --refresh` still fetches
-//! every source, and its success ends that source's back-off.
-//! Every URL is a `file://` path; no test reaches the network.
-
 mod common;
 
 use common::Fixture;
@@ -25,8 +19,6 @@ fn setup() -> Fixture {
     f
 }
 
-/// On Windows the canonical path starts with the verbatim prefix `\\?\`,
-/// which is not part of a file URL: it is stripped before the URL is built.
 fn file_url(path: &Path) -> String {
     let canon = fs::canonicalize(path).unwrap();
     let shown = canon.to_string_lossy();
@@ -37,7 +29,6 @@ fn file_url(path: &Path) -> String {
     format!("file:///{}", shown.trim_start_matches('/'))
 }
 
-/// A `file://` URL that serves the AI Stupid Level fixture.
 fn serving(f: &Fixture) -> String {
     let file = f.home_path().join("asl-fixture.json");
     fs::write(&file, r#"{"success":true,"data":[]}"#).unwrap();
@@ -48,7 +39,6 @@ fn missing(f: &Fixture) -> String {
     format!("file:///{}", f.home_path().join("nothing-here.json").to_string_lossy().replace('\\', "/").trim_start_matches('/'))
 }
 
-/// `thoth ARGS --json` with the extra environment; panics unless it exits 0.
 fn run(f: &Fixture, args: &[&str], env: &[(&str, &str)]) -> (Value, String) {
     let mut c = f.cmd();
     c.args(args).arg("--json");
@@ -97,7 +87,6 @@ fn a_failed_source_is_left_alone_and_silent_for_the_hour_until_the_test_seam_sho
     let (failed_at, retry_after) = (instant(&auto["backed_off"][0]["failed_at"]), instant(&auto["backed_off"][0]["retry_after"]));
     assert_eq!((retry_after - failed_at).whole_seconds(), 3600, "{v}");
     assert_eq!(warnings(&stderr), 0, "{stderr}");
-    // the cache is as it was: still none, so its age is not hidden
     let arena = &v["external"]["agent_arena"]["cache"];
     assert_eq!(arena["present"], false, "{v}");
     assert_eq!(arena["fetched_at"], Value::Null, "{v}");
@@ -111,7 +100,6 @@ fn a_failed_source_is_left_alone_and_silent_for_the_hour_until_the_test_seam_sho
     assert_eq!(auto["failed"][0]["source"], ARENA, "{v}");
     assert_eq!(warnings(&stderr), 1, "{stderr}");
 
-    // the new failure starts a new back-off
     let (v, stderr) = run(&f, &["models"], &[]);
     let auto = &v["auto_refresh"];
     assert_eq!(auto["attempted"], serde_json::json!([]), "{v}");
@@ -127,11 +115,9 @@ fn a_keyed_source_backs_off_on_its_own_and_a_manual_refresh_fetches_it_anyway() 
     let good = serving(&f);
     let gone = missing(&f);
 
-    // Agent Arena fails first (no key for the other source yet)
     let (v, _) = run(&f, &["models"], &[]);
     assert_eq!(v["auto_refresh"]["failed"][0]["source"], ARENA, "{v}");
 
-    // AI Stupid Level fails by itself; Agent Arena is held
     let (v, stderr) = run(&f, &["models"], &[key[0], ("THOTH_SCORES_URL", &gone)]);
     let auto = &v["auto_refresh"];
     assert_eq!(names(&auto["attempted"]), vec![ASL], "{v}");
@@ -141,7 +127,6 @@ fn a_keyed_source_backs_off_on_its_own_and_a_manual_refresh_fetches_it_anyway() 
     assert_eq!(warnings(&stderr), 1, "{stderr}");
     assert!(stderr.contains(ASL) && !stderr.contains(ARENA), "{stderr}");
 
-    // the source now answers, but its hour is not over: both are held
     let (v, stderr) = run(&f, &["models"], &[key[0], ("THOTH_SCORES_URL", &good)]);
     let auto = &v["auto_refresh"];
     assert_eq!(auto["attempted"], serde_json::json!([]), "{v}");
@@ -149,12 +134,9 @@ fn a_keyed_source_backs_off_on_its_own_and_a_manual_refresh_fetches_it_anyway() 
     assert_eq!(warnings(&stderr), 0, "{stderr}");
     assert_eq!(v["cache"]["present"], false, "{v}");
 
-    // models --refresh fetches every source during the hour ...
     let (v, _) = run(&f, &["models", "--refresh"], &[key[0], ("THOTH_SCORES_URL", &good)]);
     assert_eq!(v["cache"]["refreshed"], true, "{v}");
     assert_eq!(v["cache"]["present"], true, "{v}");
-    // ... and its success ends that source's back-off, not Agent Arena's
-    // (its fetch failed again)
     let (v, stderr) = run(&f, &["models"], &[key[0], ("THOTH_SCORES_URL", &good)]);
     let auto = &v["auto_refresh"];
     assert_eq!(backed_off(auto), vec![ARENA], "{v}");
@@ -177,15 +159,12 @@ fn recommend_shows_the_back_off_and_recommend_and_report_stay_silent() {
     assert!(refresh["backed_off"][0]["retry_after"].is_string(), "{v}");
     assert_eq!(warnings(&stderr), 0, "{stderr}");
 
-    // `report --json` has no score_refresh key; the back-off shows as silence
     let (_, stderr) = run(&f, &["report"], &[]);
     assert_eq!(warnings(&stderr), 0, "{stderr}");
 }
 
-// SMALL-12 (3): `report --json` says only where the page was written; the
-// back-off shows in models' auto_refresh and recommend's score_refresh.
 #[test]
-fn report_json_has_only_path_and_generated_at_during_a_back_off() {
+fn report_json_keeps_its_standard_fields_during_a_back_off() {
     let f = setup();
     let (v, _) = run(&f, &["models"], &[]);
     assert_eq!(v["auto_refresh"]["failed"][0]["source"], ARENA, "{v}");
@@ -193,7 +172,17 @@ fn report_json_has_only_path_and_generated_at_during_a_back_off() {
     let (v, stderr) = run(&f, &["report"], &[]);
     let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(|k| k.as_str()).collect();
     keys.sort_unstable();
-    assert_eq!(keys, vec!["generated_at", "path"], "{v}");
+    assert_eq!(
+        keys,
+        [
+            "finished_tasks",
+            "generated_at",
+            "headline",
+            "next_commands",
+            "path"
+        ],
+        "{v}"
+    );
     assert_eq!(warnings(&stderr), 0, "{stderr}");
 
     let (v, _) = run(&f, &["models"], &[]);

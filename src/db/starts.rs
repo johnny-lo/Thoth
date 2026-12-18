@@ -1,34 +1,7 @@
-//! CANCEL-1: the recorded starts (`process::start`) of the processes thoth
-//! records: a run's runner and worker, a pipeline's background process.
-//!
-//! Three nullable text columns: `runs.runner_start`, `runs.worker_start` and
-//! `pipelines.pipeline_start`, added when missing every time the state
-//! database is opened (`ensure_columns`, the way `checks.scope` is), so a
-//! database written before CANCEL-1 reads as having no start and an older
-//! thoth still reads one this version wrote. The `pipelines` table, which
-//! is created only when a first pipeline starts, gets its column when it is
-//! created.
-//!
-//! Every pid is written together with its start in one statement, so a pid
-//! is never stored beside another process's start; a start that could not be
-//! read is written as NULL, which also clears whatever an earlier process of
-//! the same run or pipeline left there.
-//!
-//! A reader that may see a database no thoth of this version has opened for
-//! writing yet (`profile usage`, `recommend` and the live quota refresh
-//! open every registered repository read-only; the pipeline ownership gate
-//! too) reads a missing column as no start, instead of failing.
-//!
-//! The run record every command reads (`state::Run`) does not carry the
-//! starts: they are read and written on their own, here.
-
 use super::migrations::{add_column_if_missing, column_exists};
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
 
-/// Adds the start columns when missing: the two of `runs`, and the one of
-/// `pipelines` when that table exists. Called on every open of a state
-/// database (`migrations::migrate_state`).
 pub fn ensure_columns(conn: &Connection) -> Result<()> {
     add_text_column(conn, "runs", "runner_start")?;
     add_text_column(conn, "runs", "worker_start")?;
@@ -38,15 +11,10 @@ pub fn ensure_columns(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Adds `pipelines.pipeline_start` when missing (`pipelines::ensure_table`).
 pub fn ensure_pipeline_column(conn: &Connection) -> Result<()> {
     add_text_column(conn, "pipelines", "pipeline_start")
 }
 
-/// A nullable text column, added when missing. Two thoth processes opening
-/// the same database for the first time after an upgrade can both find it
-/// missing; the one whose ALTER comes second fails with a duplicate column,
-/// which is fine as long as the column is there now.
 fn add_text_column(conn: &Connection, table: &str, column: &str) -> Result<()> {
     match add_column_if_missing(conn, table, column, "TEXT") {
         Ok(_) => Ok(()),
@@ -55,13 +23,10 @@ fn add_text_column(conn: &Connection, table: &str, column: &str) -> Result<()> {
     }
 }
 
-/// `column` itself when `table` has it, else `NULL`, for a SELECT list.
-fn column_or_null(conn: &Connection, table: &str, column: &'static str) -> Result<&'static str> {
+pub(super) fn column_or_null(conn: &Connection, table: &str, column: &'static str) -> Result<&'static str> {
     Ok(if column_exists(conn, table, column)? { column } else { "NULL" })
 }
 
-/// Records the runner of `run_id` (dispatch, resume, review start, spec
-/// review start), its pid and its start in one write.
 pub fn set_runner_pid(conn: &Connection, run_id: &str, pid: i64, start: Option<&str>) -> Result<()> {
     conn.execute(
         "UPDATE runs SET runner_pid = ?2, runner_start = ?3 WHERE run_id = ?1",
@@ -70,9 +35,6 @@ pub fn set_runner_pid(conn: &Connection, run_id: &str, pid: i64, start: Option<&
     Ok(())
 }
 
-/// `state::mark_run_started` with the worker's start written in the same
-/// statement: the runner claims a `queued` run. `false` - and nothing
-/// written - when the row was not `queued`.
 pub fn mark_run_started(
     conn: &Connection,
     run_id: &str,
@@ -88,9 +50,6 @@ pub fn mark_run_started(
     Ok(rows == 1)
 }
 
-/// `state::set_worker_pid` with the worker's start: the runner relaunched
-/// the harness inside the same run (a transient retry, agy's relaunch
-/// without an effort).
 pub fn set_worker_pid(conn: &Connection, run_id: &str, worker_pid: i64, worker_start: Option<&str>) -> Result<()> {
     conn.execute(
         "UPDATE runs SET worker_pid = ?2, worker_start = ?3 WHERE run_id = ?1",
@@ -99,7 +58,6 @@ pub fn set_worker_pid(conn: &Connection, run_id: &str, worker_pid: i64, worker_s
     Ok(())
 }
 
-/// A run's recorded processes, each pid with the start recorded beside it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunProcesses {
     pub runner_pid: Option<i64>,
@@ -108,8 +66,6 @@ pub struct RunProcesses {
     pub worker_start: Option<String>,
 }
 
-/// The run's pids and starts, read together; `None` when there is no such
-/// run. A missing column reads as no start.
 pub fn run_processes(conn: &Connection, run_id: &str) -> Result<Option<RunProcesses>> {
     let runner = column_or_null(conn, "runs", "runner_start")?;
     let worker = column_or_null(conn, "runs", "worker_start")?;
@@ -129,13 +85,8 @@ pub fn run_processes(conn: &Connection, run_id: &str) -> Result<Option<RunProces
         .optional()?)
 }
 
-/// One queued or running run of a profile, for the live-run counts: its
-/// status, heartbeat, runner pid and the runner's recorded start.
 pub type LiveRun = (String, Option<String>, Option<i64>, Option<String>);
 
-/// Every queued or running run of `profile`. A missing column reads as no
-/// start: the connection may be read-only on a database no thoth of this
-/// version has opened for writing yet.
 pub fn queued_or_running_of(conn: &Connection, profile: &str) -> Result<Vec<LiveRun>> {
     let start = column_or_null(conn, "runs", "runner_start")?;
     let mut stmt = conn.prepare(&format!(
@@ -148,9 +99,6 @@ pub fn queued_or_running_of(conn: &Connection, profile: &str) -> Result<Vec<Live
     Ok(rows)
 }
 
-/// Records the process that runs pipeline `id` (`pipeline start` or
-/// `pipeline new`, and again the background process itself), its pid and
-/// its start in one write.
 pub fn set_pipeline_pid(conn: &Connection, pid: i64, start: Option<&str>, id: &str) -> Result<()> {
     conn.execute(
         "UPDATE pipelines SET pipeline_pid = ?1, pipeline_start = ?2 WHERE pipeline_id = ?3",
@@ -159,9 +107,6 @@ pub fn set_pipeline_pid(conn: &Connection, pid: i64, start: Option<&str>, id: &s
     Ok(())
 }
 
-/// The start recorded beside pipeline `id`'s pid; `None` when there is
-/// none, no such pipeline, or no such column (a `pipelines` table no thoth
-/// of this version has opened for writing).
 pub fn pipeline_start(conn: &Connection, id: &str) -> Result<Option<String>> {
     if !column_exists(conn, "pipelines", "pipeline_start")? {
         return Ok(None);
@@ -178,11 +123,6 @@ pub fn pipeline_start(conn: &Connection, id: &str) -> Result<Option<String>> {
 mod tests {
     use super::*;
 
-    /// SMALL-20 T4 (b): a runs table written before CANCEL-1 (no
-    /// `runner_start`), as a read-only reader may see it, reads its live runs
-    /// as having no start instead of failing. In memory, with only the
-    /// columns that reading needs: no CLI test can make such a database
-    /// without writing a database file.
     #[test]
     fn live_runs_of_a_runs_table_without_the_start_column_read_as_having_no_start() {
         let conn = Connection::open_in_memory().unwrap();

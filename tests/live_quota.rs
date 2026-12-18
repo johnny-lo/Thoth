@@ -1,9 +1,3 @@
-//! AG2: `profile usage --refresh` against fake-agy, the stored `live_quota`
-//! readings, quota decided per model group, and `recommend --model`.
-//! Each test is named after the acceptance criterion and case it covers
-//! (`ac4_c_...` is AC4 case (c)); `..._rule_...` tests cover a rule of that
-//! criterion that has no lettered case.
-
 mod common;
 
 use common::Fixture;
@@ -54,19 +48,16 @@ fn enable(f: &Fixture) {
     f.cmd().args(["config", "set", "live-quota", "on"]).assert().success();
 }
 
-/// Where fake-agy appends one JSON line per launch.
 fn args_log(f: &Fixture) -> PathBuf {
     f.home_path().join("agy-args.log")
 }
 
-/// A `thoth` command whose agy launches (if any) are recorded in `args_log`.
 fn thoth(f: &Fixture) -> assert_cmd::Command {
     let mut c = f.cmd();
     c.env("FAKE_AGY_ARGS_LOG", args_log(f));
     c
 }
 
-/// The agy launches fake-agy recorded; none when it never ran.
 fn launches(f: &Fixture) -> Vec<Value> {
     match fs::read_to_string(args_log(f)) {
         Ok(text) => text.lines().map(|l| serde_json::from_str(l).unwrap()).collect(),
@@ -74,25 +65,20 @@ fn launches(f: &Fixture) -> Vec<Value> {
     }
 }
 
-/// `profile usage --refresh --json` after `env` adjusts the command. It must
-/// exit 0: a failed refresh is reported in `refresh`, not as an error.
 fn refresh_json(f: &Fixture, env: impl FnOnce(&mut assert_cmd::Command)) -> Value {
     let mut c = thoth(f);
     env(&mut c);
     parse(&c.args(["profile", "usage", "--refresh", "--json"]).assert().code(0).get_output().stdout)
 }
 
-/// `profile usage [extra] --json`, without `--refresh`.
 fn usage_json(f: &Fixture, extra: &[&str]) -> Value {
     parse(&thoth(f).args(["profile", "usage"]).args(extra).arg("--json").assert().code(0).get_output().stdout)
 }
 
-/// `recommend --role implementer [extra] --json`.
 fn recommend_json(f: &Fixture, extra: &[&str]) -> Value {
     parse(&thoth(f).args(["recommend", "--role", "implementer"]).args(extra).arg("--json").assert().code(0).get_output().stdout)
 }
 
-/// The element of `list` whose `profile_id` is `id`.
 fn entry<'a>(list: &'a Value, id: &str) -> &'a Value {
     list.as_array()
         .unwrap()
@@ -101,7 +87,6 @@ fn entry<'a>(list: &'a Value, id: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no {id} in {list}"))
 }
 
-/// The window named `name` of profile `id` in a `profile usage --json` output.
 fn window<'a>(usage: &'a Value, id: &str, name: &str) -> &'a Value {
     entry(&usage["profiles"], id)["windows"]
         .as_array()
@@ -111,7 +96,6 @@ fn window<'a>(usage: &'a Value, id: &str, name: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no window {name} in {usage}"))
 }
 
-/// Whether one of the candidate's reasons contains every needle.
 fn has_reason(candidate: &Value, needles: &[&str]) -> bool {
     candidate["reasons"]
         .as_array()
@@ -127,7 +111,6 @@ fn live_quota_rows(f: &Fixture) -> i64 {
         .unwrap()
 }
 
-/// The (ts, detail) of the newest `live_quota` row.
 fn newest_row(f: &Fixture) -> (String, String) {
     f.global_conn()
         .query_row(
@@ -138,7 +121,6 @@ fn newest_row(f: &Fixture) -> (String, String) {
         .unwrap()
 }
 
-/// One stored agy window, in the `live_quota` detail shape.
 fn stored_window(name: &str, used: f64, resets_at: Option<String>, group: &str, description: &str) -> Value {
     json!({"name": name, "used_percent": used, "resets_at": resets_at, "group": group,
         "group_description": description})
@@ -153,13 +135,10 @@ fn insert_detail(f: &Fixture, profile: &str, ts: &str, detail: &str) {
         .unwrap();
 }
 
-/// Writes one well-formed `live_quota` row straight into global.db.
 fn insert_reading(f: &Fixture, profile: &str, ts: &str, windows: Vec<Value>) {
     insert_detail(f, profile, ts, &json!({"source": "agy_usage", "windows": windows}).to_string());
 }
 
-/// AC5 (a)'s reading, observed a minute ago: the Gemini group at 25% and the
-/// Claude and GPT group at 98%, both resetting tomorrow.
 fn insert_gemini_25_other_98(f: &Fixture, profile: &str) {
     insert_reading(f, profile, &at(Duration::minutes(-1)), vec![
         stored_window("gemini-weekly", 25.0, Some(at(Duration::days(1))), GEMINI, GEMINI_DESCRIPTION),
@@ -167,8 +146,6 @@ fn insert_gemini_25_other_98(f: &Fixture, profile: &str) {
     ]);
 }
 
-/// A claude-code profile with one 51% `rate_limit_warning` from a minute ago,
-/// written the way tests/usage_recommend.rs writes them.
 fn add_claude_at_51(f: &Fixture, id: &str) {
     add_profile(f, id, "claude-code");
     let conn = f.state_conn();
@@ -190,8 +167,6 @@ fn add_claude_at_51(f: &Fixture, id: &str) {
     .unwrap();
 }
 
-/// A `/usage` answer shaped like fake-agy's built-in one, with the two
-/// remaining fractions chosen by the test.
 fn usage_answer(gemini_remaining: f64, other_remaining: f64) -> String {
     json!({"status": "SUCCESS", "num_turns": 0, "command": {"name": "usage", "data": {"groups": [
         {"name": GEMINI, "description": GEMINI_DESCRIPTION, "buckets": [{"id": "gemini-weekly",
@@ -202,14 +177,12 @@ fn usage_answer(gemini_remaining: f64, other_remaining: f64) -> String {
     .to_string()
 }
 
-/// A file for `FAKE_AGY_USAGE_FILE`.
 fn answer_file(f: &Fixture, text: &str) -> PathBuf {
     let path = f.home_path().join("answer.txt");
     fs::write(&path, text).unwrap();
     path
 }
 
-/// The one agy profile `agy-a` with live-quota on.
 fn agy_ready() -> Fixture {
     let f = setup();
     add_profile(&f, "agy-a", "antigravity");
@@ -217,8 +190,6 @@ fn agy_ready() -> Fixture {
     f
 }
 
-/// Asserts agy-a's refresh failed with every needle in its error, that the
-/// report still shows no reading for it, and that nothing was stored.
 fn assert_failed_without_reading(f: &Fixture, v: &Value, needles: &[&str]) {
     let refresh = entry(&v["refresh"], "agy-a");
     assert_eq!(refresh["status"], "failed", "{v}");
@@ -230,7 +201,6 @@ fn assert_failed_without_reading(f: &Fixture, v: &Value, needles: &[&str]) {
     assert_eq!(live_quota_rows(f), 0);
 }
 
-/// Runs fake-agy directly with `/usage`'s four arguments.
 fn run_fake_usage(env: &[(&str, &std::ffi::OsStr)]) -> std::process::Output {
     let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_fake-agy"));
     c.args(["-p", "/usage", "--output-format", "json"]);
@@ -239,8 +209,6 @@ fn run_fake_usage(env: &[(&str, &std::ffi::OsStr)]) -> std::process::Output {
     }
     c.output().unwrap()
 }
-
-// ---- AC1: the switch and the command surface ----
 
 #[test]
 fn ac1_a_run_id_is_refused_with_exit_1_before_launching() {
@@ -348,8 +316,6 @@ fn ac1_rule_human_output_adds_one_refresh_line_per_profile_after_the_report() {
     assert!(lines[..n - 2].iter().any(|l| l.starts_with("claude-a ")), "{text}");
 }
 
-// ---- AC2: asking agy, and every way it can fail ----
-
 #[test]
 fn ac2_success_runs_agy_with_exactly_the_four_arguments() {
     let f = agy_ready();
@@ -360,7 +326,6 @@ fn ac2_success_runs_agy_with_exactly_the_four_arguments() {
     assert_eq!(rows[0]["args"], json!(["-p", "/usage", "--output-format", "json"]));
     assert!(rows[0]["env"]["CLAUDE_CONFIG_DIR"].is_null(), "{}", rows[0]);
     assert!(rows[0]["env"]["CODEX_HOME"].is_null(), "{}", rows[0]);
-    // agy runs in the state directory, never in the user's repo.
     assert_eq!(
         fs::canonicalize(rows[0]["cwd"].as_str().unwrap()).unwrap(),
         fs::canonicalize(f.home_path()).unwrap()
@@ -381,8 +346,6 @@ fn ac2_1_missing_binary_reports_could_not_run_agy() {
 fn ac2_2_timeout_ends_agy_and_reports_timed_out() {
     let f = agy_ready();
     let marker = f.home_path().join("agy-finished.txt");
-    // Measured from just before agy can start (stricter than from the start
-    // of the test): fake-agy writes the marker 6 s after it starts.
     let started = Instant::now();
     let v = refresh_json(&f, |c| {
         c.env("FAKE_AGY_USAGE", "hang")
@@ -509,8 +472,6 @@ fn ac2_rule_profile_with_a_live_run_is_still_queried() {
     assert_eq!(entry(&v["profiles"], "agy-a")["live_runs"], 1, "{v}");
     assert_eq!(launches(&f).len(), 1);
 }
-
-// ---- AC4: storing a reading and reading it back ----
 
 #[test]
 fn ac4_a_refresh_stores_one_row_with_only_source_and_windows() {
@@ -654,8 +615,6 @@ fn ac4_rule_codex_windows_and_extra_buckets_have_no_group() {
     assert_eq!(profile["quota_group"], Value::Null, "{v}");
 }
 
-// ---- AC5: quota decided per model group ----
-
 #[test]
 fn ac5_a_without_a_model_the_best_group_decides() {
     let f = setup();
@@ -689,7 +648,6 @@ fn ac5_b_every_group_exhausted_makes_the_profile_exhausted() {
     let candidate = entry(&recommend_json(&f, &[])["candidates"], "agy-a").clone();
     assert_eq!(candidate["eligible"], false, "{candidate}");
     assert_eq!(candidate["quota_state"], "exhausted");
-    // When every group is exhausted the first one is reported.
     assert_eq!(candidate["quota_group"], GEMINI);
 }
 
@@ -739,7 +697,6 @@ fn ac5_e_an_ungrouped_claude_profile_is_unchanged() {
 fn ac5_rule_a_tie_goes_to_the_group_agy_listed_first() {
     let f = setup();
     add_profile(&f, "agy-a", "antigravity");
-    // Gemini is listed first although "Claude and GPT models" sorts first.
     insert_reading(&f, "agy-a", &at(Duration::minutes(-1)), vec![
         stored_window("gemini-weekly", 30.0, Some(at(Duration::days(1))), GEMINI, GEMINI_DESCRIPTION),
         stored_window("3p-weekly", 30.0, Some(at(Duration::days(1))), OTHER, OTHER_DESCRIPTION),
@@ -747,8 +704,6 @@ fn ac5_rule_a_tie_goes_to_the_group_agy_listed_first() {
     let candidate = entry(&recommend_json(&f, &[])["candidates"], "agy-a").clone();
     assert_eq!(candidate["quota_group"], GEMINI, "{candidate}");
 }
-
-// ---- AC6: recommend --model ----
 
 #[test]
 fn ac6_a_model_in_the_exhausted_group_is_ineligible() {
@@ -818,8 +773,6 @@ fn ac6_rule_model_matching_two_groups_uses_the_best_group() {
     assert!(has_reason(candidate, &["matches more than one group"]), "{candidate}");
 }
 
-// ---- AC7: fake-agy's /usage mode, run directly ----
-
 #[test]
 fn ac7_default_usage_answer_has_two_groups() {
     let out = run_fake_usage(&[]);
@@ -857,8 +810,6 @@ fn ac7_rule_signed_out_mode_prints_please_sign_in_and_exits_0() {
     assert_eq!(out.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&out.stdout).contains("Please sign in"));
 }
-
-// ---- AC9 (2): agy's pipes are read while Thoth waits ----
 
 #[test]
 fn ac9_2_fake_noisy_mode_prints_200_kb_on_stderr_then_the_json() {

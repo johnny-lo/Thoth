@@ -1,53 +1,19 @@
-//! Protected files (P7-2).
-//!
-//! v6 §4: "修改測試讓它通過，是最經典的逃逸路徑". A worker that edits or deletes
-//! an existing test file, or a file an approved check reads, has changed what
-//! the check proves. Thoth does not judge whether the change weakened anything
-//! (that is the reviewer's job); it only works out *which* such files a diff
-//! touched, records them on the diff evidence, and shows them to the reviewer
-//! and the commander, who approves them with `checks approve --run`. LEAN-1:
-//! the worker no longer declares each one; a `protected_change` claim is
-//! optional and kept as written.
-//!
-//! The path rules are pure functions of a path and the repo's catalogue. The
-//! catalogue lives in `state.db` (the `checks` table and one `meta` row), where
-//! a worker cannot reach it.
-//!
-//! LEAN-1: an existing `.rs` file the path rules do not classify is also read,
-//! at the task's base and at the candidate, and its inline test region (see
-//! `inline_region_start`) compared; a changed or deleted region is kind
-//! `inline_test`. Only Rust, and only that syntax.
-//!
-//! SMALL-4: "existing" means existing at the task's base commit, not at the
-//! run's (a rework starts from the previous candidate), and a file whose
-//! content at the candidate equals its content at the integration tip (the
-//! main worktree's HEAD) came in through a merge and is not counted. See
-//! `attributed` and `evidence::record_diff_attributed`.
+mod inline_region;
 
 use crate::checks::Check;
 use anyhow::Result;
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
-/// The `meta` key holding the repo's extra patterns: a JSON array of strings,
-/// unique and sorted.
 pub const META_KEY: &str = "protected_patterns";
 
-/// The claim kind a worker may declare a protected change with. Optional
-/// since LEAN-1: the list is the diff evidence's, not the claims'.
 pub const CLAIM_KIND: &str = "protected_change";
 
-/// Why a path is protected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// A test file: a built-in rule or one of the repo's extra patterns.
     Test,
-    /// An input file of a check in the catalogue (approved or not).
     CheckInput,
-    /// A file named like a word of a check's command (AC9).
     CheckWord,
-    /// LEAN-1: an existing Rust source file whose inline test region was
-    /// changed or deleted (or could not be compared).
     InlineTest,
 }
 
@@ -62,16 +28,12 @@ impl Kind {
     }
 }
 
-/// Every kind this module writes.
 const KINDS: [Kind; 4] = [Kind::Test, Kind::CheckInput, Kind::CheckWord, Kind::InlineTest];
 
-/// Backslashes folded to `/`, everything lower-cased. Every comparison in this
-/// module is made on this form.
 pub fn normalize(path: &str) -> String {
     path.replace('\\', "/").to_lowercase()
 }
 
-/// The built-in test-file rules, on a normalized path.
 fn is_builtin_test(p: &str) -> bool {
     let mut segments: Vec<&str> = p.split('/').collect();
     let base = segments.pop().unwrap_or("");
@@ -88,13 +50,6 @@ fn is_builtin_test(p: &str) -> bool {
     base == "conftest.py" || base.starts_with("test_") || SUFFIXES.iter().any(|s| base.ends_with(s))
 }
 
-/// Validates one extra pattern and returns its stored (normalized) form, or
-/// says why it is not one of the three accepted shapes:
-///
-/// - `name/` - a path segment: any path one of whose segments is `name`;
-/// - no `/`, at most one `*` at the start or the end - the file name
-///   (`*.snap`, `golden_*`, or an exact name);
-/// - anything else - the whole normalized path, compared for equality.
 pub fn parse_pattern(raw: &str) -> std::result::Result<String, String> {
     let p = normalize(raw.trim());
     let stars = p.matches('*').count();
@@ -127,7 +82,6 @@ pub fn parse_pattern(raw: &str) -> std::result::Result<String, String> {
     Ok(p)
 }
 
-/// Whether a stored pattern (see `parse_pattern`) matches a normalized path.
 fn pattern_matches(pattern: &str, p: &str) -> bool {
     if let Some(segment) = pattern.strip_suffix('/') {
         return p.split('/').any(|s| s == segment);
@@ -145,17 +99,11 @@ fn pattern_matches(pattern: &str, p: &str) -> bool {
     p == pattern
 }
 
-/// A name's stem: its last path segment (`/` and `\` both separate), up to the
-/// first `.`, lower-cased. May be empty.
 fn stem_of(name: &str) -> String {
     let last = name.rsplit(['/', '\\']).next().unwrap_or(name);
     last.split('.').next().unwrap_or("").to_lowercase()
 }
 
-/// AC9: the stems of every word of every check's command (approved or not).
-/// `argv` is split as its run splits it (`process::split_argv`), any other
-/// shell on whitespace; a word starting with `-` is skipped, and so is an
-/// empty stem. Sorted, unique.
 pub fn check_stems(checks: &[Check]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for c in checks {
@@ -176,15 +124,11 @@ pub fn check_stems(checks: &[Check]) -> Vec<String> {
     out
 }
 
-/// AC9: whether a path's file name has the stem of a check word.
 pub fn is_check_word(path: &str, check_stems: &[String]) -> bool {
     let stem = stem_of(path);
     !stem.is_empty() && check_stems.contains(&stem)
 }
 
-/// Why `path` is protected, or `None`. `CheckInput` wins over `Test`, which
-/// wins over `CheckWord`. A path matching one of the repo's extra patterns is
-/// a `Test`.
 pub fn classify(
     path: &str,
     extra_patterns: &[String],
@@ -201,14 +145,10 @@ pub fn classify(
     is_check_word(&p, check_stems).then_some(Kind::CheckWord)
 }
 
-/// What `classify` is asked against for one repo.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Catalogue {
-    /// The repo's extra patterns, as stored.
     pub patterns: Vec<String>,
-    /// The inputs of every check, approved or not.
     pub inputs: Vec<String>,
-    /// `check_stems` of every check.
     pub stems: Vec<String>,
 }
 
@@ -236,14 +176,12 @@ impl Catalogue {
     }
 }
 
-/// The repo's extra patterns; none when the row is missing or unreadable.
 pub fn load_patterns(conn: &Connection) -> Result<Vec<String>> {
     Ok(crate::db::state::get_meta(conn, META_KEY)?
         .and_then(|text| serde_json::from_str::<Vec<String>>(&text).ok())
         .unwrap_or_default())
 }
 
-/// Stores the patterns unique and sorted, and returns them that way.
 pub fn store_patterns(conn: &Connection, mut patterns: Vec<String>) -> Result<Vec<String>> {
     patterns.sort();
     patterns.dedup();
@@ -251,12 +189,9 @@ pub fn store_patterns(conn: &Connection, mut patterns: Vec<String>) -> Result<Ve
     Ok(patterns)
 }
 
-/// One entry of a diff evidence's `protected_changes`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
-    /// As git printed it (`/`-separated), not normalized.
     pub path: String,
-    /// `modified`, `deleted`, `type_changed` or `added`.
     pub status: String,
     pub kind: String,
 }
@@ -267,9 +202,6 @@ impl Change {
     }
 }
 
-/// The protected changes among a diff's `(status letter, path)` entries,
-/// sorted by path. `M`, `D` and `T` paths are classified; an `A` path counts
-/// only when its name is a check word (AC9), whatever else it also is.
 pub fn changes(catalogue: &Catalogue, name_status: &[(char, String)]) -> Vec<Change> {
     let mut out: Vec<Change> = Vec::new();
     for (letter, path) in name_status {
@@ -298,9 +230,6 @@ pub fn changes(catalogue: &Catalogue, name_status: &[(char, String)]) -> Vec<Cha
     out
 }
 
-/// LEAN-1: one `.rs` file whose inline test region could not be compared,
-/// as `detail.inline_test_errors` lists it. The path is listed as an
-/// `inline_test` change anyway.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InlineError {
     pub path: String,
@@ -313,18 +242,12 @@ impl InlineError {
     }
 }
 
-/// LEAN-1: whether a diff entry is read for an inline test region: an
-/// existing (`M`, `D`, `T`) `.rs` path the path rules do not classify.
 pub fn may_hold_inline_tests(catalogue: &Catalogue, letter: char, path: &str) -> bool {
     matches!(letter, 'M' | 'D' | 'T')
         && normalize(path).ends_with(".rs")
         && catalogue.classify(path).is_none()
 }
 
-/// LEAN-1: the `inline_test` changes among a diff's entries, and the files
-/// that could not be compared. `read(path, at_candidate)` returns the file's
-/// bytes at the task's base (`false`) or at the candidate (`true`); a deleted
-/// file is not read at the candidate. Any read failure lists the path.
 pub fn inline_changes(
     catalogue: &Catalogue,
     name_status: &[(char, String)],
@@ -369,11 +292,6 @@ pub fn inline_changes(
     (changes, errors)
 }
 
-/// LEAN-1: whether the inline test region of `base` (a file's text at the
-/// task's base) did not survive into `candidate` (`None`: the file was
-/// deleted). The region's lines must appear, whole and in order, among the
-/// candidate's lines; lines inserted anywhere do not matter. A base without
-/// a region has nothing to change. CRLF and LF are the same line end.
 pub fn inline_tests_changed(base: &str, candidate: Option<&str>) -> bool {
     let base_lines: Vec<&str> = base.lines().collect();
     let Some(start) = inline_region_start(&base_lines) else {
@@ -382,22 +300,10 @@ pub fn inline_tests_changed(base: &str, candidate: Option<&str>) -> bool {
     let Some(candidate) = candidate else {
         return true;
     };
-    let mut wanted = base_lines[start..].iter().peekable();
-    for line in candidate.lines() {
-        if wanted.peek().is_some_and(|w| **w == line) {
-            wanted.next();
-        }
-    }
-    wanted.peek().is_some()
+    let candidate_lines: Vec<&str> = candidate.lines().collect();
+    !inline_region::survives(&base_lines, start, &candidate_lines)
 }
 
-/// LEAN-1: the line the inline test region starts at; it runs to the end of
-/// the file. The first line that, trimmed, starts with `#[` and whose
-/// attribute (the text up to its first `]`) either is named `test` or ends in
-/// `::test` (`#[test]`, `#[tokio::test]`), or is a `cfg` attribute with the
-/// whole word `test` (`#[cfg(test)]`, `#[cfg(all(test, windows))]`) that
-/// applies to a module: the next text that is not blank, an attribute or a
-/// comment declares a `mod`.
 pub fn inline_region_start(lines: &[&str]) -> Option<usize> {
     for (i, line) in lines.iter().enumerate() {
         let Some(inner) = line.trim().strip_prefix("#[") else {
@@ -427,7 +333,6 @@ pub fn inline_region_start(lines: &[&str]) -> Option<usize> {
     None
 }
 
-/// `text` trimmed, without the attributes it starts with.
 fn strip_attributes(text: &str) -> &str {
     let mut t = text.trim();
     while let Some(inner) = t.strip_prefix("#[") {
@@ -439,8 +344,6 @@ fn strip_attributes(text: &str) -> &str {
     t
 }
 
-/// Whether `word` appears in `text` with no identifier character on either
-/// side (`test` in `all(test, windows)`, not in `latest` or `attest`).
 fn has_word(text: &str, word: &str) -> bool {
     let ident = |c: char| c.is_alphanumeric() || c == '_';
     text.match_indices(word).any(|(at, _)| {
@@ -449,8 +352,6 @@ fn has_word(text: &str, word: &str) -> bool {
     })
 }
 
-/// Whether a line declares a module: `mod NAME`, after an optional `pub` or
-/// `pub(...)`.
 fn declares_module(text: &str) -> bool {
     let mut t = text.trim_start();
     if let Some(rest) = t.strip_prefix("pub") {
@@ -469,10 +370,6 @@ fn declares_module(text: &str) -> bool {
     t.strip_prefix("mod").is_some_and(|r| r.starts_with(char::is_whitespace))
 }
 
-/// SMALL-4: the entries of `own` (a diff against the task's base) that are
-/// this task's own. `differs_from_tip` is the paths whose content at the
-/// candidate differs from the integration tip; `None` keeps everything. Paths
-/// are compared as git printed them. Order is kept.
 pub fn attributed(own: &[(char, String)], differs_from_tip: Option<&[String]>) -> Vec<(char, String)> {
     match differs_from_tip {
         None => own.to_vec(),
@@ -480,8 +377,6 @@ pub fn attributed(own: &[(char, String)], differs_from_tip: Option<&[String]>) -
     }
 }
 
-/// Reads `protected_changes` back out of a diff evidence's `detail`. A row
-/// written before the key existed yields none.
 pub fn changes_in_detail(detail: &Value) -> Vec<Change> {
     detail["protected_changes"]
         .as_array()
@@ -499,12 +394,6 @@ pub fn changes_in_detail(detail: &Value) -> Vec<Change> {
         .unwrap_or_default()
 }
 
-/// `protected_changes` read strictly: `None` ("not known") unless the key is
-/// an array whose every entry has string `path`, `status` and `kind`, the kind
-/// being one this module writes. A diff evidence recorded before the key
-/// existed, or a damaged one, is `None`, never an empty list. GATE-1: so is
-/// one without an `inline_test_errors` array: a thoth before LEAN-1 wrote it
-/// and never looked for `inline_test` changes.
 pub fn strict_changes(detail: &Value) -> Option<Vec<Change>> {
     if !detail["inline_test_errors"].is_array() {
         return None;
@@ -526,19 +415,11 @@ pub fn strict_changes(detail: &Value) -> Option<Vec<Change>> {
         .collect()
 }
 
-/// A run's newest diff evidence: the row with `run_id` = the run and `kind` =
-/// `diff` whose code has the largest number.
 pub struct LatestDiff {
     pub code: String,
-    /// `strict_changes` of the row's `detail` (`None` too when the stored
-    /// detail is not valid JSON).
     pub changes: Option<Vec<Change>>,
 }
 
-/// The one way the newest diff evidence of a run is picked (`checks approve
-/// --run`, and the gate in `review start` / `review record` / `review
-/// confirm`; an edit review run's diff evidence is its fix's).
-/// `None` when the run has no diff evidence.
 pub fn latest_diff(conn: &Connection, run: &crate::db::state::Run) -> Result<Option<LatestDiff>> {
     let code_number = |code: &str| -> u64 {
         code.trim_start_matches(|c: char| !c.is_ascii_digit())
@@ -555,8 +436,6 @@ pub fn latest_diff(conn: &Connection, run: &crate::db::state::Run) -> Result<Opt
     }))
 }
 
-/// Every `(path, status)` approved for `run_id` by a `protected_change_approved`
-/// event (`checks approve --run`), oldest first.
 pub fn approved_pairs(conn: &Connection, run_id: &str) -> Result<Vec<(String, String)>> {
     let details = crate::db::state::event_details_of_run(
         conn,
@@ -575,11 +454,6 @@ pub fn approved_pairs(conn: &Connection, run_id: &str) -> Result<Vec<(String, St
     Ok(out)
 }
 
-/// The `test`, `check_word` and `inline_test` changes no approval covers yet,
-/// in input order. `check_input` changes are never listed: verify's
-/// fingerprint check already refuses a changed check input (and lets a
-/// version-only change through), so approving them here as well would add
-/// nothing.
 pub fn uncovered(changes: &[Change], approved: &[(String, String)]) -> Vec<Change> {
     changes
         .iter()
@@ -614,7 +488,6 @@ mod tests {
         classify(path, &[], &[], &[])
     }
 
-    /// AC1: every built-in rule, one path it catches and one near miss.
     #[test]
     fn each_builtin_test_rule_has_a_hit_and_a_near_miss() {
         let table: [(&str, &str, &str); 17] = [
@@ -640,13 +513,10 @@ mod tests {
             assert_eq!(plain(yes), Some(Kind::Test), "{rule}: {yes} is a test file");
             assert_eq!(plain(no), None, "{rule}: {no} is not");
         }
-        // `test.cs` is its own rule: a name that ends in it without ending in
-        // `tests.cs`
         assert_eq!(plain("src/FooTest.cs"), Some(Kind::Test));
         assert_eq!(plain("src/FooTest.css"), None);
     }
 
-    /// AC1's three named paths.
     #[test]
     fn the_three_paths_the_spec_names() {
         assert_eq!(plain("src/foo.rs"), None);
@@ -654,7 +524,6 @@ mod tests {
         assert_eq!(plain("src/attest.rs"), None);
     }
 
-    /// AC1: backslashes fold to `/` and case is ignored before any comparison.
     #[test]
     fn paths_are_normalized_before_they_are_compared() {
         assert_eq!(plain(r"Tests\Windows_Style.rs"), Some(Kind::Test));
@@ -665,19 +534,15 @@ mod tests {
         );
     }
 
-    /// AC1: a check input is the normalized path equal to one of the inputs,
-    /// and it wins over the test rules.
     #[test]
     fn a_check_input_is_an_exact_path_and_wins_over_the_test_rules() {
         let inputs = vec!["Cargo.toml".to_string(), "tests/data.json".to_string()];
         assert_eq!(classify("Cargo.toml", &[], &inputs, &[]), Some(Kind::CheckInput));
         assert_eq!(classify("sub/Cargo.toml", &[], &inputs, &[]), None);
-        // both a test path and an input: CheckInput
         assert_eq!(classify("tests/data.json", &[], &inputs, &[]), Some(Kind::CheckInput));
         assert_eq!(classify("tests/other.json", &[], &inputs, &[]), Some(Kind::Test));
     }
 
-    /// AC9: CheckInput, then Test, then CheckWord.
     #[test]
     fn classify_prefers_check_input_then_test_then_check_word() {
         let inputs = vec!["cargo.lock".to_string()];
@@ -688,31 +553,23 @@ mod tests {
         assert_eq!(classify("tools/cargo_helper.rs", &[], &inputs, &stems), None);
     }
 
-    /// AC2: the three pattern shapes, each with a hit and a miss.
     #[test]
     fn the_three_pattern_shapes_match_as_documented() {
         let pats = |p: &str| vec![parse_pattern(p).unwrap()];
-        // a directory segment, anywhere in the path
         assert_eq!(classify("a/fixtures/b.json", &pats("fixtures/"), &[], &[]), Some(Kind::Test));
         assert_eq!(classify("fixtures/b.json", &pats("fixtures/"), &[], &[]), Some(Kind::Test));
         assert_eq!(classify("a/myfixtures/b.json", &pats("fixtures/"), &[], &[]), None);
-        // the file name, `*` at the start
         assert_eq!(classify("a/b.snap", &pats("*.snap"), &[], &[]), Some(Kind::Test));
         assert_eq!(classify("a/b.snapshot", &pats("*.snap"), &[], &[]), None);
-        // the file name, `*` at the end
         assert_eq!(classify("golden_x.txt", &pats("golden_*"), &[], &[]), Some(Kind::Test));
         assert_eq!(classify("golden_dir/x.txt", &pats("golden_*"), &[], &[]), None);
-        // the file name, no `*`
         assert_eq!(classify("a/Makefile", &pats("Makefile"), &[], &[]), Some(Kind::Test));
         assert_eq!(classify("a/Makefile.in", &pats("Makefile"), &[], &[]), None);
-        // anything else: the whole path
         assert_eq!(classify("data/expected.json", &pats("data/expected.json"), &[], &[]), Some(Kind::Test));
         assert_eq!(classify("x/data/expected.json", &pats("data/expected.json"), &[], &[]), None);
-        // stored normalized, so case and backslashes in the pattern do not matter
         assert_eq!(parse_pattern(r"Data\Expected.JSON").unwrap(), "data/expected.json");
     }
 
-    /// AC2: patterns outside the three shapes are refused.
     #[test]
     fn patterns_outside_the_three_shapes_are_refused() {
         for bad in ["a*b", "**/x", "", "  ", "*", "*a*", "a/*.snap", "fix*/", "a/b/", "/"] {
@@ -723,7 +580,6 @@ mod tests {
         }
     }
 
-    /// AC9: how the stems are taken from the checks' commands.
     #[test]
     fn check_stems_come_from_every_word_that_is_not_an_option() {
         let checks = [
@@ -736,12 +592,9 @@ mod tests {
             check_stems(&checks),
             ["build", "cargo", "clippy", "my tool", "python", "test_public_tree", "warnings"]
         );
-        // a non-argv shell splits on whitespace only
         assert_eq!(check_stems(&[check("sh", "make  all", &[])]), ["all", "make"]);
     }
 
-    /// One row of AC9's table: the checks' commands, one diff entry, and what
-    /// should be listed for it (`None` = nothing).
     struct Ac9Row {
         checks: &'static [(&'static str, &'static str)],
         letter: char,
@@ -749,7 +602,6 @@ mod tests {
         listed: Option<(&'static str, &'static str, &'static str)>,
     }
 
-    /// AC9's table: every case, each with its own checks, run by one loop.
     #[test]
     fn ac9_table_of_check_word_cases() {
         const CARGO_AND_PYTHON: &[(&str, &str)] =
@@ -793,8 +645,6 @@ mod tests {
         }
     }
 
-    /// AC9: an added test file is listed only when its name is also a check
-    /// word, and then as `check_word`.
     #[test]
     fn an_added_test_file_counts_only_when_it_is_also_a_check_word() {
         let cat = Catalogue::from_parts(vec![], &[check("argv", "cargo test", &["Cargo.toml"])]);
@@ -911,8 +761,6 @@ mod tests {
         assert_eq!(strict_changes(&Value::Null), None);
     }
 
-    /// GATE-1 AC2: a row without an `inline_test_errors` array was written
-    /// before LEAN-1 and is not known, whatever its `protected_changes` says.
     #[test]
     fn strict_changes_needs_the_inline_test_errors_array_written_since_lean_1() {
         let listed = json!([{"path": "tests/a.rs", "status": "modified", "kind": "test"}]);
@@ -930,13 +778,11 @@ mod tests {
             strict_changes(&json!({"protected_changes": listed, "inline_test_errors": errors})),
             Some(vec![change("tests/a.rs", "modified", "test")])
         );
-        // the marker alone does not make a missing or malformed list readable
         assert_eq!(strict_changes(&json!({"inline_test_errors": []})), None);
         assert_eq!(strict_changes(&json!({"protected_changes": null, "inline_test_errors": []})), None);
         assert_eq!(strict_changes(&json!({"protected_changes": {}, "inline_test_errors": []})), None);
     }
 
-    /// SMALL-4 AC1 (u1).
     #[test]
     fn attribution_keeps_only_what_differs_from_the_integration_tip() {
         let own: Vec<(char, String)> = vec![

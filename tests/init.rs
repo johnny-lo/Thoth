@@ -26,7 +26,6 @@ fn init_creates_the_repo_state_dir_and_registers_the_repo() {
     let ver: String = sconn
         .query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0))
         .unwrap();
-    // Phase 2 (OQ10): `init` now writes `STATE_SCHEMA_VERSION`, which is 6 since `check_approvals` (LESS-1).
     assert_eq!(ver, "6");
 
     let gconn = f.global_conn();

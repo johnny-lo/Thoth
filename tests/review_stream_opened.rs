@@ -1,8 +1,3 @@
-//! EVOPEN-1: which evidence a Codex or agy reviewer read, found in its own
-//! stream when its review is taken in, so `opened` and `unopened_citation`
-//! of `thoth review show` mean the same for all three harnesses. Driven only
-//! through the CLI, with fake-claude, fake-codex and fake-agy.
-
 mod common;
 
 use common::Fixture;
@@ -28,7 +23,6 @@ impl Reviewer {
         }
     }
 
-    /// The key that says where in the stream the read was.
     fn place_key(self) -> &'static str {
         match self {
             Reviewer::Codex => "item_id",
@@ -48,15 +42,10 @@ fn run_text(f: &Fixture, args: &[&str]) -> String {
     String::from_utf8(out).unwrap()
 }
 
-/// A fixture with claude-b and the reviewer's profile, and a fake-claude
-/// `hooks` candidate at `in_review` on a two-criterion spec (codes E001 to
-/// E005). Returns (fixture, task_id).
 fn candidate(reviewer: Option<Reviewer>) -> (Fixture, String) {
     candidate_with_files(reviewer, &[])
 }
 
-/// `candidate`, with `files` (path, content) committed to the fixture
-/// repository before the task is created.
 fn candidate_with_files(reviewer: Option<Reviewer>, files: &[(&str, &str)]) -> (Fixture, String) {
     let f = common::fixture();
     if !files.is_empty() {
@@ -84,7 +73,6 @@ fn candidate_with_files(reviewer: Option<Reviewer>, files: &[(&str, &str)]) -> (
     (f, task_id)
 }
 
-/// One more fake-claude `hooks` task of the fixture, at `in_review`.
 fn in_review_task(f: &Fixture) -> String {
     let (task_id, _) = f.create_task(Fixture::SPEC_TWO_AC);
     f.dispatch(&task_id, "claude-b", "hooks", &[]);
@@ -92,8 +80,6 @@ fn in_review_task(f: &Fixture) -> String {
     task_id
 }
 
-/// `review start` on the reviewer's profile with `scenario` and `envs`, then
-/// `wait --run`. Returns the reviewer run id.
 fn review(
     f: &Fixture,
     task_id: &str,
@@ -133,7 +119,6 @@ fn show_human(f: &Fixture, task_id: &str) -> String {
     run_text(f, &["review", "show", task_id])
 }
 
-/// The `evidence_opened` events of `run_id`, from `events --task T --json`.
 fn opened_events(f: &Fixture, task_id: &str, run_id: &str) -> Vec<Value> {
     f.events_json(task_id)
         .into_iter()
@@ -141,7 +126,6 @@ fn opened_events(f: &Fixture, task_id: &str, run_id: &str) -> Vec<Value> {
         .collect()
 }
 
-/// The kind of evidence `code` of the task, from `evidence list --json`.
 fn kind_of(f: &Fixture, task_id: &str, code: &str) -> String {
     f.evidence_rows(task_id)
         .into_iter()
@@ -152,7 +136,6 @@ fn kind_of(f: &Fixture, task_id: &str, code: &str) -> String {
         .to_string()
 }
 
-/// The worktree of the task's first run, from `status T --json`.
 fn worktree_of(f: &Fixture, task_id: &str) -> PathBuf {
     let v = run_json(f, &["status", task_id, "--json"]);
     PathBuf::from(v["runs"][0]["worktree"].as_str().unwrap_or_else(|| panic!("{v}")))
@@ -164,7 +147,6 @@ fn sorted_keys(v: &Value) -> Vec<String> {
     keys
 }
 
-/// The stream-found event detail's keys for `reviewer`.
 fn stream_keys(reviewer: Reviewer) -> Vec<String> {
     let mut keys: Vec<String> = ["code", "kind", "found_in", "harness", "path", reviewer.place_key()]
         .iter()
@@ -174,15 +156,12 @@ fn stream_keys(reviewer: Reviewer) -> Vec<String> {
     keys
 }
 
-/// The run's `runner-error.log`, empty when it has none.
 fn runner_log(f: &Fixture, task_id: &str, run_id: &str) -> String {
     let v = run_json(f, &["status", task_id, "--json"]);
     let run = v["runs"].as_array().unwrap().iter().find(|r| r["run_id"] == run_id).cloned().unwrap();
     let dir = PathBuf::from(run["run_dir"].as_str().unwrap());
     std::fs::read_to_string(dir.join("runner-error.log")).unwrap_or_default()
 }
-
-// (a) ------------------------------------------------------------------------
 
 fn reads_two_of_three_cited(reviewer: Reviewer) {
     let (f, task_id) = candidate(Some(reviewer));
@@ -224,7 +203,6 @@ fn reads_two_of_three_cited(reviewer: Reviewer) {
         assert_eq!(d[reviewer.place_key()], place, "{d}");
     }
 
-    // The verdict event carries the same lists.
     let verdict = f
         .events_json(&task_id)
         .into_iter()
@@ -234,7 +212,6 @@ fn reads_two_of_three_cited(reviewer: Reviewer) {
     assert_eq!(verdict["detail"]["opened_in_stream"], json!(["E001", "E003"]), "{verdict}");
     assert_eq!(verdict["detail"]["unopened_citation"], json!(["E002"]), "{verdict}");
 
-    // The runner names only the code still unopened.
     let log = runner_log(&f, &task_id, &run);
     assert!(log.contains("the review cites codes it never opened: E002\n"), "{log}");
 }
@@ -248,8 +225,6 @@ fn a_codex_review_that_reads_two_of_three_cited_codes_opens_exactly_those_two() 
 fn an_agy_review_that_reads_two_of_three_cited_codes_opens_exactly_those_two() {
     reads_two_of_three_cited(Reviewer::Agy);
 }
-
-// (b) ------------------------------------------------------------------------
 
 fn reads_nothing(reviewer: Reviewer) {
     let (f, task_id) = candidate(Some(reviewer));
@@ -283,12 +258,7 @@ fn an_agy_review_that_reads_only_the_packet_opens_nothing() {
     reads_nothing(Reviewer::Agy);
 }
 
-// (c) ------------------------------------------------------------------------
-
 fn reads_outside_its_own_folder(reviewer: Reviewer) {
-    // SMALL-18 T5: agy's worktree holds two committed files named E002.txt
-    // in other folders, so its reads of them succeed (read_file DONE); a
-    // read matched by file name alone would open E002.
     let (f, task_id) = match reviewer {
         Reviewer::Codex => candidate(Some(reviewer)),
         Reviewer::Agy => candidate_with_files(
@@ -302,8 +272,6 @@ fn reads_outside_its_own_folder(reviewer: Reviewer) {
             assert!(wt.join(name).is_file(), "{name} is not in the reviewed worktree");
         }
     }
-    // Another in-review task, whose worktree holds a file at the same
-    // relative path, and the fixture's home with one too.
     let other = in_review_task(&f);
     let other_file = worktree_of(&f, &other).join(".agent/review-input/evidence/E002.txt");
     let home_file = f.home_path().join(".agent/review-input/evidence/E002.txt");
@@ -332,7 +300,6 @@ fn reads_outside_its_own_folder(reviewer: Reviewer) {
         ],
     };
     let extra = serde_json::to_string(&extra).unwrap();
-    // agy also reads the file of a code the task does not have.
     let reads = match reviewer {
         Reviewer::Codex => "E001",
         Reviewer::Agy => "E001,E099",
@@ -368,8 +335,6 @@ fn an_agy_read_outside_its_own_review_input_folder_opens_nothing() {
     reads_outside_its_own_folder(Reviewer::Agy);
 }
 
-// (d) ------------------------------------------------------------------------
-
 #[test]
 fn one_codex_command_naming_two_files_opens_both_and_a_second_read_adds_no_event() {
     let reviewer = Reviewer::Codex;
@@ -395,14 +360,11 @@ fn one_codex_command_naming_two_files_opens_both_and_a_second_read_adds_no_event
     assert_eq!(events.len(), 2, "{events:#?}");
     for (event, code) in events.iter().zip(["E001", "E002"]) {
         assert_eq!(event["detail"]["code"], code, "{event}");
-        // both from the one command, the first read in the stream
         assert_eq!(event["detail"]["item_id"], "item_2", "{event}");
     }
     let human = show_human(&f, &task_id);
     assert!(!human.contains("WARNING unopened_citation"), "{human}");
 }
-
-// (e) ------------------------------------------------------------------------
 
 #[test]
 fn a_codex_read_written_with_a_dot_counts_and_listings_globs_and_lookalikes_do_not() {
@@ -436,7 +398,6 @@ fn a_codex_read_written_with_a_dot_counts_and_listings_globs_and_lookalikes_do_n
     assert_eq!(v["unopened_citation"], json!(["E002"]), "{v}");
     let events = opened_events(&f, &task_id, &run);
     assert_eq!(events.len(), 1, "{events:#?}");
-    // the relative form with `/`, whatever form the stream used
     assert_eq!(events[0]["detail"]["path"], ".agent/review-input/evidence/E001.txt");
 }
 
@@ -494,8 +455,6 @@ fn a_codex_read_written_with_backslashes_counts_only_on_windows() {
     }
 }
 
-// (f) ------------------------------------------------------------------------
-
 #[test]
 fn a_no_edit_codex_review_counts_its_reads_as_an_edit_mode_review_does() {
     let reviewer = Reviewer::Codex;
@@ -516,8 +475,6 @@ fn a_no_edit_codex_review_counts_its_reads_as_an_edit_mode_review_does() {
     assert_eq!(opened_events(&f, &task_id, &run).len(), 2);
 }
 
-// (g) ------------------------------------------------------------------------
-
 #[test]
 fn a_refused_codex_review_still_gets_its_stream_found_events() {
     let reviewer = Reviewer::Codex;
@@ -534,8 +491,6 @@ fn a_refused_codex_review_still_gets_its_stream_found_events() {
     assert_eq!(codes, [&json!("E001"), &json!("E002")], "{events:#?}");
     assert!(events.iter().all(|e| e["detail"]["found_in"] == "reviewer_stream"), "{events:#?}");
 }
-
-// (h) ------------------------------------------------------------------------
 
 #[test]
 fn an_agy_review_reading_with_view_file_counts() {
@@ -563,8 +518,6 @@ fn an_agy_review_reading_with_view_file_counts() {
     assert_eq!(events[1]["detail"]["step_index"], 6, "{events:#?}");
 }
 
-// (i) ------------------------------------------------------------------------
-
 #[test]
 fn a_claude_reviewer_records_what_it_always_did() {
     let (f, task_id) = candidate(None);
@@ -585,8 +538,6 @@ fn a_claude_reviewer_records_what_it_always_did() {
     assert!(human.contains("  opened: E001\n"), "{human}");
     assert!(!human.contains(STREAM_LINE), "{human}");
 }
-
-// (j) ------------------------------------------------------------------------
 
 #[test]
 fn an_external_review_has_no_opened_in_stream() {

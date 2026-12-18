@@ -1,9 +1,3 @@
-//! DT-6: the `scores-auto-refresh` switch, the automatic refresh of the
-//! external score caches, and the staleness keys of `thoth models`.
-//! Responses are `file://` URLs to files the tests write themselves; a case
-//! that must not touch the network points PATH at an empty folder so curl
-//! cannot even start. Always the fakes; no real harness is ever launched.
-
 mod common;
 
 use common::Fixture;
@@ -21,8 +15,6 @@ const CODEX_MODEL: &str = "gpt-5.6-luna";
 const ASL_KEY: &str = "asl-fake-key-1";
 const AA_KEY: &str = "aa-fake-key-1";
 const LOCK: &str = ".model-scores.refresh.lock";
-
-// --- helpers -----------------------------------------------------------------
 
 fn setup() -> Fixture {
     let f = common::fixture();
@@ -53,7 +45,6 @@ fn file_url(path: &Path) -> String {
     format!("file:///{}", shown.trim_start_matches('/'))
 }
 
-/// Response files the fake sources serve.
 struct Responses {
     _dir: TempDir,
     asl_url: String,
@@ -94,10 +85,6 @@ fn write_aa(f: &Fixture, at: &str) {
     fs::write(f.home_path().join("model-scores-aa.json"), aa_cache(at).to_string()).unwrap();
 }
 
-/// RJ-2: Agent Arena needs no key, so with the switch on it is due whenever
-/// its cache is missing or a day old. The cases about the two keyed sources
-/// write a fresh Agent Arena cache first, so it is not due and their
-/// assertions stay about those two.
 fn write_fresh_arena(f: &Fixture) {
     let now = OffsetDateTime::now_utc().format(&Rfc3339).unwrap();
     fs::write(
@@ -135,7 +122,6 @@ fn assert_no_tmp_or_lock(f: &Fixture) {
     }
 }
 
-/// Runs `models --json`; returns (exit ok, stdout JSON, stderr).
 fn models_json(mut c: assert_cmd::Command) -> (Value, String, String) {
     c.args(["models", "--json"]);
     let out = c.output().unwrap();
@@ -174,8 +160,6 @@ fn lines_starting(text: &str, prefix: &str) -> Vec<String> {
         .collect()
 }
 
-// --- AC1: the switch -----------------------------------------------------------
-
 #[test]
 fn s1_the_switch_is_the_second_setting_and_defaults_off() {
     let f = common::fixture();
@@ -183,8 +167,6 @@ fn s1_the_switch_is_the_second_setting_and_defaults_off() {
     let out = f.cmd().args(["config", "list", "--json"]).assert().success().get_output().stdout.clone();
     let v: Value = serde_json::from_slice(&out).unwrap();
     let settings = v["settings"].as_array().unwrap();
-    // AUTO-1a: no hard-coded total (verify-slots was added last); every key
-    // is listed once.
     let keys: std::collections::BTreeSet<&str> = settings.iter().map(|s| s["key"].as_str().unwrap()).collect();
     assert_eq!(keys.len(), settings.len(), "{v}");
     assert_eq!(settings[1]["key"], "scores-auto-refresh");
@@ -200,7 +182,10 @@ fn s1_the_switch_is_the_second_setting_and_defaults_off() {
         .stdout
         .clone();
     let v: Value = serde_json::from_slice(&out).unwrap();
-    assert_eq!(v, json!({"key": "scores-auto-refresh", "value": "off"}));
+    assert_eq!(
+        v,
+        json!({"key": "scores-auto-refresh", "value": "off", "headline": v["headline"], "next_commands": []})
+    );
     assert_eq!(home_names(&f), before);
 }
 
@@ -226,7 +211,6 @@ fn s2_set_on_prints_the_notice_and_off_prints_none() {
         "ARTIFICIALANALYSIS_API_KEY",
         "24 hours",
         "scores-auto-refresh off",
-        // RJ-2: Agent Arena needs no key and is fetched from huggingface.co
         "huggingface.co",
         "recommend",
     ] {
@@ -271,8 +255,6 @@ fn s3_set_is_refused_inside_a_worker() {
         .stderr(predicates::str::contains("THOTH_RUN_ID"));
     assert!(!f.home_path().join("config.json").exists());
 }
-
-// --- AC4: staleness ----------------------------------------------------------------
 
 fn age_case(
     f: &Fixture,
@@ -332,7 +314,6 @@ fn aa_cache_of(v: &Value) -> &Value {
 fn m_ai_stupid_level_staleness_in_json_and_text() {
     let f = setup();
     let empty = empty_dir();
-    // The Artificial Analysis cache is missing throughout.
     age_case(&f, write_asl, asl_cache_of, aa_cache_of, "AI Stupid Level", "Artificial Analysis", 47);
     age_case(&f, write_asl, asl_cache_of, aa_cache_of, "AI Stupid Level", "Artificial Analysis", 49);
     fs::remove_file(asl_path(&f)).unwrap();
@@ -364,8 +345,6 @@ fn m_artificial_analysis_staleness_in_json_and_text() {
     assert_eq!(lines.len(), 1, "{plain}");
     assert!(lines[0].contains("ARTIFICIALANALYSIS_API_KEY"), "{plain}");
 }
-
-// --- AC5: `thoth models` ---------------------------------------------------------
 
 #[test]
 fn a_refreshes_both_missing_caches_once() {
@@ -445,8 +424,6 @@ fn b_switch_off_never_fetches() {
     assert_eq!(stderr, "");
 }
 
-/// RJ-2: without keys only Agent Arena (no key needed) is attempted; the two
-/// keyed caches never appear. curl cannot start here, so it fails and warns.
 #[test]
 fn c_no_keys_means_only_agent_arena_is_attempted() {
     let f = setup();
@@ -597,7 +574,6 @@ fn j_a_fresh_lock_blocks_and_a_stale_lock_is_replaced() {
     assert!(!asl_path(&f).exists());
     assert_eq!(fs::read_to_string(lock_path(&f)).unwrap(), now);
 
-    // An empty lock (the instant between create and write) is not stale.
     fs::write(lock_path(&f), "").unwrap();
     let v = fetching(&f);
     assert_eq!(v["auto_refresh"]["skipped"], "busy", "{v}");
@@ -605,7 +581,6 @@ fn j_a_fresh_lock_blocks_and_a_stale_lock_is_replaced() {
     assert!(!asl_path(&f).exists());
     assert!(lock_path(&f).exists());
 
-    // Staleness is the file's modification time, not its content.
     let file = fs::File::options().write(true).open(lock_path(&f)).unwrap();
     file.set_modified(SystemTime::now() - std::time::Duration::from_secs(600))
         .unwrap();
@@ -644,8 +619,6 @@ fn k_manual_refresh_is_unchanged() {
     assert_eq!(v["auto_refresh"]["attempted"], json!([]));
 }
 
-// --- AC6: the other commands -------------------------------------------------------
-
 fn codex_with_history(f: &Fixture, id: &str) -> PathBuf {
     let cfg = f.add_codex_profile(id);
     fs::write(
@@ -673,7 +646,6 @@ fn write_aa_scores(f: &Fixture) {
     .unwrap();
 }
 
-/// A command with the fakes' scenario and the fake ASL key and URL.
 fn scored(f: &Fixture, r: &Responses, scenario: &str, task: &str) -> assert_cmd::Command {
     let mut c = f.cmd();
     c.env("FAKE_SCENARIO", scenario)
@@ -710,15 +682,11 @@ fn g2_report_rewrites_and_the_runner_never_fetch() {
     let mut c = scored(&f, &r, "ok", &task);
     c.args(["dispatch", &task, "--profile", "codex-a", "--model", CODEX_MODEL, "--effort", "medium", "--json"]);
     f.run_ok(c, "dispatch");
-    // RJ-1: a dispatch reads no scores, so it never fetches
     assert!(!asl_path(&f).exists());
     assert_eq!(f.wait_for(&task, "180s").1, "in_review");
     assert!(!asl_path(&f).exists());
 }
 
-/// RJ-2: `recommend` sends the external tables, so the day's first call
-/// fetches a due source with or without `--task` (the switch on); a failure
-/// warns once and keeps the exit code; the switch off fetches nothing.
 #[test]
 fn h_recommend_fetches_a_due_source_with_or_without_a_task() {
     let f = setup();
@@ -752,7 +720,6 @@ fn h_recommend_fetches_a_due_source_with_or_without_a_task() {
     let out = c.output().unwrap();
     assert!(out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    // IMP-C6: with --json the failure is only in the document, not on stderr.
     assert!(!stderr.lines().any(|l| l.starts_with("warning:") || l.contains("automatic score refresh failed")), "{stderr}");
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["score_refresh"]["failed"][0]["source"], "AI Stupid Level", "{v}");
@@ -782,8 +749,6 @@ fn i_report_fetches_before_it_reads() {
     assert!(f.home_path().join("report.html").exists());
 }
 
-// --- AC6 (n): MCP ------------------------------------------------------------------------
-
 struct Server {
     child: Child,
     input: ChildStdin,
@@ -801,11 +766,8 @@ impl Server {
             .env_remove("THOTH_INBOX_DIR")
             .env_remove("THOTH_EXE")
             .env_remove("FAKE_TASK_ID")
-            // as `Fixture::cmd` does: a machine with real score keys must not
-            // send them, and only the keys a test passes count
             .env_remove("ARTIFICIALANALYSIS_API_KEY")
             .env_remove("AISTUPIDLEVEL_API_KEY")
-            // RJ-2: Agent Arena needs no key; keep it off the network too
             .env("THOTH_ARENA_URL", common::offline_arena_url(f.home.path()))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

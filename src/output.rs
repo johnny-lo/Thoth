@@ -1,7 +1,5 @@
 use crate::redact::Masker;
 
-/// What `emit` prints, masked (RD-1): JSON string leaves, or the human text.
-/// With nothing to mask it is exactly what was printed before masking.
 pub(crate) fn render(json_mode: bool, value: &serde_json::Value, human: &str, masker: &Masker) -> String {
     if json_mode {
         let mut masked = value.clone();
@@ -15,26 +13,18 @@ pub(crate) fn render(json_mode: bool, value: &serde_json::Value, human: &str, ma
     }
 }
 
-/// Print either a JSON document or a human line, never both.
 pub fn emit(json_mode: bool, value: &serde_json::Value, human: &str) {
     println!("{}", render(json_mode, value, human, &Masker::current()));
 }
 
-/// What a line thoth writes to stderr becomes (RD-4): masked like stdout and
-/// `error:`, markers only and no `secret_redacted`. With nothing to mask it
-/// is `text` as it was.
 pub fn render_err(text: &str, masker: &Masker) -> String {
     masker.mask_text(text).0
 }
 
-/// The one way thoth writes a line of its own to stderr, other than
-/// `emit_err` (RD-4): `masked_eprintln!` (main.rs) formats into this.
 pub fn eprintln_masked(text: &str) {
     eprintln!("{}", render_err(text, &Masker::current()));
 }
 
-/// `text` masked, without a line feed added, for a prompt or text that
-/// carries its own; a failed write is ignored, as clap and the prompt did.
 pub fn eprint_masked(text: &str) {
     use std::io::Write;
     let mut err = std::io::stderr();
@@ -42,21 +32,16 @@ pub fn eprint_masked(text: &str) {
     let _ = err.flush();
 }
 
-/// `eprintln_masked` that ignores a failed write, for code that must not
-/// panic when stderr is gone.
 pub fn try_eprintln_masked(text: &str) {
     use std::io::Write;
     let _ = writeln!(std::io::stderr(), "{}", render_err(text, &Masker::current()));
 }
 
-/// DEMO-1: `text` to stderr masked with `masker`, for a command that masks
-/// with its own state directory rather than the user's (`thoth demo`).
 pub fn eprintln_with(masker: &Masker, text: &str) {
     use std::io::Write;
     let _ = writeln!(std::io::stderr(), "{}", render_err(text, masker));
 }
 
-/// Print an error to stderr in the requested shape.
 pub fn emit_err(json_mode: bool, message: &str) {
     let message = Masker::current().mask_text(message).0;
     if json_mode {
@@ -111,9 +96,6 @@ mod tests {
         assert_eq!(render_err(clean, &Masker::from_pairs(&[])), clean);
     }
 
-    /// RD-4: thoth writes to stderr only through this module, so every line
-    /// is masked. The fakes in src/bin are not thoth; windows.rs only reads
-    /// the stderr handle to pass it on.
     #[test]
     fn no_raw_stderr_write_is_left_in_src() {
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");

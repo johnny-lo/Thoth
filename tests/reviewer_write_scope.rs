@@ -111,16 +111,19 @@ fn assert_reviewer_launch(args: &[String], research: bool, worktree: &Path, prom
     let prefix = bash[0].strip_suffix('*').unwrap_or_else(|| panic!("the Bash rule has no wildcard: {allowed}")).to_string();
     assert!(prefix.ends_with(" evidence show "), "{prefix}");
 
-    let agent = worktree.join(".agent").display().to_string().replace('\\', "/");
+    let wt = worktree.display().to_string().replace('\\', "/");
+    let root = match wt.split_once(':') {
+        Some((drive, rest)) => format!("//{}{rest}", drive.to_lowercase()),
+        None => format!("/{wt}"),
+    };
     let writes: Vec<String> = list.iter().filter_map(|e| rule(e, "Write")).collect();
     let edits: Vec<String> = list.iter().filter_map(|e| rule(e, "Edit")).collect();
     assert!(!writes.is_empty(), "no Write rule in {allowed}");
     assert!(!edits.is_empty(), "no Edit rule in {allowed}");
     for (tool, paths) in [("Write", &writes), ("Edit", &edits)] {
         for p in paths {
-            let p = p.replace('\\', "/");
             assert!(
-                p.starts_with("./.agent/") || p.starts_with(&format!("{agent}/")),
+                p.starts_with(&format!("{root}/.agent/")),
                 "the {tool} rule's path {p} is not under .agent/ in {allowed}"
             );
         }

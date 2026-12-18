@@ -1,9 +1,3 @@
-//! FC-2: the runner retries a transient failure in the same run - after
-//! `THOTH_RETRY_WAITS` (30 s and 2 min by default), at most twice, resuming
-//! the session when it can and starting over when it cannot. Each test is
-//! named after AC7's case it covers. Everything runs on the fakes and a
-//! temporary THOTH_HOME.
-
 mod common;
 
 use common::Fixture;
@@ -12,11 +6,8 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-// ---- copied from tests/failure_classes.rs
-
 const MODEL: &str = "gemini-3.8-flash-low";
 
-/// `Fixture::add_agy_profile`: registers an antigravity profile.
 trait AgyFixture {
     fn add_agy_profile(&self, id: &str) -> PathBuf;
 }
@@ -78,7 +69,6 @@ fn profile_status(f: &Fixture, id: &str) -> String {
         .unwrap()
 }
 
-/// Every quota event kind of the profile, in seq order.
 fn quota_kinds(f: &Fixture, id: &str) -> Vec<String> {
     let conn = f.global_conn();
     let mut stmt = conn
@@ -90,7 +80,6 @@ fn quota_kinds(f: &Fixture, id: &str) -> Vec<String> {
         .unwrap()
 }
 
-/// The detail of the run's newest event of `ty`.
 fn event_detail(f: &Fixture, run_id: &str, ty: &str) -> Value {
     let detail: String = f
         .state_conn()
@@ -103,7 +92,6 @@ fn event_detail(f: &Fixture, run_id: &str, ty: &str) -> Value {
     serde_json::from_str(&detail).unwrap()
 }
 
-/// Every event type of the run, in seq order.
 fn events_of_run(f: &Fixture, run_id: &str) -> Vec<String> {
     let conn = f.state_conn();
     let mut stmt = conn
@@ -144,9 +132,6 @@ fn has(list: &[String], item: &str) -> bool {
     list.iter().any(|x| x == item)
 }
 
-// ---- this file's own helpers
-
-/// The details of every `run_retry` event of the run, in seq order.
 fn retry_events(f: &Fixture, run_id: &str) -> Vec<Value> {
     let conn = f.state_conn();
     let mut stmt = conn
@@ -180,7 +165,6 @@ fn task_status(f: &Fixture, task: &str) -> String {
     f.task_status(task)
 }
 
-/// The file's non-empty lines.
 fn lines(path: &Path) -> Vec<String> {
     std::fs::read_to_string(path)
         .unwrap()
@@ -190,7 +174,6 @@ fn lines(path: &Path) -> Vec<String> {
         .collect()
 }
 
-/// The `args` array of one args-log line.
 fn args_of(line: &str) -> Vec<String> {
     let v: Value = serde_json::from_str(line).unwrap();
     v["args"]
@@ -201,7 +184,6 @@ fn args_of(line: &str) -> Vec<String> {
         .collect()
 }
 
-/// The argument right after `flag`.
 fn after(args: &[String], flag: &str) -> Option<String> {
     args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned()
 }
@@ -219,7 +201,6 @@ fn dispatch_with(
         c.env(k, v);
     }
     c.args(["dispatch", task, "--profile", profile, "--json"]).args(extra_args);
-    // RJ-1: the first launch gives --model and --effort
     if !extra_args.contains(&"--model") {
         c.args(["--model", "sonnet"]);
     }
@@ -233,8 +214,6 @@ fn dispatch_with(
 fn attempts_file(f: &Fixture, task: &str) -> PathBuf {
     f.home_path().join(format!("attempts-{task}.txt"))
 }
-
-// ---- AC7
 
 #[test]
 fn a_claude_overloaded_error_is_retried_by_resuming_the_session_and_the_run_completes() {
@@ -430,7 +409,6 @@ fn a_second_failure_that_is_not_transient_ends_the_run_without_another_retry() {
     f.add_profile("claude-a");
     f.add_profile("claude-b");
 
-    // a quota stop after the retry: parked, no login check, no more retries
     let (task1, _) = f.create_task(Fixture::SPEC);
     let attempts1 = attempts_file(&f, &task1);
     let d = dispatch_with(
@@ -458,7 +436,6 @@ fn a_second_failure_that_is_not_transient_ends_the_run_without_another_retry() {
     assert_eq!(count_of(&events, "harness_init"), 2, "{events:?}");
     assert_eq!(profile_status(&f, "claude-b"), "rate_limited");
 
-    // a crash after the retry: one login check, no more retries
     let (task2, _) = f.create_task(Fixture::SPEC);
     let attempts2 = attempts_file(&f, &task2);
     let d = dispatch_with(
@@ -489,7 +466,6 @@ fn a_retry_is_skipped_when_the_wait_alone_would_reach_the_timeout() {
     let f = setup();
     f.add_profile("claude-b");
     let (task, _) = f.create_task(Fixture::SPEC);
-    // No THOTH_RETRY_WAITS: the default 30 s wait does not fit in 25 s.
     let d = dispatch_with(
         &f,
         &task,
@@ -533,13 +509,11 @@ fn a_cancel_during_the_wait_ends_the_run_cancelled_without_a_relaunch() {
     );
     let run = d["run_id"].as_str().unwrap().to_string();
 
-    // the result line has arrived ...
     let deadline = Instant::now() + Duration::from_secs(30);
     while !has(&events_of_run(&f, &run), "run_usage") {
         assert!(Instant::now() < deadline, "no run_usage within 30 s");
         std::thread::sleep(Duration::from_millis(250));
     }
-    // ... and the first launch's drain is over: the runner is waiting.
     std::thread::sleep(Duration::from_secs(2));
 
     let mut c = f.cmd();
@@ -590,7 +564,6 @@ fn a_retry_wait_that_cannot_read_the_cancel_flag_gives_up_and_fails_the_run() {
     );
     let run = d["run_id"].as_str().unwrap().to_string();
 
-    // the runner gives up after 10 failed reads (about 10 s), not after the 60 s wait
     assert_eq!(f.wait_for(&task, "50s").1, "failed");
     assert!(t0.elapsed() < Duration::from_secs(45), "{:?}", t0.elapsed());
 
@@ -669,7 +642,6 @@ fn an_agy_network_failure_resumes_the_conversation_and_an_eligibility_failure_re
     let f = setup();
     let cfg = f.add_agy_profile("agy-a");
 
-    // the network failure named its conversation: continued
     let (task1, _) = f.create_task(Fixture::SPEC);
     let attempts1 = attempts_file(&f, &task1);
     let mut c = agy_env(&f, &cfg, &task1, "ok");
@@ -693,7 +665,6 @@ fn an_agy_network_failure_resumes_the_conversation_and_an_eligibility_failure_re
     assert!(!has(&before, "--conversation"), "{before:?}");
     assert_eq!(after(&last, "--conversation").as_deref(), Some(CONV), "{last:?}");
 
-    // the eligibility failure never named one: started over
     let (task2, _) = f.create_task(Fixture::SPEC);
     let attempts2 = attempts_file(&f, &task2);
     let mut c = agy_env(&f, &cfg, &task2, "ok");
@@ -790,12 +761,6 @@ fn dispatch_with_keeps_an_effort_its_caller_gives() {
     assert_eq!(r["effort_requested"], "high", "{r}");
 }
 
-// ---- SMALL-20
-
-/// SMALL-20 C3: the debug-only pause switch stops every heartbeat of the
-/// runner, the one in the wait before a retry included. Read through the CLI
-/// only; no THOTH_TEST_HEARTBEAT_MS, so `status` calls a heartbeat stale after
-/// 15 s while the retry wait beats every 5 s when it is not paused.
 #[test]
 fn a_paused_runner_writes_no_heartbeat_while_it_waits_to_retry() {
     let f = setup();
@@ -803,8 +768,6 @@ fn a_paused_runner_writes_no_heartbeat_while_it_waits_to_retry() {
     let (task, _) = f.create_task(Fixture::SPEC);
     let attempts = f.home_path().join("attempts.txt");
     let pause = f.home_path().join("runner-pause");
-    /// Removes the pause file when dropped, so a failed assertion does not
-    /// leave the runner paused.
     struct Unpause(PathBuf);
     impl Drop for Unpause {
         fn drop(&mut self) {
@@ -827,7 +790,6 @@ fn a_paused_runner_writes_no_heartbeat_while_it_waits_to_retry() {
     );
     let run = d["run_id"].as_str().unwrap().to_string();
 
-    // The first launch has started and its worker has ended ...
     let deadline = Instant::now() + Duration::from_secs(60);
     while std::fs::read_to_string(&attempts).map(|t| t.trim().is_empty()).unwrap_or(true) {
         assert!(Instant::now() < deadline, "the first launch never wrote its attempt line");
@@ -844,7 +806,6 @@ fn a_paused_runner_writes_no_heartbeat_while_it_waits_to_retry() {
         assert!(Instant::now() < deadline, "the first worker {worker} never ended");
         std::thread::sleep(Duration::from_millis(100));
     }
-    // ... and the runner is in its 40 s wait.
     std::thread::sleep(Duration::from_secs(3));
     std::fs::write(&pause, "paused").unwrap();
 

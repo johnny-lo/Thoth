@@ -1,15 +1,8 @@
-//! `thoth profile login` (SETUP-2). Every run uses the fake CLIs and a
-//! temporary THOTH_HOME; nothing here reaches a real claude, codex or agy, or
-//! the network. `THOTH_LOGIN_SKIP_TTY_CHECK=1` stands in for a terminal,
-//! because assert_cmd's stdio is piped.
-
 mod common;
 
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-/// `profile login` as a test runs it: no terminal check, the fakes report
-/// logged in only after their login wrote their file, English.
 fn login(f: &common::Fixture) -> assert_cmd::Command {
     let mut c = f.cmd();
     c.env("THOTH_LOGIN_SKIP_TTY_CHECK", "1")
@@ -20,7 +13,6 @@ fn login(f: &common::Fixture) -> assert_cmd::Command {
     c
 }
 
-/// Exit code and the whole stdout as one JSON object.
 fn run(c: &mut assert_cmd::Command) -> (i32, Value) {
     let out = c.output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -33,7 +25,6 @@ fn run(c: &mut assert_cmd::Command) -> (i32, Value) {
     (out.status.code().unwrap(), v)
 }
 
-/// Exit code, stdout, stderr.
 fn texts(c: &mut assert_cmd::Command) -> (i32, String, String) {
     let out = c.output().unwrap();
     (
@@ -43,7 +34,6 @@ fn texts(c: &mut assert_cmd::Command) -> (i32, String, String) {
     )
 }
 
-/// The stderr of a refused `--json` run, parsed as one JSON object.
 fn err_json(stderr: &str) -> Value {
     serde_json::from_str(stderr.trim())
         .unwrap_or_else(|e| panic!("stderr is not JSON ({e}): {stderr}"))
@@ -237,7 +227,6 @@ fn existing_id_keeps_its_config_dir() {
     assert_eq!(p[0]["config_dir"], canon(&cfg));
 }
 
-/// Steps 1-4 of `not_logged_in_registers_nothing`.
 fn fail_once(f: &common::Fixture) {
     let (code, v) = run(login(f)
         .env("FAKE_LOGIN_FAIL", "1")
@@ -279,7 +268,6 @@ fn rerun_after_a_failure_reuses_the_dir() {
     assert_eq!(v["config_dir"], canon(&f.home_path().join("profiles").join("claude-a")));
     assert_eq!(ids(&f), ["claude-a"]);
 
-    // The same, rerun with the id given.
     let f = common::fixture();
     fail_once(&f);
     let (code, v) = run(login(&f).args(["claude-a", "--harness", "claude-code", "--json"]));
@@ -438,7 +426,6 @@ fn ctrl_c_while_the_cli_is_open_does_not_kill_thoth() {
     let home = f.home_path();
     let log = home.join("n-args.jsonl");
     let mut c = common::scrubbed(Command::new(env!("CARGO_BIN_EXE_thoth")));
-    // `f.cmd()`'s environment, by hand.
     for var in ["THOTH_RUN_ID", "THOTH_INBOX_DIR", "THOTH_EXE"] {
         c.env_remove(var);
     }
@@ -451,7 +438,6 @@ fn ctrl_c_while_the_cli_is_open_does_not_kill_thoth() {
     c.env("THOTH_CODEX_BIN", env!("CARGO_BIN_EXE_fake-codex"));
     c.env("THOTH_AGY_BIN", env!("CARGO_BIN_EXE_fake-agy"));
     c.current_dir(f.repo_path());
-    // `login`'s additions.
     c.env("THOTH_LOGIN_SKIP_TTY_CHECK", "1")
         .env("FAKE_LOGIN_BY_FILE", "1")
         .env_remove("THOTH_LANG")
@@ -503,7 +489,6 @@ fn an_id_that_differs_only_in_case_is_refused() {
     assert_eq!(code, 1, "{stderr}");
     assert!(stderr.contains("大小寫"), "{stderr}");
 
-    // a registered `Claude-B` makes `claude-b` taken for the automatic name
     f.add_profile("Claude-B");
     let (code, v) = run(login(&f).args(["--harness", "claude-code", "--json"]));
     assert_eq!(code, 0, "{v:#}");

@@ -4,7 +4,7 @@ use common::Fixture;
 use serde_json::{json, Value};
 use std::fs;
 
-const FAR_FUTURE: u64 = 4_102_444_800; // 2100-01-01T00:00:00Z
+const FAR_FUTURE: u64 = 4_102_444_800;
 
 fn parse(out: &[u8]) -> Value {
     serde_json::from_slice(out).expect("valid json")
@@ -16,8 +16,6 @@ fn token_count_line(ts: &str, rate_limits: Value) -> String {
         + "\n"
 }
 
-/// The codex-cli 0.154 shape: the general bucket, then two lines of a
-/// per-model reserve bucket, the second newer than the first.
 fn write_reserve_rollout(f: &Fixture, id: &str, general_used: f64, reserve_used: f64) {
     let cfg = f.add_codex_profile(id);
     let sessions = cfg.join("sessions");
@@ -125,7 +123,6 @@ fn recommend_ignores_a_full_reserve_bucket() {
         .stdout
         .clone();
     let v = parse(&out);
-    // RJ-1: no `recommended` key; the first eligible candidate instead
     let first_eligible = v["candidates"]
         .as_array()
         .unwrap()

@@ -1,15 +1,9 @@
-//! RD-3 (RD-2, H15): a worker never gets Thoth's own key variables, nor any
-//! variable the masker takes for a secret; every other variable still
-//! reaches it. The fakes log variable names only, never a value.
-
 mod common;
 
 use common::Fixture;
 use serde_json::Value;
 use std::path::Path;
 
-/// The variables every launch here sets: two score keys, a variable named
-/// like a secret, and a plain one.
 const V: [(&str, &str); 4] = [
     ("AISTUPIDLEVEL_API_KEY", "dummy-rd2-asl"),
     ("ARTIFICIALANALYSIS_API_KEY", "dummy-rd2-aa"),
@@ -17,7 +11,6 @@ const V: [(&str, &str); 4] = [
     ("RD2_PLAIN", "hello"),
 ];
 
-/// Each line of a `FAKE_ENV_LOG` file: the names one launch saw.
 fn names(path: &Path) -> Vec<Vec<String>> {
     std::fs::read_to_string(path)
         .unwrap_or_default()
@@ -30,8 +23,6 @@ fn names(path: &Path) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// Every launch in the log lost the secret variables and kept the others.
-/// A failure names only the variable looked for.
 fn assert_stripped(path: &Path) {
     let launches = names(path);
     assert!(!launches.is_empty(), "the worker logged no launch");
@@ -60,7 +51,6 @@ fn stdout_json(mut c: assert_cmd::Command, what: &str) -> Value {
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
-/// AC12 worker_env (t1).
 #[test]
 fn worker_env_claude_implementer_and_reviewer_lose_the_secret_vars() {
     let f = common::fixture();
@@ -90,7 +80,6 @@ fn worker_env_claude_implementer_and_reviewer_lose_the_secret_vars() {
     assert_stripped(&log);
 }
 
-/// AC12 worker_env (t2).
 #[test]
 fn worker_env_codex_worker_loses_the_secret_vars() {
     let f = common::fixture();

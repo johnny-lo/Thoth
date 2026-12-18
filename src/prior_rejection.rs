@@ -1,48 +1,21 @@
-//! MEAS-1: the reviewer of the next attempt marks, for every finding of the
-//! previous REJECT, whether it was fixed by changing behaviour, in the review
-//! document's `findings.prior_rejection`; Thoth checks each mark when the
-//! review arrives and stores the result next to it as
-//! `findings.prior_rejection_check`.
-//!
-//! This is measurement only. Nothing here ever makes a document invalid,
-//! refuses a review or touches the verdict, the task status or the
-//! UNVERIFIED rules: whatever `prior_rejection` holds, the review is accepted
-//! or refused exactly as the same document without it. The marks' codes are
-//! checked here, per entry, and never by the document's citation stage, so a
-//! bad mark cannot make the review invalid.
-//!
-//! The typed `review_json::Findings` deliberately has no field for either
-//! key: every reader of stored findings (the stuck rule, the rework fold,
-//! `review show`, the confirm, the brief) parses them into that struct, and
-//! a key it does not know is ignored, so no shape of `prior_rejection` can
-//! make that parse fail.
-
 use crate::db::state;
 use crate::review_json::Findings;
 use anyhow::Result;
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
-/// The prompt section's heading.
 pub const SECTION_HEADING: &str = "## Previous rejection to mark";
 
-/// The stored findings' key for the reviewer's marks, as written.
 pub const KEY: &str = "prior_rejection";
 
-/// The stored findings' key for Thoth's check of them.
 pub const CHECK_KEY: &str = "prior_rejection_check";
 
-/// The three answers `fixed_by_behaviour` may give.
 pub const VALUES: [&str; 3] = ["yes", "no", "not_fixed"];
 
-/// AC2: whether a review has findings to mark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
-    /// The newest record of a lower attempt is a REJECT.
     Checked,
-    /// A first attempt, or no earlier attempt was reviewed.
     NoPreviousReject,
-    /// The newest record of a lower attempt is a PASS or UNVERIFIED.
     PreviousNotReject,
 }
 
@@ -56,29 +29,22 @@ impl Status {
     }
 }
 
-/// One finding of the previous REJECT the reviewer has to mark.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpectedFinding {
-    /// An unmet criterion's id, or `extra_findings[N]`.
     pub reference: String,
     pub category: Option<String>,
     pub fix_size: Option<String>,
-    /// An extra finding's severity; `None` for a criterion.
     pub severity: Option<String>,
     pub note: String,
     pub evidence: Vec<String>,
 }
 
-/// AC2: the review a new review marks, worked out for its run under review.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
     pub status: Status,
-    /// The previous record's id; `None` for `NoPreviousReject`.
     pub review_id: Option<String>,
     pub previous_verdict: Option<String>,
-    /// The attempt of the previous record's target run.
     pub previous_attempt: Option<i64>,
-    /// The findings to mark, `[]` unless `Checked`.
     pub expected: Vec<ExpectedFinding>,
 }
 
@@ -94,25 +60,18 @@ impl Target {
     }
 }
 
-/// One review record of the task, as AC2 sees it.
 #[derive(Debug, Clone, Copy)]
 pub struct RecordRef<'a> {
     pub review_id: &'a str,
     pub verdict: &'a str,
-    /// The attempt of the record's target run; `None` when it is unknown.
     pub attempt: Option<i64>,
-    /// The stored findings JSON.
     pub findings: &'a str,
 }
 
-/// AC2 (D1): among records in age order, the newest whose target run has a
-/// lower attempt than `attempt`.
 pub fn previous_index(attempts: &[Option<i64>], attempt: i64) -> Option<usize> {
     attempts.iter().rposition(|a| a.is_some_and(|a| a < attempt))
 }
 
-/// AC2: the review a review of `attempt` marks, from the task's records in
-/// age order (the review being worked out is not among them).
 pub fn target_from(records: &[RecordRef<'_>], attempt: i64) -> Target {
     let attempts: Vec<Option<i64>> = records.iter().map(|r| r.attempt).collect();
     let Some(i) = previous_index(&attempts, attempt) else {
@@ -130,8 +89,6 @@ pub fn target_from(records: &[RecordRef<'_>], attempt: i64) -> Target {
     }
 }
 
-/// AC2: a REJECT's findings to mark: its unmet criteria by id in document
-/// order, then `extra_findings[N]` for each extra finding, as stored.
 pub fn expected_of(findings_json: &str) -> Vec<ExpectedFinding> {
     let findings: Findings = serde_json::from_str(findings_json).unwrap_or_default();
     let criteria = findings.criteria.iter().filter(|c| c.verdict.trim() == "unmet").map(|c| ExpectedFinding {
@@ -153,8 +110,6 @@ pub fn expected_of(findings_json: &str) -> Vec<ExpectedFinding> {
     criteria.chain(extras).collect()
 }
 
-/// AC2: the review a review of `target_run_id` marks, from the task's review
-/// records as they are now. A run that is not found has nothing to mark.
 pub fn target_for(conn: &Connection, task_id: &str, target_run_id: &str) -> Result<Target> {
     let Some(run) = state::get_run(conn, target_run_id)? else {
         return Ok(Target::no_previous());
@@ -183,7 +138,6 @@ pub fn target_for(conn: &Connection, task_id: &str, target_run_id: &str) -> Resu
     Ok(target_from(&records, run.attempt))
 }
 
-/// One line of prompt text.
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -192,8 +146,6 @@ fn label(v: &Option<String>) -> &str {
     v.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("none")
 }
 
-/// AC3: the `## Previous rejection to mark` section of a code review prompt.
-/// `None` when Thoth could not work out the target; `mask` masks each note.
 pub fn prompt_section(target: Option<&Target>, mask: &mut dyn FnMut(&str) -> String) -> String {
     let mut s = format!("\n{SECTION_HEADING}\n");
     let Some(t) = target else {
@@ -243,7 +195,6 @@ pub fn prompt_section(target: Option<&Target>, mask: &mut dyn FnMut(&str) -> Str
     s
 }
 
-/// What a JSON value is, for `array_error`.
 fn kind(v: &Value) -> &'static str {
     match v {
         Value::Null => "null",
@@ -255,21 +206,16 @@ fn kind(v: &Value) -> &'static str {
     }
 }
 
-/// A trimmed string that is not blank.
 fn text(v: Option<&Value>) -> Option<String> {
     v.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
 }
 
-/// AC4's checks after `missing` and `duplicate_ref`, on one entry, in order:
-/// the lower-case mark, or the reason and detail of the first that fails.
 fn judge(
     entry: &serde_json::Map<String, Value>,
     target: &Target,
     is_evidence: &dyn Fn(&str) -> bool,
     diff_paths: &[String],
 ) -> std::result::Result<String, (&'static str, Option<String>)> {
-    // bad_shape (AC4: a null `evidence` is not an array of strings;
-    // only the other fields may be null)
     match entry.get("evidence") {
         None => {}
         Some(Value::Array(a)) if a.iter().all(Value::is_string) => {}
@@ -282,18 +228,15 @@ fn judge(
             }
         }
     }
-    // wrong_review_id
     let review_id = text(entry.get("review_id"));
     if review_id.as_deref() != target.review_id.as_deref() {
         return Err(("wrong_review_id", Some(review_id.unwrap_or_else(|| "none".to_string()))));
     }
-    // bad_value
     let value = entry.get("fixed_by_behaviour").and_then(Value::as_str).map(|v| v.trim().to_lowercase()).unwrap_or_default();
     if !VALUES.contains(&value.as_str()) {
         let shown = entry.get("fixed_by_behaviour").and_then(Value::as_str).unwrap_or("none");
         return Err(("bad_value", Some(shown.to_string())));
     }
-    // no_support
     let codes: Vec<String> = entry
         .get("evidence")
         .and_then(Value::as_array)
@@ -314,12 +257,10 @@ fn judge(
         let need = if value == "not_fixed" { "a note or an evidence code" } else { "an evidence code or a diff_at" };
         return Err(("no_support", Some(format!("{value} needs {need}"))));
     }
-    // foreign_evidence
     if let Some(code) = codes.iter().find(|c| !is_evidence(c)) {
         return Err(("foreign_evidence", Some(code.clone())));
     }
     if let Some(at) = diff_at {
-        // bad_diff_at
         let parsed = at.rsplit_once(':').and_then(|(path, line)| {
             let path = path.trim();
             let line = line.trim();
@@ -329,7 +270,6 @@ fn judge(
         let Some(path) = parsed else {
             return Err(("bad_diff_at", Some(at)));
         };
-        // diff_at_not_in_diff (D3: the path only, against every diff row)
         let path = path.replace('\\', "/");
         if !diff_paths.iter().any(|p| p.replace('\\', "/") == path) {
             return Err(("diff_at_not_in_diff", Some(path)));
@@ -338,10 +278,6 @@ fn judge(
     Ok(value)
 }
 
-/// AC4/AC5: Thoth's check of `raw` (the document's `findings.prior_rejection`
-/// as written, `None` when absent) against `target`. `is_evidence` says
-/// whether an upper-cased code is evidence of this task; `diff_paths` are the
-/// `files_changed` of the run under review's diff evidence.
 pub fn check(target: &Target, raw: Option<&Value>, is_evidence: &dyn Fn(&str) -> bool, diff_paths: &[String]) -> Value {
     let (items, array_error): (Vec<&Value>, Option<String>) = match raw {
         None | Some(Value::Null) => (Vec::new(), None),
@@ -421,7 +357,6 @@ pub fn check(target: &Target, raw: Option<&Value>, is_evidence: &dyn Fn(&str) ->
     })
 }
 
-/// AC5: a check's summary for the `verdict` event.
 pub fn summary(check: &Value) -> Value {
     let n = |k: &str| check["counts"][k].as_u64().unwrap_or(0);
     json!({
@@ -435,19 +370,13 @@ pub fn summary(check: &Value) -> Value {
     })
 }
 
-/// What a review record stores besides its typed findings (AC1, AC5).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Marks {
-    /// `findings.prior_rejection` as written; `None` when it was absent,
-    /// null or an empty array.
     pub stored: Option<Value>,
-    /// Thoth's check; `None` when there is nothing to record (D5).
     pub check: Option<Value>,
 }
 
 impl Marks {
-    /// The stored findings JSON: exactly the typed findings as before when
-    /// there is nothing to add, so such a record keeps its bytes.
     pub fn findings_json(&self, findings: &Findings) -> String {
         if self.stored.is_none() && self.check.is_none() {
             return serde_json::to_string(findings).unwrap_or_else(|_| "{}".to_string());
@@ -457,7 +386,6 @@ impl Marks {
         v.to_string()
     }
 
-    /// Adds the two keys (when set) to a findings object.
     pub fn add_to(&self, findings: &mut Value) {
         if let Some(o) = findings.as_object_mut() {
             if let Some(s) = &self.stored {
@@ -469,14 +397,10 @@ impl Marks {
         }
     }
 
-    /// AC5: the `verdict` event's `prior_rejection`: the check's summary,
-    /// null when no check is stored.
     pub fn event_value(&self) -> Value {
         self.check.as_ref().map(summary).unwrap_or(Value::Null)
     }
 
-    /// AC5 (D6): the two keys of stored findings JSON, unchanged, for a
-    /// confirm's record to copy.
     pub fn from_stored(findings_json: &str) -> Marks {
         let v: Value = serde_json::from_str(findings_json).unwrap_or(Value::Null);
         Marks {
@@ -486,22 +410,15 @@ impl Marks {
     }
 }
 
-/// The document's `findings.prior_rejection` as written, `None` when the
-/// document or the key is absent.
 pub fn raw_marks(json_text: &str) -> Option<Value> {
     let v: Value = serde_json::from_str(json_text.trim_start_matches('\u{feff}')).ok()?;
     v.get("findings")?.get(KEY).cloned()
 }
 
-/// AC1: what is stored for `raw`: as written, unless absent, null or `[]`.
 pub fn stored_marks(raw: Option<&Value>) -> Option<Value> {
     raw.filter(|v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty())).cloned()
 }
 
-/// AC1-AC5 (D8): the marks of a code review of `target_run_id` arriving now
-/// (a reviewer run, plain or edit mode, or `review record`). A research
-/// task's source check gets none. A failure to read what the check needs
-/// stores the marks as written without a check; it never fails the review.
 pub fn for_review(conn: &Connection, task: &state::Task, target_run_id: &str, json_text: &str) -> Marks {
     if crate::spec::is_research_task(&task.spec) {
         return Marks::default();

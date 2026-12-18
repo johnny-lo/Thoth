@@ -1,13 +1,3 @@
-//! MEAS-1: the reviewer of the next attempt marks, for every finding of the
-//! previous REJECT, whether it was fixed by changing behaviour
-//! (`findings.prior_rejection`); Thoth checks each mark when the review
-//! arrives and stores the result as `findings.prior_rejection_check`,
-//! without ever changing the verdict; `thoth retro` counts the marks.
-//!
-//! Everything is read through the CLI with a temporary THOTH_HOME and the
-//! fake harnesses; the reviewer's document is handed in through the fakes'
-//! `review_fix` scenario and its plan file.
-
 mod common;
 
 use common::Fixture;
@@ -28,7 +18,6 @@ fn s(v: &Value) -> String {
     v.as_str().unwrap_or_else(|| panic!("not a string: {v}")).to_string()
 }
 
-/// A fresh fixture with two Claude profiles (same provider) and a codex one.
 fn fixture() -> Fixture {
     let f = common::fixture();
     f.cmd().arg("init").assert().success();
@@ -38,13 +27,10 @@ fn fixture() -> Fixture {
     f
 }
 
-/// Dispatches the task's next attempt with claude-b and waits for it to
-/// reach `in_review`; returns `dispatch --json`.
 fn implement(f: &Fixture, task: &str, scenario: &str) -> Value {
     implement_with(f, task, scenario, &[])
 }
 
-/// `implement` with extra `dispatch` arguments.
 fn implement_with(f: &Fixture, task: &str, scenario: &str, extra: &[&str]) -> Value {
     let d = f.dispatch(task, "claude-b", scenario, extra);
     let (_, status) = f.wait_for(task, "180s");
@@ -52,7 +38,6 @@ fn implement_with(f: &Fixture, task: &str, scenario: &str, extra: &[&str]) -> Va
     d
 }
 
-/// A new two-criterion task with attempt 1 implemented by claude-b.
 fn first_attempt(f: &Fixture) -> String {
     let (task, _) = f.create_task(Fixture::SPEC_TWO_AC);
     implement(f, &task, "ok");
@@ -75,8 +60,6 @@ struct Reviewed {
     prompt: String,
 }
 
-/// A reviewer run of `task` by `profile` that hands in `doc` (the fakes'
-/// `review_fix` scenario); `mode` is `--no-edit` or `--edit`. Waits for it.
 fn review(f: &Fixture, task: &str, profile: &str, doc: &Value, mode: &str) -> Reviewed {
     let plan = write_file(f, "plan", &json!({"document": doc}));
     let prompt_copy = f.home_path().join(format!("prompt-{}.txt", tag()));
@@ -98,7 +81,6 @@ fn review(f: &Fixture, task: &str, profile: &str, doc: &Value, mode: &str) -> Re
     Reviewed { started, waited, prompt }
 }
 
-/// `review record TASK -f FILE --json` of `doc`.
 fn record(f: &Fixture, task: &str, doc: &Value) -> Value {
     let file = write_file(f, "record", doc);
     let file = file.display().to_string();
@@ -115,12 +97,10 @@ fn show_human(f: &Fixture, task: &str) -> String {
     String::from_utf8(f.run_ok(c, "review show")).unwrap()
 }
 
-/// The task's evidence codes, from `evidence list --json`.
 fn codes(f: &Fixture, task: &str) -> Vec<String> {
     f.evidence_rows(task).iter().map(|e| s(&e["code"])).collect()
 }
 
-/// A path the diff evidence of `run` changed, from `evidence show --json`.
 fn changed_path(f: &Fixture, task: &str, run: &str) -> String {
     let row = f
         .evidence_rows(task)
@@ -136,8 +116,6 @@ fn verdict_events(f: &Fixture, task: &str) -> Vec<Value> {
     f.events_json(task).into_iter().filter(|e| e["type"] == "verdict").map(|e| e["detail"].clone()).collect()
 }
 
-/// Attempt 1's REJECT: AC1 unmet (spec_mismatch, S) and one extra finding
-/// (docs, M); AC2 met.
 fn rejection(code: &str) -> Value {
     json!({"verdict": "REJECT", "findings": {
         "criteria": [
@@ -150,8 +128,6 @@ fn rejection(code: &str) -> Value {
     }})
 }
 
-/// An attempt-2 document: AC1 met, AC2 unmet, a REJECT, with `marks` as
-/// `findings.prior_rejection` (left out when `None`).
 fn second(code: &str, marks: Option<Value>) -> Value {
     let mut doc = json!({"verdict": "REJECT", "findings": {
         "criteria": [
@@ -187,9 +163,6 @@ fn counts(yes: u64, no: u64, not_fixed: u64, unmarked: u64) -> Value {
     json!({"yes": yes, "no": no, "not_fixed": not_fixed, "unmarked": unmarked})
 }
 
-/// (a) a Claude reviewer of attempt 2 marks both findings of attempt 1's
-/// REJECT: the prompt names them, the check marks both, the verdict event
-/// and the packet carry it.
 #[test]
 fn a_second_attempt_reviewer_marks_every_finding_of_the_previous_reject() {
     let f = fixture();
@@ -213,7 +186,6 @@ fn a_second_attempt_reviewer_marks_every_finding_of_the_previous_reject() {
     let r = review(&f, &task, "claude-a", &second(&code, Some(marks.clone())), "--no-edit");
     assert_eq!(r.waited["verdict"], "REJECT", "{}", f.explain_task(&task));
 
-    // The prompt section, between the required checks and the end.
     let p = &r.prompt;
     let at = p.find("## Previous rejection to mark").unwrap_or_else(|| panic!("no section: {p}"));
     assert!(p.find("## Required checks not run").unwrap() < at, "{p}");
@@ -260,7 +232,6 @@ fn a_second_attempt_reviewer_marks_every_finding_of_the_previous_reject() {
     assert_eq!(c["array_error"], Value::Null, "{c}");
     assert_eq!(c["counts"], counts(1, 1, 0, 0), "{c}");
 
-    // The verdict event's summary.
     let v = verdict_events(&f, &task).pop().unwrap();
     assert_eq!(
         v["prior_rejection"],
@@ -268,13 +239,11 @@ fn a_second_attempt_reviewer_marks_every_finding_of_the_previous_reject() {
         "{v}"
     );
 
-    // The packet's stored findings carry both keys.
     let packet = json_of(&f, &["review", "packet", &task, "--json"], "review packet");
     let last = packet["reviews"].as_array().unwrap().last().unwrap().clone();
     assert_eq!(last["findings"]["prior_rejection"], marks, "{last}");
     assert_eq!(last["findings"]["prior_rejection_check"], *c, "{last}");
 
-    // review show's human lines.
     let human = show_human(&f, &task);
     assert!(
         human.lines().any(|l| l == format!("  prior rejection {reject_id}: yes 1, no 1, not_fixed 0, unmarked 0")),
@@ -282,8 +251,6 @@ fn a_second_attempt_reviewer_marks_every_finding_of_the_previous_reject() {
     );
 }
 
-/// (b) a missing mark and a mark citing a code that is not this task's
-/// evidence are unmarked, while the review is accepted as declared.
 #[test]
 fn bad_marks_are_recorded_unmarked_and_never_change_the_verdict() {
     let f = fixture();
@@ -311,7 +278,6 @@ fn bad_marks_are_recorded_unmarked_and_never_change_the_verdict() {
     assert_eq!(e["fixed_by_behaviour"], Value::Null, "{c}");
     assert_eq!(c["counts"], counts(0, 0, 0, 2), "{c}");
 
-    // `cited` holds only the criteria's and extra findings' codes.
     let mut from_doc: Vec<String> = Vec::new();
     for c in doc["findings"]["criteria"].as_array().unwrap().iter().chain(doc["findings"]["extra_findings"].as_array().unwrap()) {
         for code in c["evidence"].as_array().unwrap() {
@@ -325,8 +291,6 @@ fn bad_marks_are_recorded_unmarked_and_never_change_the_verdict() {
     assert_eq!(v["prior_rejection"]["unmarked"], 2, "{v}");
 }
 
-/// (c) every remaining failing check through `review record`, then a
-/// `prior_rejection` that is not an array.
 #[test]
 fn review_record_checks_every_mark_and_records_the_declared_verdict() {
     let f = fixture();
@@ -389,7 +353,6 @@ fn review_record_checks_every_mark_and_records_the_declared_verdict() {
     let human = show_human(&f, &task);
     assert!(human.lines().any(|l| l == "    unmarked AC2: bad_value"), "{human}");
 
-    // Attempt 3 (past the default cap of 2): `prior_rejection` given as a string.
     implement_with(&f, &task, "ok", &["--allow-attempt", "3"]);
     let second_id = s(&show(&f, &task)["review_id"]);
     let doc = second(&code, Some(json!("all fixed")));
@@ -407,8 +370,6 @@ fn review_record_checks_every_mark_and_records_the_declared_verdict() {
     assert!(s(&shown["brief"]).contains("AC2 unmet"), "{shown}");
 }
 
-/// (d) a first attempt: no array stores nothing and the event says null;
-/// an array is kept and its entries are listed apart.
 #[test]
 fn a_first_attempt_has_nothing_to_mark() {
     let f = fixture();
@@ -441,8 +402,6 @@ fn a_first_attempt_has_nothing_to_mark() {
     assert!(human.lines().any(|l| l == "  prior rejection: no previous rejection, 1 entries ignored"), "{human}");
 }
 
-/// (e) a codex reviewer of attempt 2: its schema asks for the marks and
-/// its marks are checked like any other.
 #[test]
 fn a_codex_reviewer_gets_the_schema_property_and_its_marks_are_checked() {
     let f = fixture();
@@ -475,15 +434,11 @@ fn a_codex_reviewer_gets_the_schema_property_and_its_marks_are_checked() {
     assert_eq!(c["counts"], counts(0, 1, 1, 0), "{c}");
 }
 
-/// Approved check `green` passes (`git --version`).
 fn approve_green(f: &Fixture) {
     f.cmd().args(["checks", "add", "green", "--cmd", "git --version", "--shell", "argv", "--json"]).assert().success();
     f.cmd().args(["checks", "approve", "--reason", "test approval", "--json"]).assert().success();
 }
 
-/// An edit review of `task` with `marks` and a one-edit fix of AC1 (in
-/// a.txt), its verify, and an approving confirm. Returns (the edit review's
-/// `review show --json`, the confirm's `review show --json`).
 fn edit_then_confirm(f: &Fixture, task: &str, code: &str, marks: Value) -> (Value, Value) {
     let doc = json!({
         "verdict": "REJECT",
@@ -513,8 +468,6 @@ fn edit_then_confirm(f: &Fixture, task: &str, code: &str, marks: Value) -> (Valu
     (edit_shown, show(f, task))
 }
 
-/// (f) an edit review's marks, then its fix confirmed: the confirm's record
-/// carries the same marks and check.
 #[test]
 fn a_confirm_copies_the_edit_reviews_marks_and_check() {
     let f = fixture();
@@ -543,9 +496,6 @@ fn a_confirm_copies_the_edit_reviews_marks_and_check() {
     );
 }
 
-/// (g) retro counts the marks of three chains: a same-provider REJECT, a
-/// cross-provider one and an external one (marked by an edit review whose
-/// fix is then confirmed), each once.
 #[test]
 fn retro_counts_marks_by_category_and_by_the_rejecting_reviews_provider() {
     let f = fixture();
@@ -557,7 +507,6 @@ fn retro_counts_marks_by_category_and_by_the_rejecting_reviews_provider() {
     assert_eq!(provider("claude-b"), provider("claude-a"), "{profiles}");
     assert_ne!(provider("claude-b"), provider("codex-a"), "{profiles}");
 
-    // Same provider: claude-a rejects claude-b's attempt 1.
     let same = first_attempt(&f);
     let code_same = codes(&f, &same)[0].clone();
     review(&f, &same, "claude-a", &rejection(&code_same), "--no-edit");
@@ -567,7 +516,6 @@ fn retro_counts_marks_by_category_and_by_the_rejecting_reviews_provider() {
     record(&f, &same, &second(&code_same, Some(marks)));
     let same_check = check(&show(&f, &same)).clone();
 
-    // Cross provider: codex-a rejects claude-b's attempt 1.
     let cross = first_attempt(&f);
     let code_cross = codes(&f, &cross)[0].clone();
     review(&f, &cross, "codex-a", &rejection(&code_cross), "--no-edit");
@@ -580,8 +528,6 @@ fn retro_counts_marks_by_category_and_by_the_rejecting_reviews_provider() {
     review(&f, &cross, "claude-a", &second(&code_cross, Some(marks)), "--no-edit");
     let cross_check = check(&show(&f, &cross)).clone();
 
-    // Unknown: the REJECT is an external review; the edit review marks one
-    // finding and leaves the other out, and its fix is confirmed.
     let ext = first_attempt(&f);
     let code_ext = codes(&f, &ext)[0].clone();
     record(&f, &ext, &rejection(&code_ext));
@@ -624,7 +570,6 @@ fn retro_counts_marks_by_category_and_by_the_rejecting_reviews_provider() {
     sides.sort();
     assert_eq!(sides, ["cross_provider", "same_provider", "unknown"], "{fbb}");
 
-    // Categories: the checks' entries grouped by category.
     let mut want: std::collections::BTreeMap<String, [u64; 4]> = Default::default();
     for (_, c) in checks {
         for e in c["entries"].as_array().unwrap() {
@@ -684,12 +629,6 @@ fn retro_counts_marks_by_category_and_by_the_rejecting_reviews_provider() {
     }
 }
 
-// --- TESTGAP-1 (MEAS-1 gaps) ----------------------------------------------------------------
-
-/// `edit_then_confirm`'s flow with a confirm that rejects (`fix_confirm_revise`):
-/// an edit review of `task` with `marks` and a one-edit fix of AC1, its
-/// verify, then a confirm that revises the edit. Returns (the edit review's
-/// `review show --json`, the confirm's `review show --json`).
 fn edit_then_confirm_rejecting(f: &Fixture, task: &str, code: &str, marks: Value) -> (Value, Value) {
     let doc = json!({
         "verdict": "REJECT",
@@ -719,8 +658,6 @@ fn edit_then_confirm_rejecting(f: &Fixture, task: &str, code: &str, marks: Value
     (edit_shown, show(f, task))
 }
 
-/// (h) the same flow as (f), but the confirm rejects: its record copies the
-/// edit review's marks and check, and its verdict event says so.
 #[test]
 fn a_confirm_that_rejects_copies_the_edit_reviews_marks_and_check() {
     let f = fixture();
@@ -755,9 +692,6 @@ fn a_confirm_that_rejects_copies_the_edit_reviews_marks_and_check() {
     );
 }
 
-/// An attempt-1 UNVERIFIED record (AC1 unmet), then the next dispatch, left
-/// `in_review`. Returns (task, an evidence code, the UNVERIFIED review's id,
-/// the dispatch's `attempt`).
 fn unverified_then_next_dispatch(f: &Fixture) -> (String, String, String, Value) {
     let task = first_attempt(f);
     let code = codes(f, &task)[0].clone();
@@ -778,15 +712,6 @@ fn unverified_then_next_dispatch(f: &Fixture) -> (String, String, String, Value)
     (task, code, id, d)
 }
 
-/// After an UNVERIFIED review the next dispatch keeps attempt 1 (the worktree
-/// is reused: docs/adapter-usage.md, `dispatch`, raises the attempt only out of
-/// `reject`), so the review of that run has status `no_previous_reject`: there
-/// is no earlier attempt to compare with. A mark it receives is recorded under
-/// `extra_entries` as `nothing_to_mark`; without a mark there is no
-/// `prior_rejection_check` at all. The status `previous_not_reject` cannot be
-/// produced through the CLI, because the review that lets an attempt rise is
-/// always a REJECT; it stays covered only by the unit test of the
-/// review-target rule.
 #[test]
 fn after_an_unverified_review_the_next_review_of_attempt_1_has_no_previous_reject_to_mark() {
     let f = fixture();

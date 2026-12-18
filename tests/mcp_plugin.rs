@@ -26,7 +26,6 @@ const STATE_CHANGING: [&str; 21] = [
     "thoth_checks_add",
     "thoth_checks_approve",
     "thoth_checks_remove",
-    // SMALL-18 T6
     "thoth_pipeline_start",
     "thoth_pipeline_stop",
     "thoth_pipeline_new",
@@ -174,7 +173,6 @@ fn a_stale_skill_refuses_state_changing_tools_and_warns_on_read_only_ones() {
     assert!(warning.starts_with("warning: the installed Thoth plugin at "));
     assert!(warning.ends_with("thoth doctor shows both versions."));
     let doc: Value = serde_json::from_str(content[1]["text"].as_str().unwrap()).unwrap();
-    // thoth status --json has no `ok` key on success; its document is {last_verify, tasks}.
     assert!(doc["tasks"].is_array());
     assert!(res["structuredContent"]["tasks"].is_array());
 

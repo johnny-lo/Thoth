@@ -1,10 +1,3 @@
-//! CLAIMKIND-1: a worker that puts a note, a decision or a finding in
-//! result.json is told which claim kind to use. The two rule-1 rejections about
-//! claim kinds say it (read through `events --task TASK --json`, and in the
-//! prompt of the next dispatch in the same attempt, as the fake records it),
-//! and every implementer prompt of a task that is not a research task says it
-//! up front. Fake workers only, in a temporary THOTH_HOME and repo.
-
 mod common;
 
 use common::Fixture;
@@ -15,11 +8,7 @@ const REASON: &str = "claim kind guidance fixture: fake worker in a temporary re
 const CODEX_MODEL: &str = "gpt-5.6-luna";
 const AGY_MODEL: &str = "gemini-3.8-flash-low";
 
-/// Today's rule-1 sentence for a claim of kind `other`, which must stay the
-/// start of the reason.
 const BAD_KIND_SENTENCE: &str = "result.json claim kind must be one of test_result/doc_reference/completion/behavior/protected_change/research, got 'other'";
-/// Today's rule-1 sentence for the fake's `research_no_sources` delivery (a
-/// completion claim, then a research claim with `sources: []`).
 const NO_SOURCES_SENTENCE: &str = "result.json claim 2 is kind research but its 'sources' is empty";
 
 fn spec(task_type: &str) -> String {
@@ -40,7 +29,6 @@ fn s(v: &Value) -> String {
     v.as_str().unwrap_or_else(|| panic!("not a string: {v}")).to_string()
 }
 
-/// `dispatch TASK --profile PROFILE --model MODEL --json` with `envs`.
 fn dispatch(f: &Fixture, task: &str, profile: &str, model: &str, envs: &[(&str, &str)]) -> Value {
     let mut c = f.cmd();
     c.env("FAKE_TASK_ID", task);
@@ -51,14 +39,11 @@ fn dispatch(f: &Fixture, task: &str, profile: &str, model: &str, envs: &[(&str, 
     serde_json::from_slice(&f.run_ok(c, "dispatch")).unwrap()
 }
 
-/// The task's status once `wait` returns.
 fn settle(f: &Fixture, task: &str) -> String {
     let (_, status) = f.wait_for(task, "180s");
     status
 }
 
-/// The detail of the task's only result_invalid event, from
-/// `events --since 0 --task TASK --json`.
 fn the_rejection(f: &Fixture, task: &str) -> Value {
     let invalid: Vec<Value> = f
         .events_json(task)
@@ -69,8 +54,6 @@ fn the_rejection(f: &Fixture, task: &str) -> Value {
     invalid[0]["detail"].clone()
 }
 
-/// What the reason adds after today's sentence `today`; panics when the
-/// reason does not start with it.
 fn guidance_after<'a>(reason: &'a str, today: &str) -> &'a str {
     reason
         .strip_prefix(today)
@@ -81,7 +64,6 @@ fn names_behavior_or_completion(text: &str) -> bool {
     text.contains("behavior") || text.contains("completion")
 }
 
-/// A fake-claude `hooks` delivery whose only claim is of kind `other`.
 fn deliver_kind_other(f: &Fixture, task: &str) -> Value {
     let patch = f.home_path().join(format!("patch-{task}.json"));
     std::fs::write(
@@ -93,8 +75,6 @@ fn deliver_kind_other(f: &Fixture, task: &str) -> Value {
     dispatch(f, task, "claude-b", "sonnet", &[("FAKE_SCENARIO", "hooks"), ("FAKE_RESULT_PATCH", patch.as_str())])
 }
 
-/// (a) a claim of kind `other`: unverified, rule 1, today's sentence first and
-/// then a sentence that names behavior or completion.
 #[test]
 fn a_claim_of_an_unknown_kind_is_told_to_use_behavior_or_completion() {
     let f = setup();
@@ -107,14 +87,11 @@ fn a_claim_of_an_unknown_kind_is_told_to_use_behavior_or_completion() {
     let added = guidance_after(&reason, BAD_KIND_SENTENCE);
     assert!(names_behavior_or_completion(added), "the reason adds no kind to use:\n{reason}");
     assert!(added.contains("research task"), "the reason does not say when research applies:\n{reason}");
-    // the event's other detail keys are today's
     let mut keys: Vec<&str> = detail.as_object().unwrap().keys().map(String::as_str).collect();
     keys.sort_unstable();
     assert_eq!(keys, ["bytes", "reason", "rule"], "{detail}");
 }
 
-/// (b) a code task's claim of kind research with no sources: unverified, rule
-/// 1, today's sentence first and then a pointer to behavior or completion.
 #[test]
 fn a_code_tasks_research_claim_without_sources_is_told_to_use_behavior_or_completion() {
     let f = setup();
@@ -129,8 +106,6 @@ fn a_code_tasks_research_claim_without_sources_is_told_to_use_behavior_or_comple
     assert!(added.contains("not a research task"), "the reason does not say when it applies:\n{reason}");
 }
 
-/// (c) after (a), the next dispatch in the same attempt hands the worker the
-/// whole reason, guidance included.
 #[test]
 fn the_next_dispatch_in_the_same_attempt_quotes_the_whole_reason() {
     let f = setup();
@@ -153,8 +128,6 @@ fn add_profile(f: &Fixture, id: &str, provider: &str, harness: &str) -> PathBuf 
     f.add_profile_with(id, provider, harness)
 }
 
-/// The implementer prompt the fake of `profile` received for a new task of
-/// `task_type`, delivered with `scenario`.
 fn recorded_prompt(f: &Fixture, profile: &str, model: &str, task_type: &str, scenario: &str, extra: &[(&str, &str)]) -> String {
     let (task, _) = f.create_task(&spec(task_type));
     let copy: PathBuf = f.home_path().join(format!("prompt-{profile}-{task_type}.txt"));
@@ -170,11 +143,8 @@ fn read(p: &Path) -> String {
     std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
 }
 
-/// The sentences about kinds a code task's prompt carries, exactly.
 const KINDS_SENTENCE: &str = "Use these claim kinds: test_result and doc_reference (each must cite at least one evidence code), completion and behavior (a summary, a note, a decision you took, or a finding for the commander), and protected_change. The kind research is only for a research task, and this is not one.";
 
-/// (d) each harness: a code task's prompt names the kinds to use in the part
-/// about result.json; a research task's prompt does not carry that sentence.
 #[test]
 fn every_implementer_prompt_of_a_code_task_names_the_kinds_to_use() {
     let f = setup();
@@ -190,7 +160,6 @@ fn every_implementer_prompt_of_a_code_task_names_the_kinds_to_use() {
             .find(KINDS_SENTENCE)
             .unwrap_or_else(|| panic!("{profile}: a code task's prompt lacks the kinds sentence\n{code}"));
         assert_eq!(code.matches(KINDS_SENTENCE).count(), 1, "{profile}: once\n{code}");
-        // in the part that describes result.json: after its shape, before the evidence section
         let shape = code.find("write the file `.agent/result.json`").unwrap_or_else(|| panic!("{profile}: no shape\n{code}"));
         let evidence = code.find("\n## Evidence\n").unwrap_or_else(|| panic!("{profile}: no evidence section\n{code}"));
         assert!(shape < at && at < evidence, "{profile}: the kinds sentence is outside the result.json part\n{code}");

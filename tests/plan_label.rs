@@ -1,13 +1,3 @@
-//! TIER-1: the subscription tier next to each account. Thoth stores the tier a
-//! CLI reports (claude's `subscriptionType`, codex's `planType`) on the
-//! profile row and writes the account as `claude-a (Max)` in what a person
-//! reads; `--json` only gains keys. Always the fakes and a temporary
-//! THOTH_HOME.
-//!
-//! The report helpers are copies of tests/report_table.rs's, the decision
-//! table helpers copies of tests/decision_table.rs's, and `login` a copy of
-//! tests/profile_login.rs's, because those files are not modules.
-
 mod common;
 
 use common::Fixture;
@@ -25,7 +15,6 @@ fn init(f: &Fixture) {
     f.cmd().arg("init").assert().success();
 }
 
-/// `plan` and `plan_seen_at` of one profile row.
 fn plan_row(f: &Fixture, id: &str) -> (Option<String>, Option<String>) {
     f.global_conn()
         .query_row(
@@ -58,7 +47,6 @@ fn some(s: &str) -> Option<String> {
     Some(s.to_string())
 }
 
-/// Exit code, stdout and stderr.
 fn run(c: &mut assert_cmd::Command) -> (i32, String, String) {
     let out = c.output().unwrap();
     (
@@ -72,7 +60,6 @@ fn parse(stdout: &str) -> Value {
     serde_json::from_str(stdout.trim()).unwrap_or_else(|e| panic!("not JSON ({e}): {stdout}"))
 }
 
-/// stdout of a command that must exit 0.
 fn ok_text(f: &Fixture, c: assert_cmd::Command, what: &str) -> String {
     String::from_utf8(f.run_ok(c, what)).unwrap()
 }
@@ -83,7 +70,6 @@ fn ok_json(f: &Fixture, args: &[&str]) -> Value {
     parse(&ok_text(f, c, &args.join(" ")))
 }
 
-/// The entry of `arr` whose `profile_id` is `id`.
 fn entry<'a>(arr: &'a Value, id: &str) -> &'a Value {
     arr.as_array()
         .unwrap_or_else(|| panic!("not an array: {arr}"))
@@ -149,8 +135,6 @@ fn enable_live_quota(f: &Fixture) {
     f.cmd().args(["config", "set", "live-quota", "on"]).assert().success();
 }
 
-// --- copied from tests/profile_login.rs ----------------------------------------
-
 fn login(f: &common::Fixture) -> assert_cmd::Command {
     let mut c = f.cmd();
     c.env("THOTH_LOGIN_SKIP_TTY_CHECK", "1")
@@ -160,8 +144,6 @@ fn login(f: &common::Fixture) -> assert_cmd::Command {
         .args(["profile", "login"]);
     c
 }
-
-// --- copied from tests/report_table.rs -----------------------------------------
 
 fn insert_task(conn: &Connection, id: &str, title: &str, status: &str, risk: &str, updated_at: &str) {
     conn.execute(
@@ -248,8 +230,6 @@ fn set_labels(conn: &Connection, task_id: &str, task_type: &str, difficulty: &st
     .unwrap();
 }
 
-/// The detail of a `launch_choice` event as DT-2 wrote it, with keys about a
-/// recommendation that RJ-3 no longer reads.
 fn choice(
     recommended: Option<(&str, &str, &str)>,
     actual: (&str, &str, Option<&str>),
@@ -272,7 +252,6 @@ fn choice(
     })
 }
 
-/// The every-launch part of the decision table section.
 fn choice_part(page: &str) -> String {
     let start = page.find("<h3>每次的選擇與結果</h3>").expect("choices heading");
     let rest = &page[start..];
@@ -283,9 +262,6 @@ fn rfc3339(t: OffsetDateTime) -> String {
     t.format(&Rfc3339).unwrap()
 }
 
-// --- copied from tests/decision_table.rs ---------------------------------------
-
-/// A task spec with the two labels, and two criteria for the fakes.
 fn labelled_spec(task_type: &str, difficulty: &str) -> String {
     json!({"goal":"table","acceptance_criteria":["AC1: works","AC2: exits zero"],"constraints":[],
         "non_goals":[],"excluded_alternatives":[],"risk":"normal","task_type":task_type,
@@ -295,10 +271,6 @@ fn labelled_spec(task_type: &str, difficulty: &str) -> String {
 
 static SEEDS: AtomicUsize = AtomicUsize::new(0);
 
-/// One task labelled `task_type` / `difficulty` with `pass + reject` completed
-/// implementer runs of `profile` / `model` at `effort`, the first `pass`
-/// reviewed PASS and the rest REJECT, each with a reliable `run_quota` of
-/// `points` when given. Returns the run ids.
 #[allow(clippy::too_many_arguments)]
 fn seed_cell(
     f: &Fixture,
@@ -356,7 +328,6 @@ fn seed_cell(
     ids
 }
 
-/// The seeds of (c) and (j): sonnet on code/high, proven, medium backed.
 fn seed_c(f: &Fixture) {
     seed_cell(f, "claude-a", "anthropic", "sonnet", Some("medium"), "code", "high", 5, 1, None);
     seed_cell(f, "claude-a", "anthropic", "sonnet", Some("high"), "code", "high", 3, 0, None);
@@ -366,8 +337,6 @@ fn seed_c(f: &Fixture) {
 fn create_labelled(f: &Fixture, task_type: &str, difficulty: &str) -> String {
     f.create_task(&labelled_spec(task_type, difficulty)).0
 }
-
-// --- the tests -----------------------------------------------------------------
 
 #[test]
 fn plan_login_stores_the_claude_plan_and_profile_list_shows_it() {
@@ -549,8 +518,6 @@ fn plan_label_falls_back_to_the_account_label_and_ids_stay_bare() {
         .map(|c| c["profile_id"].as_str().unwrap())
         .collect();
     assert_eq!(ids, BTreeSet::from(["agy-a", "claude-b"]));
-    // RJ-1: no `recommended` key; the first eligible candidate, if any, is
-    // one of the bare ids
     let first_eligible = v["candidates"]
         .as_array()
         .unwrap()
@@ -597,7 +564,6 @@ fn plan_dispatch_review_and_spec_review_store_and_show_the_plan() {
     f.add_profile("claude-b");
     f.add_profile("claude-a");
 
-    // dispatch
     let (t1, _) = f.create_task(Fixture::SPEC);
     let mut c = f.cmd();
     c.env("FAKE_SCENARIO", "ok")
@@ -620,8 +586,6 @@ fn plan_dispatch_review_and_spec_review_store_and_show_the_plan() {
         assert_eq!(r["profile"], "claude-b", "{v}");
     }
 
-    // review start (RFIX-2: --no-edit, whose first line is `review RUN ...`;
-    // an edit review's reads `review (edit mode) RUN ...`)
     let mut c = f.cmd();
     c.env("FAKE_SCENARIO", "review_pass")
         .env("FAKE_TASK_ID", &t1)
@@ -634,7 +598,6 @@ fn plan_dispatch_review_and_spec_review_store_and_show_the_plan() {
     wait_run(&f, &review_run);
     assert_eq!(plan_row(&f, "claude-a").0, some("pro"));
 
-    // spec review start, with the stored tier cleared first
     let (t2, _) = f.create_task(Fixture::SPEC);
     set_plan(&f, "claude-a", None, None);
     let mut c = f.cmd();
@@ -649,7 +612,6 @@ fn plan_dispatch_review_and_spec_review_store_and_show_the_plan() {
     wait_run(&f, &spec_run);
     assert_eq!(plan_row(&f, "claude-a").0, some("pro"));
 
-    // no tier seen: the stored one stays
     set_plan(&f, "claude-b", Some("max"), Some(OLD));
     let (t3, _) = f.create_task(Fixture::SPEC);
     let mut c = f.cmd();
@@ -662,7 +624,6 @@ fn plan_dispatch_review_and_spec_review_store_and_show_the_plan() {
     assert_eq!(plan_row(&f, "claude-b"), (some("max"), some(OLD)));
     f.wait_for(&t3, "180s");
 
-    // the account column is padded to one width
     set_plan(&f, "claude-a", Some("enterprise"), Some(OLD));
     let mut c = f.cmd();
     c.args(["status", &t1]);
@@ -712,20 +673,14 @@ fn plan_report_and_doctor_show_the_stored_plan() {
         );
     }
     let page = report_page(&f);
-    // PANEL-3: the account block also names the login the check stored
-    // (fake-claude's default email is fake@example.com); the decision table
-    // does not.
     assert!(page.contains("<span class=\"acct-name\">claude-a（fake，Pro）</span>"), "{page}");
     assert!(page.contains("<td>sonnet</td><td>claude-a（Pro）</td>"), "{page}");
-    // RJ-3: the choice cell names the profile with its plan; there is no
-    // recommended column any more
     let part = choice_part(&page);
     assert!(part.contains("<td>claude-a（Pro） sonnet high</td>"), "{part}");
 
     let mut c = f.cmd();
     c.env("FAKE_SUBSCRIPTION_TYPE", "max").env_remove("THOTH_LANG").arg("doctor");
     let (_, en, _) = run(&mut c);
-    // PANEL-3: the heading names the login doctor's own check saw.
     let line = line_starting(&en, "Profile claude-a (fake, Pro) … ");
     assert!(line.contains("max"), "{en}");
     let mut c = f.cmd();
@@ -755,7 +710,6 @@ fn plan_recommend_launch_line_names_the_plan() {
     let mut c = f.cmd();
     c.args(["recommend", "--role", "implementer", "--task", &task]);
     let text = ok_text(&f, c, "recommend");
-    // RJ-1: no `launch:` line; the candidate line names the plan
     assert!(!text.contains("launch:"), "{text}");
     assert!(has_line_starting(&text, "claude-a (Max)  anthropic / claude-code"), "{text}");
 
@@ -822,7 +776,6 @@ fn plan_an_old_global_db_is_read_without_migrating() {
     assert_eq!(entry(&v["profiles"], "claude-b")["plan_label"], "second", "{v}");
     let cols = columns(&f);
     assert!(cols.iter().any(|c| c == "plan") && cols.iter().any(|c| c == "plan_seen_at"), "{cols:?}");
-    // MODELS-1 made it v4; PANEL-3 (login names) makes the migration end at v5.
     assert_eq!(version(&f), 5);
 }
 
@@ -844,7 +797,6 @@ fn plan_a_failed_plan_write_only_warns() {
         stderr.lines().any(|l| l.starts_with(&prefix) && needle.is_none_or(|n| l.contains(n)))
     };
 
-    // (a) profile check
     let mut c = f.cmd();
     c.args(["profile", "check", "claude-a", "--json"]);
     let (code, stdout, stderr) = run(&mut c);
@@ -853,7 +805,6 @@ fn plan_a_failed_plan_write_only_warns() {
     assert!(warned(&stderr, "claude-a", Some("plan blocked")), "{stderr}");
     assert_eq!(plan_row(&f, "claude-a"), (None, None));
 
-    // (b) profile usage --refresh
     let mut c = f.cmd();
     c.env("FAKE_CLAUDE_USAGE", "exit").args(["profile", "usage", "--refresh", "--json"]);
     let (code, stdout, stderr) = run(&mut c);
@@ -866,7 +817,6 @@ fn plan_a_failed_plan_write_only_warns() {
     assert!(warned(&stderr, "codex-a", None), "{stderr}");
     assert_eq!(plan_row(&f, "codex-a"), (None, None));
 
-    // (c) dispatch
     let (t, _) = f.create_task(Fixture::SPEC);
     let mut c = f.cmd();
     c.env("FAKE_SCENARIO", "ok")

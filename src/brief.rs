@@ -1,22 +1,10 @@
-//! BRIEF-1: the short conclusion a readout leads with. The full delivery or
-//! judgement stays where it was (the `result_ingested` event, the review row,
-//! the `spec_review` event); a brief is derived from it whenever it is shown.
-//!
-//! Every brief is masked before it is cut (RD-1): the whole source text, and
-//! each note or location before its own preview, go through the masker
-//! first, so a secret that a cut would leave unrecognisable is a marker by
-//! then. Lengths count Unicode scalar values, never bytes.
-
 use crate::redact::Masker;
 use crate::review_json::{CriterionFinding, Findings};
 use serde_json::Value;
 
-/// The longest brief, in characters.
 pub const BRIEF_CHARS: usize = 1000;
-/// The longest note or location inside a judgement brief, in characters.
 pub const NOTE_CHARS: usize = 200;
 
-/// `brief_source` values.
 pub const SOURCE_WORKER: &str = "worker";
 pub const SOURCE_SUMMARY: &str = "summary";
 pub const SOURCE_REVIEW: &str = "review";
@@ -29,8 +17,6 @@ pub struct Brief {
     pub truncated: bool,
 }
 
-/// `text` cut to `max` characters with trailing whitespace trimmed after the
-/// cut, and whether it was cut.
 fn cut(text: &str, max: usize) -> (String, bool) {
     match text.char_indices().nth(max) {
         Some((at, _)) => (text[..at].trim_end().to_string(), true),
@@ -38,7 +24,6 @@ fn cut(text: &str, max: usize) -> (String, bool) {
     }
 }
 
-/// `text` masked whole, then cut to `max` characters.
 pub fn shorten(masker: &Masker, text: &str, max: usize) -> (String, bool) {
     cut(&masker.mask_text(text).0, max)
 }
@@ -50,7 +35,6 @@ impl Brief {
     }
 }
 
-/// The three keys of an optional brief, all `null` without one.
 pub fn keys(brief: Option<&Brief>) -> [(&'static str, Value); 3] {
     [
         ("brief", brief.map(|b| Value::from(b.text.clone())).unwrap_or(Value::Null)),
@@ -59,7 +43,6 @@ pub fn keys(brief: Option<&Brief>) -> [(&'static str, Value); 3] {
     ]
 }
 
-/// Adds `keys(brief)` to the object `v`.
 pub fn insert_keys(v: &mut Value, brief: Option<&Brief>) {
     if let Some(o) = v.as_object_mut() {
         for (k, val) in keys(brief) {
@@ -68,15 +51,11 @@ pub fn insert_keys(v: &mut Value, brief: Option<&Brief>) {
     }
 }
 
-/// A worker delivery's brief: its own `brief` when that is a string that is
-/// not blank, otherwise its summary; trimmed either way. A `brief` that is
-/// not a string counts as absent.
 pub fn for_delivery(masker: &Masker, result_json: &Value, summary: &str) -> Brief {
     let (text, source) = delivery_source(result_json, summary);
     Brief::from_text(masker, text, source)
 }
 
-/// The text a delivery's brief is taken from, trimmed, and its source.
 fn delivery_source<'a>(result_json: &'a Value, summary: &'a str) -> (&'a str, &'static str) {
     match result_json.get("brief").and_then(Value::as_str).map(str::trim) {
         Some(b) if !b.is_empty() => (b, SOURCE_WORKER),
@@ -84,7 +63,6 @@ fn delivery_source<'a>(result_json: &'a Value, summary: &'a str) -> (&'a str, &'
     }
 }
 
-/// The document and summary one `result_ingested` event's detail kept.
 fn event_source(detail: &Value) -> (&Value, &str) {
     let doc = &detail["result_json"];
     let summary = detail["summary"]
@@ -94,24 +72,17 @@ fn event_source(detail: &Value) -> (&Value, &str) {
     (doc, summary)
 }
 
-/// The brief of one `result_ingested` event's detail, from the document it
-/// kept; the same rule whether or not the event carries the brief keys.
 pub fn for_result_event(masker: &Masker, detail: &Value) -> Brief {
     let (doc, summary) = event_source(detail);
     for_delivery(masker, doc, summary)
 }
 
-/// SMALL-21: the same brief as `for_result_event`, masked whole and never
-/// cut: what `task result TASK --run RUN`, the command every cut hint
-/// names, shows.
 pub fn whole_for_result_event(masker: &Masker, detail: &Value) -> Brief {
     let (doc, summary) = event_source(detail);
     let (text, source) = delivery_source(doc, summary);
     Brief { text: masker.mask_text(text).0, source, truncated: false }
 }
 
-/// A note or location as it appears inside a judgement brief: trimmed,
-/// masked whole, then cut to `NOTE_CHARS`; `(no note)` when blank.
 fn preview(masker: &Masker, text: Option<&str>) -> String {
     match text.map(str::trim).filter(|t| !t.is_empty()) {
         Some(t) => shorten(masker, t, NOTE_CHARS).0,
@@ -119,7 +90,6 @@ fn preview(masker: &Masker, text: Option<&str>) -> String {
     }
 }
 
-/// ` (fix S, category)` with only the labels that are there; empty for none.
 fn labels(fix_size: Option<&str>, category: Option<&str>) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(s) = fix_size.map(str::trim).filter(|s| !s.is_empty()) {
@@ -139,9 +109,6 @@ fn is_unmet(c: &CriterionFinding) -> bool {
     c.verdict.trim() == "unmet"
 }
 
-/// A criterion-based review's brief: `VERDICT: m/t criteria met`, each unmet
-/// criterion and each extra finding. `None` for a research source check,
-/// whose findings are sources, not criteria.
 pub fn for_review(masker: &Masker, verdict: &str, findings: &Findings) -> Option<Brief> {
     if !findings.sources.is_empty() {
         return None;
@@ -171,16 +138,11 @@ pub fn for_review(masker: &Masker, verdict: &str, findings: &Findings) -> Option
     Some(Brief::from_text(masker, &s, SOURCE_REVIEW))
 }
 
-/// The brief of a stored review row: its verdict and findings JSON.
 pub fn for_review_row(masker: &Masker, verdict: &str, findings_json: &str) -> Option<Brief> {
     let findings: Findings = serde_json::from_str(findings_json).ok()?;
     for_review(masker, verdict, &findings)
 }
 
-/// A spec review's brief. An author's check (`mode` confirm) counts its
-/// revise answers; any other review counts the criteria that need revision,
-/// lists each of their findings and the edits it proposed. `None` when the
-/// document cannot be read.
 pub fn for_spec_review(
     masker: &Masker,
     verdict: &str,
@@ -219,8 +181,6 @@ pub fn for_spec_review(
     Some(Brief::from_text(masker, &s, SOURCE_SPEC_REVIEW))
 }
 
-/// The human `brief:` lines: the first line after `brief: `, continuation
-/// lines indented two spaces, and when it was cut, where the full text is.
 pub fn human_lines(brief: &Brief, full_text: &str) -> String {
     let mut out = String::from("brief:");
     let mut lines = brief.text.lines();
@@ -275,7 +235,6 @@ mod tests {
         let (out, cut_) = shorten(&none(), &text, BRIEF_CHARS);
         assert!(cut_);
         assert_eq!(out.chars().count(), 1000);
-        // 991 characters before the marker leave room for 9 of its own
         assert!(out.ends_with(" [redacted"), "{out}");
         assert!(!out.contains("dummyDUMMY"));
     }

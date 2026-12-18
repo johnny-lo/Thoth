@@ -1,18 +1,3 @@
-//! DEMO-1: the built-in harness `demo`, whose worker and reviewer are played
-//! by `thoth demo-agent`, a hidden subcommand of this very executable (a
-//! release ships only `thoth`). The runner starts it as a separate process,
-//! and from that process's stdout on a demo run is handled exactly as a
-//! claude-code run: stream-json on stdout (parsed by Claude Code's parser),
-//! the worker's commands through `thoth hook` from the run's hook settings,
-//! the reviewer's verdict in `.agent/review.json`.
-//!
-//! The harness is accepted only in a state directory `thoth demo` made (one
-//! holding `demo.json`): `profile add` refuses it elsewhere with the message
-//! it gives any other unknown harness, and every command that starts a run
-//! refuses a demo profile elsewhere through `require_launchable` (and, before
-//! it reads the task's or the run's status, `refuse_outside_demo_home`), so an
-//! ordinary task can never get a scripted worker.
-
 pub mod agent;
 
 use super::{AuthStatus, CommandPlan, Harness, HarnessAdapter, LaunchRequest, StreamEvent};
@@ -20,42 +5,30 @@ use crate::config::Paths;
 use anyhow::{bail, Result};
 use std::path::Path;
 
-/// The `profiles.harness` value.
 pub const HARNESS_NAME: &str = "demo";
 
-/// The one model the demo harness runs.
 pub const MODEL: &str = "scripted";
 
-/// The file `thoth demo` writes first into the state directory it makes.
 pub const DEMO_FILE: &str = "demo.json";
 
-/// `demo.json`'s `made_by`.
 pub const MADE_BY: &str = "thoth demo";
 
-/// The hidden subcommand the runner starts for a demo run.
 pub const AGENT_SUBCOMMAND: &str = "demo-agent";
 
-/// The registry entry (`adapter::BUILT_IN_HARNESSES`): not one of
-/// `adapter::HARNESSES`, whose names the "only ... are supported" refusal
-/// lists.
 pub const HARNESS: Harness = Harness {
     name: HARNESS_NAME,
     adapter: || Box::new(DemoAdapter::from_env()),
     bin: demo_bin,
 };
 
-/// What a demo run launches: this executable.
 pub fn demo_bin() -> String {
     std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "thoth".to_string())
 }
 
-/// `demo.json`'s content for this version.
 pub fn demo_file_content() -> String {
     serde_json::json!({ "made_by": MADE_BY, "version": env!("CARGO_PKG_VERSION") }).to_string()
 }
 
-/// Whether `home` is a state directory `thoth demo` made: it holds a
-/// `demo.json` whose `made_by` is `thoth demo`.
 pub fn is_demo_home(home: &Path) -> bool {
     std::fs::read_to_string(home.join(DEMO_FILE))
         .ok()
@@ -63,15 +36,10 @@ pub fn is_demo_home(home: &Path) -> bool {
         .is_some_and(|v| v["made_by"] == MADE_BY)
 }
 
-/// AC3's refusal of a demo profile outside such a directory.
 pub fn outside_refusal(profile_id: &str) -> String {
     format!("profile {profile_id} uses harness demo, which runs only in a folder made by thoth demo")
 }
 
-/// The one check every launch goes through (`dispatch`, `review start` and
-/// `confirm`, `spec review start` and `confirm`, each pipeline entry): a
-/// demo profile runs only in a demo state directory; any other harness must
-/// be one the runner can launch (`profile::require_supported_harness`).
 pub fn require_launchable(home: &Path, profile_id: &str, harness: &str) -> Result<()> {
     if harness == HARNESS_NAME {
         if is_demo_home(home) {
@@ -82,10 +50,6 @@ pub fn require_launchable(home: &Path, profile_id: &str, harness: &str) -> Resul
     crate::commands::profile::require_supported_harness(&format!("profile {profile_id}"), harness)
 }
 
-/// AC3: the same check made as soon as a command knows the profile, before
-/// it reads the task's or the run's status, so the refusal never depends on
-/// them. Reads the profile row only when global.db exists (nothing is
-/// created); an unknown profile is left to the command's own lookup.
 pub fn refuse_outside_demo_home(paths: &Paths, profile_id: &str) -> Result<()> {
     if !paths.global_db().is_file() {
         return Ok(());
@@ -97,8 +61,6 @@ pub fn refuse_outside_demo_home(paths: &Paths, profile_id: &str) -> Result<()> {
     }
 }
 
-/// The scripted harness. Its stream is Claude Code's, so it is parsed by
-/// Claude Code's parser; it needs no login and starts no program to check one.
 pub struct DemoAdapter {
     pub bin: String,
 }
@@ -110,9 +72,6 @@ impl DemoAdapter {
 }
 
 impl HarnessAdapter for DemoAdapter {
-    /// `thoth demo-agent`, with the session (`--session-id` or `--resume`)
-    /// and, for a hooked run, `--settings` as Claude Code gets them; the
-    /// prompt on stdin.
     fn build_command(&self, req: &LaunchRequest<'_>) -> CommandPlan {
         let mut args = vec![AGENT_SUBCOMMAND.to_string()];
         match req.resume_session_id {
@@ -132,12 +91,10 @@ impl HarnessAdapter for DemoAdapter {
         }
     }
 
-    /// Never started: `auth_without_program` answers first.
     fn auth_command(&self, _config_dir: &str, cwd: &Path) -> CommandPlan {
         CommandPlan { program: self.bin.clone(), args: vec!["--version".to_string()], env: Vec::new(), cwd: cwd.to_path_buf(), stdin: None }
     }
 
-    /// There is nothing to log in to; `profile login` never offers this harness.
     fn login_command(&self, config_dir: &str, cwd: &Path) -> CommandPlan {
         self.auth_command(config_dir, cwd)
     }
@@ -165,7 +122,6 @@ impl HarnessAdapter for DemoAdapter {
         given.to_string()
     }
 
-    /// Like Claude Code: the worker's commands come through `thoth hook`.
     fn hooks_through_inbox(&self) -> bool {
         true
     }
